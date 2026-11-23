@@ -20,6 +20,7 @@ pub mod echo;
 pub mod emit;
 pub mod eval;
 pub mod exit;
+pub mod diag;
 pub mod r#false;
 pub mod fg;
 pub mod fish_indent;

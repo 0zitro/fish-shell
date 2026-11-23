@@ -1076,6 +1076,17 @@ pub fn proc_init() {
 
 /// Set the status of `proc` to `status`.
 fn handle_child_status(job: &Job, proc: &Process, status: ProcStatus) {
+    flog!(
+        event,
+        format!(
+            "handle_child_status pid={} status={} stopped={} continued={} exited={}",
+            proc.pid().map(|p| p.to_string()).unwrap_or_default(),
+            status.status_value(),
+            status.stopped(),
+            status.continued(),
+            status.normal_exited() || status.signal_exited()
+        )
+    );
     proc.status.set(status);
     if status.stopped() {
         proc.stopped.store(true);
@@ -1364,6 +1375,19 @@ fn generate_process_exit_events(j: &Job, out_evts: &mut Vec<Event>) {
         for p in j.external_procs() {
             if p.is_completed() && !p.posted_proc_exit.load() {
                 p.posted_proc_exit.store(true);
+                event::diag_note(format!(
+                    "gen_proc_exit PUSH pid={} status={}",
+                    p.pid().unwrap().to_string(),
+                    p.status().status_value()
+                ));
+                flog!(
+                    event,
+                    format!(
+                        "gen_proc_exit PUSH pid={} status={}",
+                        p.pid().unwrap().to_string(),
+                        p.status().status_value()
+                    )
+                );
                 out_evts.push(Event::process_exit(
                     p.pid().unwrap(),
                     p.status().status_value(),
@@ -1535,6 +1559,14 @@ fn remove_disowned_jobs(jobs: &mut Vec<Rc<Job>>) {
 /// Given that a job has completed, check if it may be wait'ed on; if so add it to the wait handle
 /// store. Then mark all wait handles as complete.
 fn save_wait_handle_for_completed_job(job: &Job, store: &mut WaitHandleStore) {
+    flog!(
+        event,
+        format!(
+            "save_wait_handle job={} fg={}",
+            job.job_id().to_wstring(),
+            job.is_foreground()
+        )
+    );
     assert!(job.is_completed(), "Job not completed");
     // Are we a background job?
     if !job.is_foreground() {
@@ -1614,6 +1646,14 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
             jobs_to_summarize.push(j.clone());
         }
         generate_job_exit_events(j, &mut exit_events);
+        flog!(
+            event,
+            format!(
+                "clean_after_marking REMOVE job={} last_pid={}",
+                j.job_id().to_wstring(),
+                j.last_pid().map(|p| p.to_string()).unwrap_or_default()
+            )
+        );
         completed_jobs.push(j.clone());
         false
     });
@@ -1626,6 +1666,7 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
 
     // Post pending exit events.
     for evt in exit_events {
+        flog!(event, format!("clean_after_marking FIRE {:?}", evt));
         event::fire(parser, evt);
     }
 

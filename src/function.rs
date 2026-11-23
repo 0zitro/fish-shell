@@ -76,6 +76,9 @@ impl FunctionSet {
     /// Return true if successful, false if it doesn't exist.
     fn remove(&mut self, name: &wstr) -> bool {
         if self.funcs.remove(name).is_some() {
+            if format!("{:?}", name).contains("__xargs__job_exit_handler_") {
+                event::diag_note(format!("function_remove name={:?}", name));
+            }
             event::remove_function_handlers(name);
             true
         } else {
@@ -183,6 +186,9 @@ pub fn add(name: WString, props: Arc<FunctionProperties>) {
     }
 
     // Remove the old function.
+    if format!("{:?}", name).contains("__xargs__job_exit_handler_") {
+        event::diag_note(format!("function_add name={:?}", name));
+    }
     funcset.remove(&name);
 
     // Check if this is a function that we are autoloading.

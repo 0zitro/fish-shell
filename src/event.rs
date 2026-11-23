@@ -16,10 +16,35 @@ use crate::{
 };
 use fish_common::{ScopeGuard, escape};
 use fish_widestring::str2wcstring;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
+
+/// Temporary debugging ring buffer: the last few event/function bookkeeping steps.
+static DIAG_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Temporary debugging accessor: record one bookkeeping step.
+pub fn diag_note(note: String) {
+    let mut ring = DIAG_RING.lock().expect("diag ring poisoned");
+    ring.push_back(note);
+    if ring.len() > 40000 {
+        ring.pop_front();
+    }
+}
+
+/// Temporary debugging accessor: dump the recorded steps.
+pub fn diag_ring() -> Vec<String> {
+    DIAG_RING
+        .lock()
+        .expect("diag ring poisoned")
+        .iter()
+        .cloned()
+        .collect()
+}
 
 pub enum EventType {
     Any,
@@ -411,6 +436,19 @@ pub fn get_desc(parser: &Parser, evt: &Event) -> WString {
 
 /// Add an event handler.
 pub fn add_handler(eh: EventHandler) {
+    if matches!(eh.desc, EventDescription::ProcessExit { pid: Some(_) }) {
+        diag_note(format!(
+            "add_handler desc={:?} name={:?}",
+            eh.desc, eh.function_name
+        ));
+    }
+    flog!(
+        event,
+        format!(
+            "add_handler desc={:?} name={:?}",
+            eh.desc, eh.function_name
+        )
+    );
     if let EventDescription::Signal { signal } = eh.desc {
         signal_handle(signal);
         inc_signal_observed(signal);
@@ -432,7 +470,19 @@ fn remove_handlers_if(pred: impl Fn(&EventHandler) -> bool) -> usize {
     for i in (0..handlers.len()).rev() {
         let handler = &handlers[i];
         if pred(handler) {
+            if matches!(handler.desc, EventDescription::ProcessExit { pid: Some(_) }) {
+                diag_note(format!(
+                    "remove_handler name={:?} desc={:?} fired={}",
+                    handler.function_name,
+                    handler.desc,
+                    handler.fired.load(Ordering::Relaxed)
+                ));
+            }
             handler.removed.store(true, Ordering::Relaxed);
+            flog!(
+                event,
+                format!("remove_handler name={:?} desc={:?}", handler.function_name, handler.desc)
+            );
             if let EventDescription::Signal { signal } = handler.desc {
                 dec_signal_observed(signal);
             }
@@ -464,6 +514,10 @@ pub fn get_function_handlers(name: &wstr) -> EventHandlerList {
 /// event handler, we make sure to optimize the 'no matches' path. This means that nothing is
 /// allocated/initialized unless needed.
 fn fire_internal(parser: &mut Parser, event: &Event) {
+    flog!(
+        event,
+        format!("fire_internal desc={:?} argv={:?}", event.desc, event.arguments)
+    );
     // Suppress fish_trace during events.
     let _saved = parser.push_scope(|s| {
         s.is_event = true;
@@ -478,6 +532,21 @@ fn fire_internal(parser: &mut Parser, event: &Event) {
         .filter(|h| h.matches(event))
         .cloned()
         .collect();
+    flog!(
+        event,
+        format!(
+            "fire_internal matched={} desc={:?}",
+            fire.len(),
+            event.desc
+        )
+    );
+    if matches!(event.desc, EventDescription::ProcessExit { pid: Some(_) }) {
+        diag_note(format!(
+            "fire_internal matched={} desc={:?}",
+            fire.len(),
+            event.desc
+        ));
+    }
 
     // Iterate over our list of matching events. Fire the ones that are still present.
     let mut fired_one_shot = false;
@@ -513,8 +582,48 @@ fn fire_internal(parser: &mut Parser, event: &Event) {
         );
 
         let b = parser.push_block(Block::event_block(event.clone()));
-        parser.eval(&buffer, &IoChain::new());
+        flog!(
+            event,
+            format!(
+                "eval_handler name={:?} removed={} desc={:?}",
+                handler.function_name,
+                handler.removed.load(Ordering::Relaxed),
+                handler.desc
+            )
+        );
+        let is_target_handler = format!("{:?}", handler.function_name)
+            .contains("__xargs__job_exit_handler_");
+        if is_target_handler {
+            diag_note(format!(
+                "eval_start name={:?} desc={:?} exists_before={}",
+                handler.function_name,
+                handler.desc,
+                crate::function::exists_no_autoload(&handler.function_name)
+            ));
+        }
+        if is_target_handler {
+            diag_note(format!(
+                "eval_buffer name={:?} buffer={:?}",
+                handler.function_name, buffer
+            ));
+        }
+        let eval_res = parser.eval(&buffer, &IoChain::new());
         parser.pop_block(b);
+        if is_target_handler {
+            diag_note(format!(
+                "eval_done name={:?} fired={} exists_after={} was_empty={} break={} status={}",
+                handler.function_name,
+                handler.fired.load(Ordering::Relaxed),
+                crate::function::exists_no_autoload(&handler.function_name),
+                eval_res.was_empty,
+                eval_res.break_expand,
+                eval_res.status.status_value()
+            ));
+        }
+        flog!(
+            event,
+            format!("eval_done name={:?}", handler.function_name)
+        );
 
         handler.fired.store(true, Ordering::Relaxed);
         fired_one_shot |= handler.is_one_shot();
@@ -541,6 +650,12 @@ pub fn fire_delayed(parser: &mut Parser) {
     // code might call back into here and we would delay processing of the events, leading to a test
     // failure under CI.
     let mut to_send = std::mem::take(&mut *BLOCKED_EVENTS.lock().expect("Mutex poisoned!"));
+    if !to_send.is_empty() {
+        flog!(
+            event,
+            format!("fire_delayed draining_blocked={}", to_send.len())
+        );
+    }
 
     // Append all signal events to to_send.
     // 'signals' contains a bit set for each signal that has been received.
@@ -584,11 +699,53 @@ pub fn enqueue_signal(signal: libc::c_int) {
     PENDING_SIGNALS.mark(signal);
 }
 
+/// Temporary debugging accessor: describe every registered event handler.
+pub fn diag_handlers() -> Vec<String> {
+    let handlers = EVENT_HANDLERS
+        .lock()
+        .expect("event handler list should not be poisoned");
+    handlers
+        .iter()
+        .map(|h| {
+            format!(
+                "HANDLER name={:?} desc={:?} removed={} fired={}",
+                h.function_name,
+                h.desc,
+                h.removed.load(Ordering::Relaxed),
+                h.fired.load(Ordering::Relaxed)
+            )
+        })
+        .collect()
+}
+
+/// Temporary debugging accessor: describe every queued-but-blocked event.
+pub fn diag_blocked_events() -> Vec<String> {
+    let blocked = BLOCKED_EVENTS.lock().expect("Mutex poisoned!");
+    blocked
+        .iter()
+        .map(|e| format!("BLOCKED desc={:?} args={:?}", e.desc, e.arguments))
+        .collect()
+}
+
 /// Fire the specified event event, executing it on `parser`.
 pub fn fire(parser: &mut Parser, event: Event) {
+    flog!(
+        event,
+        format!(
+            "fire desc={:?} blocked={}",
+            event.desc,
+            event.is_blocked(parser)
+        )
+    );
     // Fire events triggered by signals.
     fire_delayed(parser);
-
+    if matches!(event.desc, EventDescription::ProcessExit { pid: Some(_) }) {
+        diag_note(format!(
+            "fire desc={:?} blocked={}",
+            event.desc,
+            event.is_blocked(parser)
+        ));
+    }
     if event.is_blocked(parser) {
         BLOCKED_EVENTS.lock().expect("Mutex poisoned!").push(event);
     } else {

@@ -356,6 +356,13 @@ pub fn function(
 
     // Add any event handlers.
     for ed in &opts.events {
+        flog!(
+            event,
+            format!(
+                "function builtin add_handler fn={:?} desc={:?}",
+                function_name, ed
+            )
+        );
         event::add_handler(EventHandler::new(ed.clone(), Some(function_name.clone())));
     }
 
@@ -365,6 +372,17 @@ pub fn function(
         match *ed {
             EventDescription::ProcessExit { pid: Some(pid) } => {
                 let wh = parser.wait_handles().get_by_pid(pid);
+                flog!(
+                    event,
+                    format!(
+                        "function builtin already_exited? fn={:?} pid={} wh={}",
+                        function_name,
+                        pid.to_string(),
+                        wh.as_ref()
+                            .map(|wh| wh.status().map(|s| s.to_string()).unwrap_or_default())
+                            .unwrap_or_else(|| "none".to_owned())
+                    )
+                );
                 if let Some(status) = wh.and_then(|wh| wh.status()) {
                     event::fire(parser, event::Event::process_exit(pid, status));
                 }

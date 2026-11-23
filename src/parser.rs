@@ -647,6 +647,11 @@ impl Parser {
         // cause fish to exit.
         let sig = signal_check_cancel();
         if sig != 0 {
+            crate::event::diag_note(format!(
+                "eval_node_signal_cancel sig={} blocks_empty={}",
+                sig,
+                self.block_list.is_empty()
+            ));
             if self.cancel_behavior == CancelBehavior::Clear && self.block_list.is_empty() {
                 signal_clear_cancel();
             } else {
@@ -706,6 +711,17 @@ impl Parser {
             }
         };
         let (new_exec_count, new_status_count) = exec_counts(op_ctx);
+        crate::event::diag_note(format!(
+            "eval_node_done exec_delta={} status_delta={} reason={}",
+            new_exec_count.saturating_sub(prev_exec_count),
+            new_status_count.saturating_sub(prev_status_count),
+            match reason {
+                crate::parse_execution::EndExecutionReason::Ok => "ok",
+                crate::parse_execution::EndExecutionReason::ControlFlow => "control_flow",
+                crate::parse_execution::EndExecutionReason::Cancelled => "cancelled",
+                crate::parse_execution::EndExecutionReason::Error => "error",
+            }
+        ));
 
         drop(restore_current_node);
         self.pop_block(scope_block);
