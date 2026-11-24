@@ -2738,10 +2738,14 @@ impl ExecutionContext {
         } else {
             self.block_io.clone()
         };
+        // A task's recorded descriptors are the base of every process it starts; the block's and
+        // the command's redirections apply over them.
+        let mut job_base_io = ctx.parser().descriptor_table().to_io_chain();
+        job_base_io.append(&job_block_io);
         let frame = JobFrame {
             job: Rc::clone(&job),
             node: unsafe { NodeRef::new(Arc::clone(self.pstree()), job_node) },
-            block_io: job_block_io,
+            block_io: job_base_io,
             parsed_source: self.pstree().clone(),
             profile_item,
             suspended_at: None,

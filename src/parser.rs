@@ -32,8 +32,8 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     signal::{RawSignal, signal_check_cancel, signal_clear_cancel},
     task::{
-        Scheduler, StageTask, Task, TaskId, TaskLifecycle, TaskTable, TaskWorkingDirectory,
-        WaitReason,
+        DescriptorTable, Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle,
+        TaskTable, WaitReason,
     },
     task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
@@ -502,7 +502,7 @@ impl Parser {
 
         match open_dir(c".", BEST_O_SEARCH) {
             Ok(fd) => {
-                result.task_working_directory_mut().set_cwd_fd(Arc::new(fd));
+                result.task_descriptors_mut().set_cwd_fd(Arc::new(fd));
             }
             Err(err) => {
                 perror_nix("Unable to open the current working directory", err);
@@ -1090,15 +1090,28 @@ impl Parser {
         self.current_task_mut().store_mut().functions_mut()
     }
 
-    /// Get the working directory recorded for the current task.
+    /// Get the descriptors recorded for the current task.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn task_working_directory(&self) -> &TaskWorkingDirectory {
-        self.current_task().working_directory()
+    pub(crate) fn task_descriptors(&self) -> &TaskDescriptors {
+        self.current_task().descriptors()
     }
 
-    /// Get the working directory recorded for the current task for modification.
-    pub(crate) fn task_working_directory_mut(&mut self) -> &mut TaskWorkingDirectory {
-        self.current_task_mut().working_directory_mut()
+    /// Get the descriptors recorded for the current task for modification.
+    pub(crate) fn task_descriptors_mut(&mut self) -> &mut TaskDescriptors {
+        self.current_task_mut().descriptors_mut()
+    }
+
+    /// Get the descriptor table of the current task.
+    pub(crate) fn descriptor_table(&self) -> &DescriptorTable {
+        self.current_task().descriptors().descriptor_table()
+    }
+
+    /// Get the descriptor table of the current task for modification.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn descriptor_table_mut(&mut self) -> &mut DescriptorTable {
+        self.current_task_mut()
+            .descriptors_mut()
+            .descriptor_table_mut()
     }
 
     /// Remove the current task's frame stack for evaluation.
@@ -1114,6 +1127,9 @@ impl Parser {
     /// Create a task that evaluates a job stage's `frames`.
     pub(crate) fn create_stage_task(&mut self, frames: FrameStack, stage: StageTask) -> TaskId {
         let mut task = self.current_task().start_from();
+        task.descriptors_mut()
+            .descriptor_table_mut()
+            .record_from_chain(&stage.io_chain);
         *task.frames_mut() = frames;
         task.set_stage(stage);
         self.tasks.insert(task)
@@ -1177,7 +1193,7 @@ impl Parser {
     pub(crate) fn set_current_task(&mut self, id: TaskId) {
         self.current_task = id;
         // The process's current directory follows the task it evaluates.
-        if let Some(cwd_fd) = self.task_working_directory().cwd_fd() {
+        if let Some(cwd_fd) = self.task_descriptors().cwd_fd() {
             if let Err(err) = nix::unistd::fchdir(cwd_fd.as_ref()) {
                 perror_nix("fchdir", err);
             }
