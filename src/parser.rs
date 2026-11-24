@@ -11,7 +11,7 @@ use crate::{
     },
     event::{self, Event},
     expand::{ExpandFlags, expand_string, replace_home_directory_with_tilde},
-    fd_ready_set::{FdReadySet, Readiness, Timeout},
+    fd_ready_set::{FdReadySet, Readiness, Timeout, poll_fd_ready_or_hangup},
     fds::{BEST_O_SEARCH, open_dir},
     flog, flogf, function,
     io::IoChain,
@@ -1126,10 +1126,16 @@ impl Parser {
 
     /// Create a task that evaluates a job stage's `frames`.
     pub(crate) fn create_stage_task(&mut self, frames: FrameStack, stage: StageTask) -> TaskId {
-        let mut task = self.current_task().start_from();
+        let mut task = if stage.shares_variables {
+            self.current_task().start_sharing_variables()
+        } else {
+            self.current_task().start_from()
+        };
         task.descriptors_mut()
             .descriptor_table_mut()
             .record_from_chain(&stage.io_chain);
+        // A stage task evaluates at one block level below the task that launched it.
+        task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
         task.set_stage(stage);
         self.tasks.insert(task)
@@ -1228,6 +1234,8 @@ impl Parser {
             WaitReason::Job(job_id) => self
                 .job_with_internal_id(job_id)
                 .is_none_or(|job| job.is_completed() || job.is_stopped()),
+            WaitReason::Readable(fd) => poll_fd_ready_or_hangup(fd, Readiness::Readable),
+            WaitReason::Writable(fd) => poll_fd_ready_or_hangup(fd, Readiness::Writable),
         }
     }
 
@@ -1320,6 +1328,13 @@ impl Parser {
         let topic = topic_monitor::principal();
         let mut fds = FdReadySet::new();
         fds.add(topic.wakeup_fd(), Readiness::Readable);
+        for (_, reason) in self.scheduler.blocked() {
+            match reason {
+                WaitReason::Readable(fd) => fds.add(fd, Readiness::Readable),
+                WaitReason::Writable(fd) => fds.add(fd, Readiness::Writable),
+                WaitReason::Job(_) => (),
+            }
+        }
         fds.check(Timeout::Forever);
         topic.consume_wakeup();
         self.reap_and_wake();

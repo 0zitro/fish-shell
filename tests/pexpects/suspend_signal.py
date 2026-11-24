@@ -12,15 +12,12 @@ send, sendline, sleep, expect_prompt, expect_str = (
 
 expect_prompt()
 
-# The command form of suspend returns the interrupted status and no handle
-# when its internal source is a blocking read.
+# The command form of suspend starts its source as a task and returns the handle before the
+# source reaches its blocking read, so Ctrl-C at the prompt does not interrupt the source.
 sendline("set -l h (suspend 'read -l line')")
 sleep(0.2)
 send("\x03")
 expect_prompt()
-sendline("echo suspend_status=$status")
-expect_str("suspend_status=130")
-expect_prompt()
-sendline("count $h")
-expect_str("0")
+sendline("echo handle_count=(count $h)")
+expect_str("handle_count=1")
 expect_prompt()

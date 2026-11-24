@@ -14,7 +14,7 @@ use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId};
 use crate::prelude::*;
 use crate::proc::{InternalJobId, JobGroupRef};
-use crate::task_frame::FrameStack;
+use crate::task_frame::{FrameStack, TaskWriteOperation};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -234,6 +234,9 @@ pub(crate) struct StageTask {
 
     /// The parsed source the stage's frames were built from.
     pub(crate) parsed_source: ParsedSourceRef,
+
+    /// Whether the stage writes the starting task's variables rather than a copy of them.
+    pub(crate) shares_variables: bool,
 }
 
 /// One evaluation the shell schedules, with the store and directories it reads.
@@ -246,6 +249,8 @@ pub(crate) struct Task {
     blocks: Vec<Block>,
     assignment_block: Option<BlockId>,
     event_handlers: Vec<Arc<EventHandler>>,
+    write_operation: Option<TaskWriteOperation>,
+    read_operation: Option<Box<crate::exec::TaskReadOperation>>,
 }
 
 impl Task {
@@ -266,6 +271,8 @@ impl Task {
             blocks: Vec::new(),
             assignment_block: None,
             event_handlers: Vec::new(),
+            write_operation: None,
+            read_operation: None,
         }
     }
 
@@ -280,7 +287,34 @@ impl Task {
             blocks: self.blocks.clone(),
             assignment_block: None,
             event_handlers: Vec::new(),
+            write_operation: None,
+            read_operation: None,
         }
+    }
+
+    /// Return whether the task is receiving a read record.
+    pub fn has_read_operation(&self) -> bool {
+        self.read_operation.is_some()
+    }
+
+    /// Record the read operation the task is receiving.
+    pub fn set_read_operation(&mut self, operation: Box<crate::exec::TaskReadOperation>) {
+        self.read_operation = Some(operation);
+    }
+
+    /// Take the read operation the task is receiving.
+    pub fn take_read_operation(&mut self) -> Option<Box<crate::exec::TaskReadOperation>> {
+        self.read_operation.take()
+    }
+
+    /// Record the write operation the task is completing.
+    pub fn set_write_operation(&mut self, operation: TaskWriteOperation) {
+        self.write_operation = Some(operation);
+    }
+
+    /// Take the write operation the task is completing.
+    pub fn take_write_operation(&mut self) -> Option<TaskWriteOperation> {
+        self.write_operation.take()
     }
 
     /// Return this task's block stack.
@@ -326,6 +360,28 @@ impl Task {
     /// Return this task's stack of evaluation frames.
     pub fn frames_mut(&mut self) -> &mut FrameStack {
         &mut self.frames
+    }
+
+    /// Return the variables and function definitions a pipeline stage task reads.
+    ///
+    /// A stage of a foreground pipeline writes the variables of the task that evaluates the
+    /// pipeline, so its variable scopes are the starting task's scopes rather than a copy.
+    pub fn start_sharing_variables(&self) -> Task {
+        Task {
+            store: TaskStore {
+                variables: self.store.variables.create_child(false),
+                functions: self.store.functions.copy_for_task(),
+            },
+            descriptors: self.descriptors.copy_for_task(),
+            frames: FrameStack::new(),
+            lifecycle: TaskLifecycle::Runnable,
+            stage: None,
+            blocks: self.blocks.clone(),
+            assignment_block: None,
+            event_handlers: Vec::new(),
+            write_operation: None,
+            read_operation: None,
+        }
     }
 
     /// Return the job stage this task evaluates.
@@ -384,6 +440,10 @@ impl Task {
 pub(crate) enum WaitReason {
     /// The job `InternalJobId` completes.
     Job(InternalJobId),
+    /// The descriptor has bytes available or its peer closed it.
+    Readable(RawFd),
+    /// The descriptor has space available or its peer closed it.
+    Writable(RawFd),
 }
 
 /// The tasks that can run, and the event each blocked task waits for.

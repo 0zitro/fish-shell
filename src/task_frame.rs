@@ -18,8 +18,29 @@ use crate::parser::{BlockId, ScopedData};
 use crate::proc::Job;
 use crate::timer::PrintElapsedOnDrop;
 use fish_widestring::WString;
+use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// One buffered output segment of a task's builtin stage.
+pub(crate) struct WriteSegment {
+    /// The descriptor the bytes are written to.
+    pub(crate) fd: RawFd,
+    /// The bytes not yet written.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// The output a builtin stage of a task writes after its operation returns.
+pub(crate) struct TaskWriteOperation {
+    /// The segments in the order the builtin produced them.
+    pub(crate) segments: Vec<WriteSegment>,
+    /// The segment the write has reached.
+    pub(crate) segment: usize,
+    /// The bytes of the current segment already written.
+    pub(crate) offset: usize,
+    /// The status the stage records, or `None` when the builtin leaves the previous status.
+    pub(crate) status: Option<std::os::raw::c_int>,
+}
 
 /// A task's stack of evaluation frames.
 #[derive(Default)]
@@ -313,6 +334,12 @@ pub(crate) struct StageFrame {
 
     /// The capture a block or function stage writes into before its consumers run.
     pub(crate) output_bufferfill: Option<Arc<IoBufferfill>>,
+
+    /// The buffered output the stage writes after its builtin returns.
+    pub(crate) write_operation: Option<TaskWriteOperation>,
+
+    /// The read record the stage's read builtin receives.
+    pub(crate) read_operation: Option<Box<crate::exec::TaskReadOperation>>,
 
     /// The parsed source the stage was built from.
     pub(crate) parsed_source: ParsedSourceRef,

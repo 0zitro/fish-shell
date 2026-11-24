@@ -538,115 +538,127 @@ fn validate_read_args(
     Ok(SUCCESS)
 }
 
-/// The read builtin. Reads from stdin and stores the values in environment variables.
-pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
-    let mut buff = WString::new();
-    let mut exit_res: BuiltinResult;
+/// Return the builtin result for a record-read status.
+pub(crate) fn record_status(code: c_int) -> BuiltinResult {
+    if code == 0 { Ok(SUCCESS) } else { Err(code) }
+}
 
-    let (mut opts, optind) = parse_cmd_opts(argv, parser, streams)?;
+/// The input boundary one `read` invocation consumes from a descriptor.
+pub(crate) enum ReadRecordBoundary {
+    /// One line, ended by newline or by a null byte.
+    Line { split_null: bool },
+    /// A number of decoded characters, or the end of the line when it comes first.
+    Chars {
+        nchars: NonZeroUsize,
+        split_null: bool,
+    },
+}
 
-    let cmd = argv[0];
-    let argv = &argv[optind..];
-    let argc = argv.len();
+/// What the caller of `ReadSession::accept_record` does next.
+pub(crate) enum ReadSessionStep {
+    /// The session reads another record for the remaining variables.
+    ReadAnother,
+    /// The session completed with this status.
+    Done(BuiltinResult),
+}
 
-    if opts.print_help {
-        builtin_print_help(parser, streams, cmd);
-        return Ok(SUCCESS);
+/// One `read` invocation whose records the caller supplies.
+pub(crate) struct ReadSession {
+    opts: Options,
+    argv: Vec<WString>,
+    var_ptr: usize,
+    stdin_fd: RawFd,
+}
+
+impl ReadSession {
+    /// Parse the arguments and validations of `read` and return a session that accepts records.
+    pub(crate) fn start(
+        parser: &mut Parser,
+        streams: &mut IoStreams,
+        argv: &mut [&wstr],
+    ) -> Result<ReadSession, BuiltinResult> {
+        let (mut opts, optind) = match parse_cmd_opts(argv, parser, streams) {
+            Ok(parsed) => parsed,
+            Err(code) => return Err(Err(code)),
+        };
+        let cmd = argv[0];
+        let args = &argv[optind..];
+        if opts.print_help {
+            builtin_print_help(parser, streams, cmd);
+            return Err(Ok(SUCCESS));
+        }
+        if let Err(code) = validate_read_args(cmd, &mut opts, args, parser, streams) {
+            return Err(Err(code));
+        }
+        // stdin may have been explicitly closed
+        if streams.is_stdin_closed() {
+            err_str!(Error::STDIN_CLOSED).cmd(cmd).finish(streams);
+            return Err(Err(STATUS_CMD_ERROR));
+        }
+        if opts.one_line {
+            // --line is the same as read -d \n repeated N times
+            opts.delimiter = Some(L!("\n").to_owned());
+            opts.split_null = false;
+            opts.shell = false;
+        }
+        Ok(ReadSession {
+            opts,
+            argv: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            var_ptr: 0,
+            stdin_fd: streams.stdin_fd(),
+        })
     }
 
-    validate_read_args(cmd, &mut opts, argv, parser, streams)?;
-
-    // stdin may have been explicitly closed
-    if streams.is_stdin_closed() {
-        err_str!(Error::STDIN_CLOSED).cmd(cmd).finish(streams);
-        return Err(STATUS_CMD_ERROR);
+    /// Return the descriptor the session reads.
+    pub(crate) fn stdin_fd(&self) -> RawFd {
+        self.stdin_fd
     }
 
-    if opts.one_line {
-        // --line is the same as read -d \n repeated N times
-        opts.delimiter = Some(L!("\n").to_owned());
-        opts.split_null = false;
-        opts.shell = false;
+    /// Return whether the descriptor is a terminal.
+    pub(crate) fn stdin_is_tty(&self) -> bool {
+        self.stdin_fd >= 0 && isatty(self.stdin_fd)
     }
 
-    let mut var_ptr = 0;
-    let vars_left = |var_ptr: usize| argc - var_ptr;
-    let clear_remaining_vars = |parser: &mut Parser, var_ptr: &mut usize| {
-        while vars_left(*var_ptr) != 0 {
-            parser.set_empty(argv[*var_ptr], opts.set_mode);
-            *var_ptr += 1;
+    /// Return the boundary of the next record.
+    pub(crate) fn record_boundary(&self) -> ReadRecordBoundary {
+        match self.opts.nchars {
+            Some(nchars) => ReadRecordBoundary::Chars {
+                nchars,
+                split_null: self.opts.split_null,
+            },
+            None => ReadRecordBoundary::Line {
+                split_null: self.opts.split_null,
+            },
         }
-    };
+    }
 
-    let stream_stdin_is_a_tty = streams.stdin_fd() >= 0 && isatty(streams.stdin_fd());
-
-    // Normally, we either consume a line of input or all available input. But if we are reading a
-    // line at a time, we need a middle ground where we only consume as many lines as we need to
-    // fill the given vars.
-    loop {
-        buff.clear();
-
-        if stream_stdin_is_a_tty && !opts.split_null {
-            // Read interactively using reader_readline(). This does not support splitting on null.
-            exit_res = read_interactive(
-                parser,
-                &mut buff,
-                opts.nchars,
-                opts.shell,
-                opts.silent,
-                opts.prompt.as_ref().unwrap(),
-                opts.prompt_str.as_ref().is_some_and(|ps| ps.is_empty()),
-                &opts.right_prompt,
-                opts.commandline.as_ref(),
-                streams.stdin_fd(),
-            );
-        } else if opts.nchars.is_none() && !stream_stdin_is_a_tty &&
-            // "one_line" is implemented as reading n-times to a new line,
-            // if we're chunking we could get multiple lines so we would have to advance
-            // more than 1 per run through the loop. Let's skip that for now.
-            !opts.one_line &&
-            (
-                streams.stdin_is_directly_redirected ||
-                    lseek(
-                        unsafe { BorrowedFd::borrow_raw(streams.stdin_fd()) },
-                        0,
-                        Whence::SeekCur
-                    ).is_ok()
-            )
-        {
-            // We read in chunks when we either can seek (so we put the bytes back),
-            // or we have the bytes to ourselves (because it's directly redirected).
-            //
-            // Note we skip seeking back even if we're directly redirected to a seekable stream,
-            // under the assumption that the stream will be closed soon anyway.
-            // You don't rewind VHS tapes before throwing them in the trash.
-            // TODO: Do this when nchars is set by seeking back.
-            exit_res = read_in_chunks(
-                streams.stdin_fd(),
-                &mut buff,
-                opts.split_null,
-                !streams.stdin_is_directly_redirected,
-            );
-        } else {
-            exit_res = read_one_char_at_a_time(
-                streams.stdin_fd(),
-                &mut buff,
-                opts.nchars,
-                opts.split_null,
-            );
+    /// Clear the variables the session has not filled and return `result`.
+    pub(crate) fn abort(&mut self, parser: &mut Parser, result: BuiltinResult) -> BuiltinResult {
+        while self.var_ptr < self.argv.len() {
+            parser.set_empty(&self.argv[self.var_ptr], self.opts.set_mode);
+            self.var_ptr += 1;
         }
+        result
+    }
 
-        if exit_res.is_err() {
-            clear_remaining_vars(parser, &mut var_ptr);
-            return exit_res;
-        }
+    /// Apply one record and return what the caller does next.
+    pub(crate) fn accept_record(
+        &mut self,
+        parser: &mut Parser,
+        streams: &mut IoStreams,
+        buff: WString,
+        record_status: BuiltinResult,
+    ) -> ReadSessionStep {
+        let s = self;
+        let argc = s.argv.len();
+        let vars_left = |var_ptr: usize| argc - var_ptr;
 
-        if argv.is_empty() {
+        if s.argv.is_empty() {
             streams.out.append(&buff);
-            return exit_res;
+            return ReadSessionStep::Done(record_status);
         }
 
-        if let Some(token_mode) = opts.token_mode {
+        if let Some(token_mode) = s.opts.token_mode {
             let mut tok = Tokenizer::new(
                 &buff,
                 TokFlags {
@@ -670,42 +682,47 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
                 }
                 text.into_owned()
             };
-            if opts.array {
+            if s.opts.array {
                 // Array mode: assign each token as a separate element of the sole var.
                 let mut tokens = vec![];
                 while let Some(t) = tok.next() {
                     tokens.push(token_text(&mut tok, &t));
                 }
-
-                parser.set_var_and_fire(argv[var_ptr], opts.set_mode, tokens);
-                var_ptr += 1;
+                parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, tokens);
+                s.var_ptr += 1;
             } else {
-                while vars_left(var_ptr) - 1 > 0 {
+                while vars_left(s.var_ptr) - 1 > 0 {
                     let Some(t) = tok.next() else {
                         break;
                     };
                     let out = token_text(&mut tok, &t);
-                    parser.set_var_and_fire(argv[var_ptr], opts.set_mode, vec![out]);
-                    var_ptr += 1;
+                    parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, vec![out]);
+                    s.var_ptr += 1;
                 }
-
                 // If we still have tokens, set the last variable to them.
                 if let Some(t) = tok.next() {
                     let rest = buff[t.offset()..].to_owned();
-                    parser.set_var_and_fire(argv[var_ptr], opts.set_mode, vec![rest]);
-                    var_ptr += 1;
+                    parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, vec![rest]);
+                    s.var_ptr += 1;
                 }
             }
             // The rest of the loop is other split-modes, we don't care about those.
             // Make sure to check the loop exit condition before continuing.
-            if !opts.one_line || vars_left(var_ptr) == 0 {
-                break;
+            if s.opts.one_line && vars_left(s.var_ptr) != 0 {
+                return ReadSessionStep::ReadAnother;
             }
-            continue;
+            if !s.opts.array {
+                // In case there were more args than tokens
+                while s.var_ptr < s.argv.len() {
+                    parser.set_empty(&s.argv[s.var_ptr], s.opts.set_mode);
+                    s.var_ptr += 1;
+                }
+            }
+            return ReadSessionStep::Done(record_status);
         }
 
         let mut ifs_delimiter = WString::new();
-        let delimiter: &wstr = opts.delimiter.as_deref().unwrap_or_else(|| {
+        let delimiter: &wstr = s.opts.delimiter.as_deref().unwrap_or_else(|| {
             ifs_delimiter = parser
                 .vars()
                 .get_unless_empty(L!("IFS"))
@@ -718,15 +735,15 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             // Every character is a separate token with one wrinkle involving non-array mode where
             // the final var gets the remaining characters as a single string.
             let x = 1.max(buff.len());
-            let n_splits = if opts.array || vars_left(var_ptr) > x {
+            let n_splits = if s.opts.array || vars_left(s.var_ptr) > x {
                 x
             } else {
-                vars_left(var_ptr)
+                vars_left(s.var_ptr)
             };
             let mut chars = Vec::with_capacity(n_splits);
 
             for (i, c) in buff.chars().enumerate() {
-                if opts.array || i + 1 < vars_left(var_ptr) {
+                if s.opts.array || i + 1 < vars_left(s.var_ptr) {
                     chars.push(WString::from_chars([c]));
                 } else {
                     chars.push(buff[i..].to_owned());
@@ -734,83 +751,171 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
                 }
             }
 
-            if opts.array {
+            if s.opts.array {
                 // Array mode: assign each char as a separate element of the sole var.
-                parser.set_var_and_fire(argv[var_ptr], opts.set_mode, chars);
-                var_ptr += 1;
+                parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, chars);
+                s.var_ptr += 1;
             } else {
                 // Not array mode: assign each char to a separate var with the remainder being
                 // assigned to the last var.
                 for c in chars {
-                    parser.set_var_and_fire(argv[var_ptr], opts.set_mode, vec![c]);
-                    var_ptr += 1;
+                    parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, vec![c]);
+                    s.var_ptr += 1;
                 }
             }
-        } else if opts.array {
+        } else if s.opts.array {
             // The user has requested the input be split into a sequence of tokens and all the
             // tokens assigned to a single var. How we do the tokenizing depends on whether the user
             // specified the delimiter string or we're using IFS.
-            if opts.delimiter.is_none() {
+            if s.opts.delimiter.is_none() {
                 // We're using IFS, so tokenize the buffer using each IFS char. This is for backward
                 // compatibility with old versions of fish.
                 let tokens = split_string_tok(&buff, delimiter, None)
                     .into_iter()
-                    .map(|s| s.to_owned())
+                    .map(|value| value.to_owned())
                     .collect();
-                parser.set_var_and_fire(argv[var_ptr], opts.set_mode, tokens);
-                var_ptr += 1;
+                parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, tokens);
+                s.var_ptr += 1;
             } else {
                 // We're using a delimiter provided by the user so use the `string split` behavior.
                 let splits = split_about(&buff, delimiter, usize::MAX, false)
                     .into_iter()
-                    .map(|s| s.to_owned())
+                    .map(|value| value.to_owned())
                     .collect();
-                parser.set_var_and_fire(argv[var_ptr], opts.set_mode, splits);
-                var_ptr += 1;
+                parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, splits);
+                s.var_ptr += 1;
+            }
+        } else if s.opts.delimiter.is_none() {
+            // Not array mode. Split the input into tokens and assign each to the vars in sequence.
+            // We're using IFS, so tokenize the buffer using each IFS char. This is for backward
+            // compatibility with old versions of fish.
+            // Note the final variable gets any remaining text.
+            let mut var_vals: Vec<WString> =
+                split_string_tok(&buff, delimiter, Some(vars_left(s.var_ptr)))
+                    .into_iter()
+                    .map(|value| value.to_owned())
+                    .collect();
+            let mut val_idx = 0;
+            while vars_left(s.var_ptr) != 0 {
+                let mut val = WString::new();
+                if val_idx < var_vals.len() {
+                    std::mem::swap(&mut val, &mut var_vals[val_idx]);
+                    val_idx += 1;
+                }
+                parser.set_var_and_fire(&s.argv[s.var_ptr], s.opts.set_mode, vec![val]);
+                s.var_ptr += 1;
             }
         } else {
-            // Not array mode. Split the input into tokens and assign each to the vars in sequence.
-            if opts.delimiter.is_none() {
-                // We're using IFS, so tokenize the buffer using each IFS char. This is for backward
-                // compatibility with old versions of fish.
-                // Note the final variable gets any remaining text.
-                let mut var_vals: Vec<WString> =
-                    split_string_tok(&buff, delimiter, Some(vars_left(var_ptr)))
-                        .into_iter()
-                        .map(|s| s.to_owned())
-                        .collect();
-                let mut val_idx = 0;
-                while vars_left(var_ptr) != 0 {
-                    let mut val = WString::new();
-                    if val_idx < var_vals.len() {
-                        std::mem::swap(&mut val, &mut var_vals[val_idx]);
-                        val_idx += 1;
-                    }
-                    parser.set_var_and_fire(argv[var_ptr], opts.set_mode, vec![val]);
-                    var_ptr += 1;
-                }
-            } else {
-                // We're using a delimiter provided by the user so use the `string split` behavior.
-                // We're making at most argc - 1 splits so the last variable
-                // is set to the remaining string.
-                let splits = split_about(&buff, delimiter, argc - 1, false);
-                assert!(splits.len() <= vars_left(var_ptr));
-                for split in splits {
-                    parser.set_var_and_fire(argv[var_ptr], opts.set_mode, vec![split.to_owned()]);
-                    var_ptr += 1;
-                }
+            // We're using a delimiter provided by the user so use the `string split` behavior.
+            // We're making at most argc - 1 splits so the last variable
+            // is set to the remaining string.
+            let splits = split_about(&buff, delimiter, argc - 1, false);
+            assert!(splits.len() <= vars_left(s.var_ptr));
+            for split in splits {
+                parser.set_var_and_fire(
+                    &s.argv[s.var_ptr],
+                    s.opts.set_mode,
+                    vec![split.to_owned()],
+                );
+                s.var_ptr += 1;
             }
         }
 
-        if !opts.one_line || vars_left(var_ptr) == 0 {
-            break;
+        if s.opts.one_line && vars_left(s.var_ptr) != 0 {
+            return ReadSessionStep::ReadAnother;
+        }
+        if !s.opts.array {
+            // In case there were more args than splits
+            while s.var_ptr < s.argv.len() {
+                parser.set_empty(&s.argv[s.var_ptr], s.opts.set_mode);
+                s.var_ptr += 1;
+            }
+        }
+        ReadSessionStep::Done(record_status)
+    }
+}
+
+/// The read builtin. Reads from stdin and stores the values in environment variables.
+pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
+    let mut session = match ReadSession::start(parser, streams, argv) {
+        Ok(session) => session,
+        Err(result) => return result,
+    };
+
+    // Normally, we either consume a line of input or all available input. But if we are reading a
+    // line at a time, we need a middle ground where we only consume as many lines as we need to
+    // fill the given vars.
+    loop {
+        let mut buff = WString::new();
+        if session.stdin_is_tty() && !session.opts.split_null {
+            // Read interactively using reader_readline(). This does not support splitting on null.
+            let exit_res = read_interactive(
+                parser,
+                &mut buff,
+                session.opts.nchars,
+                session.opts.shell,
+                session.opts.silent,
+                session.opts.prompt.as_ref().unwrap(),
+                session
+                    .opts
+                    .prompt_str
+                    .as_ref()
+                    .is_some_and(|prompt| prompt.is_empty()),
+                &session.opts.right_prompt,
+                session.opts.commandline.as_ref(),
+                session.stdin_fd(),
+            );
+            if exit_res.is_err() {
+                return session.abort(parser, exit_res);
+            }
+            match session.accept_record(parser, streams, buff, exit_res) {
+                ReadSessionStep::ReadAnother => continue,
+                ReadSessionStep::Done(result) => return result,
+            }
+        }
+
+        let exit_res = if session.opts.nchars.is_none()
+            && !session.stdin_is_tty()
+            // "one_line" is implemented as reading n-times to a new line,
+            // if we're chunking we could get multiple lines so we would have to advance
+            // more than 1 per run through the loop. Let's skip that for now.
+            && !session.opts.one_line
+            && (streams.stdin_is_directly_redirected
+                || lseek(
+                    unsafe { BorrowedFd::borrow_raw(session.stdin_fd()) },
+                    0,
+                    Whence::SeekCur,
+                )
+                .is_ok())
+        {
+            // We read in chunks when we either can seek (so we put the bytes back),
+            // or we have the bytes to ourselves (because it's directly redirected).
+            //
+            // Note we skip seeking back even if we're directly redirected to a seekable stream,
+            // under the assumption that the stream will be closed soon anyway.
+            // You don't rewind VHS tapes before throwing them in the trash.
+            // TODO: Do this when nchars is set by seeking back.
+            read_in_chunks(
+                session.stdin_fd(),
+                &mut buff,
+                session.opts.split_null,
+                !streams.stdin_is_directly_redirected,
+            )
+        } else {
+            read_one_char_at_a_time(
+                session.stdin_fd(),
+                &mut buff,
+                session.opts.nchars,
+                session.opts.split_null,
+            )
+        };
+
+        if exit_res.is_err() {
+            return session.abort(parser, exit_res);
+        }
+        match session.accept_record(parser, streams, buff, exit_res) {
+            ReadSessionStep::ReadAnother => continue,
+            ReadSessionStep::Done(result) => return result,
         }
     }
-
-    if !opts.array {
-        // In case there were more args than splits
-        clear_remaining_vars(parser, &mut var_ptr);
-    }
-
-    exit_res
 }

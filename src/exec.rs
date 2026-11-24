@@ -22,9 +22,10 @@ use crate::fork_exec::{
     },
 };
 use crate::function::FunctionProperties;
+use crate::io::IoBuffer;
 use crate::io::{
-    BufferedOutputStream, FdOutputStream, IoBufferfill, IoChain, IoClose, IoMode, IoPipe,
-    IoStreams, OutputStream, SeparatedBuffer, StringOutputStream,
+    BufferedOutputStream, IoBufferfill, IoChain, IoClose, IoMode, IoPipe, IoStreams, OutputStream,
+    SeparatedBuffer, StringOutputStream,
 };
 use crate::nix::isatty;
 use crate::null_terminated_array::OwningNullTerminatedArray;
@@ -37,6 +38,7 @@ use crate::proc::{
 use crate::reader::{reader_run_count, restore_term_mode};
 use crate::redirection::{Dup2List, dup2_list_resolve_chain};
 use crate::task::StageTask;
+use crate::task_frame::WriteSegment;
 use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
 use crate::threads::{ThreadPool, is_forked_child};
 use crate::trace::trace_if_enabled_with_args;
@@ -54,7 +56,7 @@ use nix::{
 use std::sync::LazyLock;
 use std::{
     ffi::CStr,
-    io::{Read as _, Write as _},
+    io::Read as _,
     mem::MaybeUninit,
     num::NonZeroU32,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
@@ -599,79 +601,6 @@ fn fork_child_for_process(
     Ok(())
 }
 
-/// Return an newly allocated output stream for the given fd, which is typically stdout or stderr.
-/// This inspects the io_chain and decides what sort of output stream to return.
-/// If `piped_output_needs_buffering` is set, and if the output is going to a pipe, then the other
-/// end then synchronously writing to the pipe risks deadlock, so we must buffer it.
-fn create_output_stream_for_builtin(
-    fd: RawFd,
-    io_chain: &IoChain,
-    piped_output_needs_buffering: bool,
-) -> OutputStream {
-    let Some(io) = io_chain.io_for_fd(fd) else {
-        // Common case of no redirections.
-        // Just write to the fd directly.
-        return OutputStream::Fd(FdOutputStream::new(fd));
-    };
-    match io.io_mode() {
-        IoMode::BufferFill => {
-            // Our IO redirection is to an internal buffer, e.g. a command substitution.
-            // We will write directly to it.
-            let buffer = io.as_bufferfill().unwrap().buffer();
-            OutputStream::Buffered(BufferedOutputStream::new(buffer.clone()))
-        }
-        IoMode::Close => {
-            // Like 'echo foo >&-'
-            OutputStream::Null
-        }
-        IoMode::File => {
-            // Output is to a file which has been opened.
-            OutputStream::Fd(FdOutputStream::new(io.source_fd()))
-        }
-        IoMode::Pipe => {
-            // Output is to a pipe. We may need to buffer.
-            if piped_output_needs_buffering {
-                OutputStream::String(StringOutputStream::new())
-            } else {
-                OutputStream::Fd(FdOutputStream::new(io.source_fd()))
-            }
-        }
-        IoMode::Fd => {
-            // This is a case like 'echo foo >&5'
-            // It's uncommon and unclear what should happen.
-            OutputStream::String(StringOutputStream::new())
-        }
-    }
-}
-
-/// Handle output from a builtin, by printing the contents of builtin_io_streams to the redirections
-/// given in io_chain.
-fn handle_builtin_output(
-    parser: &mut Parser,
-    j: &Job,
-    p: &Process,
-    io_chain: &IoChain,
-    out: &OutputStream,
-    err: &OutputStream,
-) {
-    assert!(p.evaluates_builtin(), "Process is not a builtin");
-
-    // Figure out any data remaining to write. We may have none, in which case we can short-circuit.
-    let outbuff = wcs2bytes(out.contents());
-    let errbuff = wcs2bytes(err.contents());
-
-    // Some historical behavior.
-    if !outbuff.is_empty() {
-        _ = std::io::stdout().flush();
-    }
-    if !errbuff.is_empty() {
-        _ = std::io::stderr().flush();
-    }
-
-    // Construct and run our background process.
-    run_internal_process_or_short_circuit(parser, j, p, outbuff, errbuff, io_chain);
-}
-
 /// Executes an external command.
 /// An error return here indicates that the process failed to launch, and the rest of
 /// the pipeline should be cancelled.
@@ -832,21 +761,11 @@ fn exec_task_process(
     j: &Job,
     p: &Process,
     stage: &TaskStage,
-    mut io_chain: IoChain,
-    piped_output_needs_buffering: bool,
+    io_chain: IoChain,
 ) -> LaunchResult {
-    // A piped shell stage writes into a buffer while the next stage launches, as an internal
-    // process does. A builtin stage buffers its own output, so it needs no bufferfill here.
-    let mut buffered_output = None;
-    if piped_output_needs_buffering && !p.evaluates_builtin() {
-        match IoBufferfill::create() {
-            Ok(bufferfill) => {
-                io_chain.push(bufferfill.clone());
-                buffered_output = Some(bufferfill);
-            }
-            Err(_) => return Err(()),
-        }
-    }
+    // A task stage writes through readiness frames, so its output reaches the next stage without a
+    // capture held between the stages.
+    let buffered_output = None;
 
     let (frames, source) = match stage {
         TaskStage::Function { props } => {
@@ -886,6 +805,7 @@ fn exec_task_process(
             buffered_output,
             variable_assignments: p.variable_assignments.clone(),
             parsed_source: source,
+            shares_variables: !j.is_initially_background(),
         },
     );
     let _ = p.task_id.set(task_id);
@@ -967,25 +887,139 @@ fn get_performer_for_builtin(p: &Process, j: &Job, io_chain: &IoChain) -> Box<Pr
     )
 }
 
-/// Executes a builtin "process".
-pub(crate) fn exec_builtin_process(
+/// The destination of one captured builtin stream.
+#[derive(Clone)]
+enum CaptureDestination {
+    Descriptor(RawFd),
+    Capture(IoBuffer),
+    Discard,
+}
+
+/// Resolve the destinations the redirects in `io_chain` give descriptors 0 through 2.
+///
+/// A chain entry applies in order, and an `Fd` entry names the destination the source descriptor
+/// has at that point, so a cycle such as `2>&1 1>&2` resolves without following itself forever.
+fn captured_destinations(io_chain: &IoChain) -> [CaptureDestination; 3] {
+    let mut targets: Vec<(RawFd, CaptureDestination)> = Vec::new();
+    let lookup = |targets: &[(RawFd, CaptureDestination)], fd: RawFd| {
+        targets
+            .iter()
+            .rev()
+            .find(|(recorded_fd, _)| *recorded_fd == fd)
+            .map(|(_, destination)| destination.clone())
+            .unwrap_or(CaptureDestination::Descriptor(fd))
+    };
+    for io in &io_chain.0 {
+        let destination = match io.io_mode() {
+            IoMode::Close => CaptureDestination::Discard,
+            IoMode::BufferFill => {
+                CaptureDestination::Capture(io.as_bufferfill().unwrap().buffer().clone())
+            }
+            IoMode::Pipe | IoMode::File => CaptureDestination::Descriptor(io.source_fd()),
+            IoMode::Fd => lookup(&targets, io.source_fd()),
+        };
+        targets.push((io.fd(), destination));
+    }
+    [
+        lookup(&targets, STDIN_FILENO),
+        lookup(&targets, STDOUT_FILENO),
+        lookup(&targets, STDERR_FILENO),
+    ]
+}
+
+/// The captured output of a builtin stage of a task, with the write segments it produces.
+pub(crate) struct TaskBuiltinOutput {
+    out: OutputStream,
+    err: OutputStream,
+    out_destination: CaptureDestination,
+    err_destination: CaptureDestination,
+}
+
+impl TaskBuiltinOutput {
+    /// Capture the output of a builtin stage whose descriptors are `io_chain`.
+    pub(crate) fn new(io_chain: &IoChain) -> TaskBuiltinOutput {
+        fn capture_stream(destination: &CaptureDestination) -> OutputStream {
+            match destination {
+                CaptureDestination::Descriptor(_) | CaptureDestination::Discard => {
+                    OutputStream::String(StringOutputStream::new())
+                }
+                CaptureDestination::Capture(buffer) => {
+                    OutputStream::Buffered(BufferedOutputStream::new(buffer.clone()))
+                }
+            }
+        }
+
+        let [_, out_destination, err_destination] = captured_destinations(io_chain);
+        let out = capture_stream(&out_destination);
+        let err = capture_stream(&err_destination);
+        TaskBuiltinOutput {
+            out,
+            err,
+            out_destination,
+            err_destination,
+        }
+    }
+
+    /// Return the streams the builtin writes to.
+    pub(crate) fn streams(&mut self) -> (&mut OutputStream, &mut OutputStream) {
+        (&mut self.out, &mut self.err)
+    }
+
+    /// Return the segments a write operation must write.
+    pub(crate) fn into_segments(self) -> Vec<WriteSegment> {
+        let out_fd = match &self.out_destination {
+            CaptureDestination::Descriptor(fd) => Some(*fd),
+            _ => None,
+        };
+        let err_fd = match &self.err_destination {
+            CaptureDestination::Descriptor(fd) => Some(*fd),
+            _ => None,
+        };
+        let mut segments = Vec::new();
+        if let Some(fd) = out_fd {
+            let bytes = wcs2bytes(self.out.contents());
+            if !bytes.is_empty() {
+                segments.push(WriteSegment { fd, bytes });
+            }
+        }
+        if let Some(fd) = err_fd {
+            let bytes = wcs2bytes(self.err.contents());
+            if !bytes.is_empty() {
+                segments.push(WriteSegment { fd, bytes });
+            }
+        }
+        segments
+    }
+}
+
+/// Run a builtin stage of a task with captured output, returning the status and the segments a
+/// later write operation must write.
+pub(crate) fn exec_builtin_process_for_task(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
     io_chain: &IoChain,
-    piped_output_needs_buffering: bool,
-) -> LaunchResult {
-    assert!(p.evaluates_builtin(), "Process is not a builtin");
-    let mut out =
-        create_output_stream_for_builtin(STDOUT_FILENO, io_chain, piped_output_needs_buffering);
-    let mut err =
-        create_output_stream_for_builtin(STDERR_FILENO, io_chain, piped_output_needs_buffering);
-
+) -> (ProcStatus, Vec<WriteSegment>) {
+    let mut output = TaskBuiltinOutput::new(io_chain);
     let performer = get_performer_for_builtin(p, j, io_chain);
-    let status = performer(parser, Some(&mut out), Some(&mut err));
+    let (out_stream, err_stream) = output.streams();
+    let status = performer(parser, Some(out_stream), Some(err_stream));
     p.status.set(status);
-    handle_builtin_output(parser, j, p, io_chain, &out, &err);
-    Ok(())
+    (status, output.into_segments())
+}
+
+/// One `read` record a task is receiving from a descriptor.
+pub(crate) struct TaskReadOperation {
+    /// The read invocation whose records the task supplies.
+    pub(crate) session: crate::builtins::read::ReadSession,
+    /// The stage's descriptors.
+    pub(crate) io_chain: IoChain,
+    /// The record read so far.
+    pub(crate) buffer: WString,
+    /// The bytes of an incomplete UTF-8 character.
+    pub(crate) unconsumed: Vec<u8>,
+    /// The bytes of the record read so far.
+    pub(crate) nbytes: usize,
 }
 
 #[derive(Default)]
@@ -1002,7 +1036,6 @@ pub(crate) enum PendingStage {
     Builtin {
         process_index: usize,
         chain: IoChain,
-        piped_output_needs_buffering: bool,
         variable_assignments: Vec<crate::proc::ConcreteAssignment>,
     },
 
@@ -1099,7 +1132,7 @@ pub(crate) fn launch_stage(
         }
         ProcessType::Exec => panic!("an exec process appeared in a pipeline"),
         ProcessType::Task(stage) => {
-            exec_task_process(parser, j, p, stage, chain, piped_output_needs_buffering)?;
+            exec_task_process(parser, j, p, stage, chain)?;
             Ok(None)
         }
         ProcessType::Builtin => Ok(Some(PendingStage::Builtin {
@@ -1109,7 +1142,6 @@ pub(crate) fn launch_stage(
                 .position(|candidate| std::ptr::eq(candidate, p))
                 .expect("the stage belongs to the job"),
             chain,
-            piped_output_needs_buffering,
             variable_assignments: assignments,
         })),
         ProcessType::Function { props } => Ok(Some(PendingStage::Function {

@@ -6,27 +6,34 @@ use crate::{
         unescape_keyword,
     },
     builtins::{
-        self, Error, STATUS_CMD_ERROR, STATUS_CMD_OK, STATUS_CMD_UNKNOWN, STATUS_EXPAND_ERROR,
-        STATUS_ILLEGAL_CMD, STATUS_INVALID_ARGS, STATUS_NOT_EXECUTABLE, STATUS_UNMATCHED_WILDCARD,
-        builtin_exists,
+        self, BuiltinResultExt as _, Error, STATUS_CMD_ERROR, STATUS_CMD_OK, STATUS_CMD_UNKNOWN,
+        STATUS_EXPAND_ERROR, STATUS_ILLEGAL_CMD, STATUS_INVALID_ARGS, STATUS_NOT_EXECUTABLE,
+        STATUS_READ_TOO_MUCH, STATUS_UNMATCHED_WILDCARD, builtin_exists,
+        read::{ReadRecordBoundary, ReadSession, ReadSessionStep},
     },
     common::{get_program_name, valid_func_name, valid_var_name},
     complete::CompletionList,
-    env::{EnvMode, EnvStackSetResult, EnvVar, Environment as _, Statuses, handle_env_return},
+    env::{
+        EnvMode, EnvStackSetResult, EnvVar, Environment as _, READ_BYTE_LIMIT, Statuses,
+        handle_env_return,
+    },
     err_fmt,
     event::{self, Event},
     exec::{
-        PartialPipes, PendingStage, abort_pipeline_from, allow_exec_with_background_jobs,
-        exec_builtin_process, exec_external_command, function_prepare_environment,
-        function_restore_environment, get_deferred_process, internal_exec, launch_stage,
-        pop_assignment_block, push_assignment_block, run_internal_process_or_short_circuit,
+        PartialPipes, PendingStage, TaskBuiltinOutput, TaskReadOperation, abort_pipeline_from,
+        allow_exec_with_background_jobs, exec_builtin_process_for_task, exec_external_command,
+        function_prepare_environment, function_restore_environment, get_deferred_process,
+        internal_exec, launch_stage, pop_assignment_block, push_assignment_block,
+        run_internal_process_or_short_circuit,
     },
     expand::{
         self, ExpandFlags, ExpandResultCode, expand_one, expand_string, expand_to_command_and_args,
     },
-    fds::{PIPE_ERROR, make_autoclose_pipes},
+    fd_ready_set::{Readiness, poll_fd_ready_or_hangup},
+    fds::{BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes},
     flog::flog,
     flogf, function,
+    input::{DecodeState, InvalidPolicy, decode_utf8},
     io::{FdOutputStream, IoBufferfill, IoChain, IoStreams, OutputStream, StringOutputStream},
     job_group::JobGroup,
     operation_context::OperationContext,
@@ -56,7 +63,8 @@ use crate::{
     task_frame::{
         AndorJobListFrame, BeginFrame, ConjunctionFrame, ForFrame, Frame, FrameStack,
         FunctionCallFrame, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, ProfileItemFinish,
-        SimpleBlockJobFrame, StageFrame, StatementFrame, SwitchFrame, WhileFrame, WhileStage,
+        SimpleBlockJobFrame, StageFrame, StatementFrame, SwitchFrame, TaskWriteOperation,
+        WhileFrame, WhileStage,
     },
     timer::push_timer,
     tokenizer::{PipeOrRedir, TokenType, variable_assignment_equals_pos},
@@ -65,8 +73,9 @@ use crate::{
 };
 use fish_common::{ScopeGuard, escape, help_section, truncate_at_nul};
 use fish_widestring::WExt as _;
-use libc::{EXIT_SUCCESS, STDERR_FILENO, STDOUT_FILENO, c_int};
+use libc::{EXIT_SUCCESS, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, c_int};
 use nix::errno::Errno;
+use std::os::fd::{FromRawFd as _, RawFd};
 use std::{io::ErrorKind, rc::Rc, sync::Arc};
 
 /// An eval_result represents evaluation errors including wildcards which failed to match, syntax
@@ -377,6 +386,9 @@ impl ExecutionContext {
                             Ok(Some(stage)) => {
                                 frame.active_process_index = Some(index);
                                 frame.active_stage_is_deferred = false;
+                                // Run the job's task stages to their first blocking point before a
+                                // stage that the job frame evaluates in place reads their output.
+                                ctx.parser().run_runnable_tasks();
                                 return Self::push_stage_frame(frame, stage);
                             }
                             Ok(None) => {
@@ -423,6 +435,7 @@ impl ExecutionContext {
                                     Ok(Some(stage)) => {
                                         frame.active_process_index = Some(dp);
                                         frame.active_stage_is_deferred = true;
+                                        ctx.parser().run_runnable_tasks();
                                         return Self::push_stage_frame(frame, stage);
                                     }
                                     Ok(None) => {
@@ -558,6 +571,8 @@ impl ExecutionContext {
             scoped_data_before: None,
             job_group_before: None,
             output_bufferfill: None,
+            write_operation: None,
+            read_operation: None,
             parsed_source,
         })))
     }
@@ -609,12 +624,118 @@ impl ExecutionContext {
     }
 
     /// Advance a shell-evaluated job stage.
+    /// Restore the scope a builtin stage replaced with its own.
+    fn restore_builtin_stage_scope(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut StageFrame,
+    ) {
+        self.restore_stage_scope(ctx, frame);
+        if let Some(saved) = frame.block_io_before.take() {
+            self.block_io = saved;
+        }
+        pop_assignment_block(ctx.parser(), frame.assignment_block.take());
+    }
+
+    /// Advance the framed IO of a stage that already ran its builtin.
+    fn step_stage_frame_io(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut StageFrame,
+    ) -> FrameAction {
+        if let Some(mut operation) = frame.write_operation.take() {
+            match write_operation_step(&mut operation) {
+                WriteOperationStep::Finished => {
+                    let status = operation.status;
+                    let process_index = stage_process_index(&frame.stage);
+                    let chain = stage_chain(&frame.stage).clone();
+                    complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+                    return FrameAction::Done(EndExecutionReason::Ok);
+                }
+                WriteOperationStep::Blocked(fd) => {
+                    frame.write_operation = Some(operation);
+                    return FrameAction::Block(WaitReason::Writable(fd));
+                }
+            }
+        }
+
+        if let Some(mut operation) = frame.read_operation.take() {
+            let status = match read_record_from_descriptor(&mut operation) {
+                Ok(status) => status,
+                Err(reason) => {
+                    frame.read_operation = Some(operation);
+                    return FrameAction::Block(reason);
+                }
+            };
+            if status != 0 {
+                let result = operation
+                    .session
+                    .abort(ctx.parser(), crate::builtins::read::record_status(status));
+                let status = result.builtin_status_code();
+                return self.finish_stage_builtin_output(ctx, frame, Some(status), vec![]);
+            }
+            let mut output = TaskBuiltinOutput::new(&operation.io_chain);
+            let step = {
+                let (out_stream, err_stream) = output.streams();
+                let mut streams = IoStreams::new(out_stream, err_stream, &operation.io_chain);
+                operation.session.accept_record(
+                    ctx.parser(),
+                    &mut streams,
+                    operation.buffer.clone(),
+                    crate::builtins::read::record_status(status),
+                )
+            };
+            let segments = output.into_segments();
+            match step {
+                ReadSessionStep::ReadAnother => {
+                    operation.buffer = WString::new();
+                    operation.unconsumed.clear();
+                    operation.nbytes = 0;
+                    frame.read_operation = Some(operation);
+                    return self.step_stage_frame_io(ctx, frame);
+                }
+                ReadSessionStep::Done(result) => {
+                    let status = result.builtin_status_code();
+                    return self.finish_stage_builtin_output(ctx, frame, Some(status), segments);
+                }
+            }
+        }
+
+        FrameAction::Done(EndExecutionReason::Ok)
+    }
+
+    /// Complete a builtin stage, writing its captured output first when it has any.
+    fn finish_stage_builtin_output(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut StageFrame,
+        status: Option<c_int>,
+        segments: Vec<crate::task_frame::WriteSegment>,
+    ) -> FrameAction {
+        if segments.is_empty() {
+            let process_index = stage_process_index(&frame.stage);
+            let chain = stage_chain(&frame.stage).clone();
+            complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+            return FrameAction::Done(EndExecutionReason::Ok);
+        }
+        frame.write_operation = Some(TaskWriteOperation {
+            segments,
+            segment: 0,
+            offset: 0,
+            status,
+        });
+        self.step_stage_frame_io(ctx, frame)
+    }
+
     fn step_stage_frame(
         &mut self,
         ctx: &mut OperationContext<'_>,
         frame: &mut StageFrame,
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
+        if frame.write_operation.is_some() || frame.read_operation.is_some() {
+            return self.step_stage_frame_io(ctx, frame);
+        }
         if let Some(reason) = child_result {
             let process_index = stage_process_index(&frame.stage);
             let chain = stage_chain(&frame.stage).clone();
@@ -647,7 +768,13 @@ impl ExecutionContext {
             }
 
             let status = ctx.parser().last_status();
-            complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+            complete_stage_process(
+                ctx.parser(),
+                &frame.job,
+                process_index,
+                &chain,
+                Some(status),
+            );
             return FrameAction::Done(reason);
         }
 
@@ -717,26 +844,73 @@ impl ExecutionContext {
         frame.block_io_before = Some(std::mem::replace(&mut self.block_io, chain));
 
         match &frame.stage {
-            PendingStage::Builtin {
-                chain,
-                piped_output_needs_buffering,
-                ..
-            } => {
+            PendingStage::Builtin { chain, .. } => {
+                let chain = chain.clone();
                 let process_index = stage_process_index(&frame.stage);
-                exec_builtin_process(
+                let process = &frame.job.processes()[process_index];
+                let process_argv = process.argv().to_vec();
+                let is_first_in_job = process.is_first_in_job;
+                let is_read = process_argv.first().is_some_and(|argv0| argv0 == "read");
+                let mut frame_read = None;
+                let mut read_status = None;
+                let mut read_segments = vec![];
+                if is_read {
+                    let mut output = TaskBuiltinOutput::new(&chain);
+                    let mut argv: Vec<&wstr> =
+                        process_argv.iter().map(|arg| arg.as_ref()).collect();
+                    let start = {
+                        let (out_stream, err_stream) = output.streams();
+                        let mut streams = IoStreams::new(out_stream, err_stream, &chain);
+                        streams.stdin_file = chain
+                            .resolve_fd(STDIN_FILENO)
+                            .map(|fd| unsafe { BorrowedFdFile::from_raw_fd(fd) });
+                        streams.stdin_is_directly_redirected = !is_first_in_job;
+                        ReadSession::start(ctx.parser(), &mut streams, &mut argv)
+                    };
+                    read_segments = output.into_segments();
+                    match start {
+                        Ok(session) if !session.stdin_is_tty() => {
+                            frame_read = Some(Box::new(TaskReadOperation {
+                                session,
+                                io_chain: chain.clone(),
+                                buffer: WString::new(),
+                                unconsumed: vec![],
+                                nbytes: 0,
+                            }));
+                        }
+                        Err(result) => {
+                            read_status = Some(result.builtin_status_code());
+                        }
+                        Ok(_) => (),
+                    }
+                }
+                if let Some(operation) = frame_read {
+                    self.restore_builtin_stage_scope(ctx, frame);
+                    frame.read_operation = Some(operation);
+                    return self.step_stage_frame_io(ctx, frame);
+                }
+                if let Some(status) = read_status {
+                    self.restore_builtin_stage_scope(ctx, frame);
+                    return self.finish_stage_builtin_output(
+                        ctx,
+                        frame,
+                        Some(status),
+                        read_segments,
+                    );
+                }
+                let (status, segments) = exec_builtin_process_for_task(
                     ctx.parser(),
                     &frame.job,
                     &frame.job.processes()[process_index],
-                    chain,
-                    *piped_output_needs_buffering,
-                )
-                .expect("a builtin stage launches");
-                self.restore_stage_scope(ctx, frame);
-                if let Some(saved) = frame.block_io_before.take() {
-                    self.block_io = saved;
-                }
-                pop_assignment_block(ctx.parser(), frame.assignment_block.take());
-                FrameAction::Done(EndExecutionReason::Ok)
+                    &chain,
+                );
+                let status = if status.is_empty() {
+                    None
+                } else {
+                    Some(status.status_value())
+                };
+                self.restore_builtin_stage_scope(ctx, frame);
+                self.finish_stage_builtin_output(ctx, frame, status, segments)
             }
             PendingStage::Function { props, argv, .. } => {
                 push_frame(Frame::FunctionCall(Box::new(FunctionCallFrame {
@@ -2835,22 +3009,36 @@ impl ExecutionContext {
 
         // Return what happened.
         if result == EndExecutionReason::Ok {
-            // Every shell-evaluated stage of a background job records a task.
-            if j.is_initially_background() {
-                for proc in processes.iter_mut() {
-                    let task_stage = match &proc.typ {
-                        ProcessType::Function { props: Some(props) } => Some(TaskStage::Function {
+            // A function or block stage before the last stage of a pipeline records a task, as does
+            // every shell-evaluated stage of a background job. The last stage and every builtin
+            // stage of a foreground pipeline stay in the task that evaluates them, because their
+            // variable and function writes belong to that task; a single-stage foreground job stays
+            // there for the same reason.
+            let job_is_background = j.is_initially_background();
+            let pipeline_has_multiple_stages = processes.len() > 1;
+            let last_process_index = processes.len() - 1;
+            for (index, proc) in processes.iter_mut().enumerate() {
+                let before_last_stage = index < last_process_index;
+                let task_stage = match &proc.typ {
+                    ProcessType::Function { props: Some(props) }
+                        if job_is_background
+                            || (pipeline_has_multiple_stages && before_last_stage) =>
+                    {
+                        Some(TaskStage::Function {
                             props: Arc::clone(props),
-                        }),
-                        ProcessType::BlockNode(statement) => {
-                            Some(TaskStage::Block(statement.clone()))
-                        }
-                        ProcessType::Builtin => Some(TaskStage::Builtin),
-                        _ => None,
-                    };
-                    if let Some(task_stage) = task_stage {
-                        proc.typ = ProcessType::Task(task_stage);
+                        })
                     }
+                    ProcessType::BlockNode(statement)
+                        if job_is_background
+                            || (pipeline_has_multiple_stages && before_last_stage) =>
+                    {
+                        Some(TaskStage::Block(statement.clone()))
+                    }
+                    ProcessType::Builtin if job_is_background => Some(TaskStage::Builtin),
+                    _ => None,
+                };
+                if let Some(task_stage) = task_stage {
+                    proc.typ = ProcessType::Task(task_stage);
                 }
             }
 
@@ -3057,6 +3245,129 @@ fn job_node_wants_timing(job_node: &ast::JobPipeline) -> bool {
     false
 }
 
+/// What one step of a buffered write did.
+enum WriteOperationStep {
+    /// All segments are written.
+    Finished,
+    /// The descriptor has no space; the task waits for it to be writable.
+    Blocked(RawFd),
+}
+
+/// Write as much of `operation` as the descriptors accept.
+fn write_operation_step(operation: &mut TaskWriteOperation) -> WriteOperationStep {
+    while operation.segment < operation.segments.len() {
+        let fd = operation.segments[operation.segment].fd;
+        let offset = operation.offset;
+        if !poll_fd_ready_or_hangup(fd, Readiness::Writable) {
+            return WriteOperationStep::Blocked(fd);
+        }
+        let remaining = &operation.segments[operation.segment].bytes[offset..];
+        // A writable pipe guarantees room for a chunk no larger than its buffer, so the write
+        // cannot block the task.
+        let chunk = remaining.len().min(libc::PIPE_BUF as usize);
+        let bytes = &remaining[..chunk];
+        let written =
+            unsafe { libc::write(fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len()) };
+        if written > 0 {
+            operation.offset += written as usize;
+            if operation.offset == operation.segments[operation.segment].bytes.len() {
+                operation.segment += 1;
+                operation.offset = 0;
+            }
+            continue;
+        }
+        if written == 0 {
+            operation.segment += 1;
+            operation.offset = 0;
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return WriteOperationStep::Blocked(fd),
+            Some(libc::EPIPE) => {
+                operation.status = Some(128 + libc::SIGPIPE);
+                operation.segment = operation.segments.len();
+                operation.offset = 0;
+            }
+            _ => {
+                operation.status = Some(1);
+                operation.segment = operation.segments.len();
+                operation.offset = 0;
+            }
+        }
+    }
+    WriteOperationStep::Finished
+}
+
+/// Read one `read` record from the descriptor without blocking.
+///
+/// Returns the record's status, or the readiness the task must wait for when the descriptor has no
+/// byte available.
+fn read_record_from_descriptor(operation: &mut TaskReadOperation) -> Result<c_int, WaitReason> {
+    let fd = operation.session.stdin_fd();
+    let boundary = operation.session.record_boundary();
+    loop {
+        if !poll_fd_ready_or_hangup(fd, Readiness::Readable) {
+            return Err(WaitReason::Readable(fd));
+        }
+        let mut byte = [0_u8; 1];
+        let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast::<libc::c_void>(), 1) };
+        if read == 1 {
+            operation.nbytes += 1;
+            operation.unconsumed.push(byte[0]);
+            match decode_utf8(
+                &mut operation.buffer,
+                InvalidPolicy::Passthrough,
+                &mut operation.unconsumed,
+            ) {
+                DecodeState::Incomplete => continue,
+                DecodeState::Complete => {
+                    operation.unconsumed.clear();
+                    if operation.nbytes > READ_BYTE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        // Historical behavior: do not include the codepoint that made us overflow.
+                        let chars = operation.buffer.len();
+                        operation.buffer.truncate(chars - 1);
+                        return Ok(STATUS_READ_TOO_MUCH);
+                    }
+                    let ch = *operation.buffer.as_char_slice().last().unwrap();
+                    match boundary {
+                        ReadRecordBoundary::Line { split_null } => {
+                            if ch == if split_null { '\0' } else { '\n' } {
+                                operation.buffer.pop();
+                                return Ok(0);
+                            }
+                        }
+                        ReadRecordBoundary::Chars { nchars, split_null } => {
+                            if ch == if split_null { '\0' } else { '\n' } {
+                                operation.buffer.pop();
+                                return Ok(0);
+                            }
+                            if nchars.get() <= operation.buffer.len() {
+                                return Ok(0);
+                            }
+                        }
+                    }
+                }
+                DecodeState::Error => unreachable!(),
+            }
+        } else if read == 0 {
+            if operation.buffer.is_empty() {
+                return Ok(STATUS_CMD_ERROR);
+            }
+            return Ok(0);
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => return Err(WaitReason::Readable(fd)),
+                _ => return Ok(STATUS_CMD_ERROR),
+            }
+        }
+    }
+}
+
 /// Return the descriptors a pending stage runs with.
 fn stage_chain(stage: &PendingStage) -> &IoChain {
     match stage {
@@ -3081,10 +3392,12 @@ fn complete_stage_process(
     job: &Job,
     process_index: usize,
     chain: &IoChain,
-    status: c_int,
+    status: Option<c_int>,
 ) {
     let process = &job.processes()[process_index];
-    process.status.set(ProcStatus::from_exit_code(status));
+    if let Some(status) = status {
+        process.status.set(ProcStatus::from_exit_code(status));
+    }
     run_internal_process_or_short_circuit(parser, job, process, vec![], vec![], chain);
 }
 
@@ -3166,6 +3479,19 @@ impl Parser {
             }
         }
 
+        if let Some(operation) = self
+            .task_mut(task_id)
+            .and_then(|task| task.take_write_operation())
+        {
+            return self.step_task_write_operation(task_id, operation, previous_task);
+        }
+        if self
+            .task(task_id)
+            .is_some_and(|task| task.has_read_operation())
+        {
+            return self.step_task_read(task_id, previous_task);
+        }
+
         if builtin_stage {
             let job = self
                 .job_with_internal_id(job_id)
@@ -3175,13 +3501,26 @@ impl Parser {
                 .iter()
                 .find(|process| process.task_id.get() == Some(&task_id))
                 .expect("the builtin stage records its process");
-            let result =
-                exec_builtin_process(self, &job, process, &io_chain, !process.is_last_in_job);
-            if result.is_err() {
-                process.mark_aborted_before_launch();
+            if process.argv().first().is_some_and(|argv0| argv0 == "read") {
+                return self.start_task_read(task_id, &job, process, &io_chain, previous_task);
             }
-            self.finish_stage_task(task_id, None, previous_task);
-            return true;
+            let (status, segments) = exec_builtin_process_for_task(self, &job, process, &io_chain);
+            let status = if status.is_empty() {
+                None
+            } else {
+                Some(status.status_value())
+            };
+            if segments.is_empty() {
+                self.finish_stage_task(task_id, status, previous_task);
+                return true;
+            }
+            let operation = TaskWriteOperation {
+                segments,
+                segment: 0,
+                offset: 0,
+                status,
+            };
+            return self.step_task_write_operation(task_id, operation, previous_task);
         }
 
         let mut execution_ctx = ExecutionContext::new(source, io_chain);
@@ -3216,6 +3555,167 @@ impl Parser {
         }
     }
 
+    /// Advance the buffered output of a builtin stage task; return whether the task finished.
+    fn step_task_write_operation(
+        &mut self,
+        task_id: TaskId,
+        mut operation: TaskWriteOperation,
+        previous_task: TaskId,
+    ) -> bool {
+        match write_operation_step(&mut operation) {
+            WriteOperationStep::Finished => {
+                let status = operation.status;
+                self.finish_stage_task(task_id, status, previous_task);
+                true
+            }
+            WriteOperationStep::Blocked(fd) => {
+                if let Some(task) = self.task_mut(task_id) {
+                    task.set_write_operation(operation);
+                    let _ = task.transition_lifecycle_to(TaskLifecycle::Blocked);
+                }
+                self.set_current_task(previous_task);
+                self.register_blocked(task_id, WaitReason::Writable(fd));
+                false
+            }
+        }
+    }
+
+    /// Start a task that runs the `read` builtin through record frames.
+    fn start_task_read(
+        &mut self,
+        task_id: TaskId,
+        job: &Job,
+        process: &Process,
+        io_chain: &IoChain,
+        previous_task: TaskId,
+    ) -> bool {
+        let mut output = TaskBuiltinOutput::new(io_chain);
+        let mut argv: Vec<&wstr> = process.argv().iter().map(|arg| arg.as_ref()).collect();
+        let start = {
+            let (out_stream, err_stream) = output.streams();
+            let mut streams = IoStreams::new(out_stream, err_stream, io_chain);
+            streams.stdin_file = io_chain
+                .resolve_fd(STDIN_FILENO)
+                .map(|fd| unsafe { BorrowedFdFile::from_raw_fd(fd) });
+            streams.stdin_is_directly_redirected = !process.is_first_in_job;
+            ReadSession::start(self, &mut streams, &mut argv)
+        };
+        let segments = output.into_segments();
+        match start {
+            Err(result) => {
+                let status = result.builtin_status_code();
+                self.finish_stage_with_output(task_id, Some(status), segments, previous_task)
+            }
+            Ok(session) if session.stdin_is_tty() => {
+                // A terminal read is the task's terminal-read stop (§5.4), which belongs to the
+                // task suspension work; until then the read runs in place.
+                let (status, more) = exec_builtin_process_for_task(self, job, process, io_chain);
+                let status = if status.is_empty() {
+                    None
+                } else {
+                    Some(status.status_value())
+                };
+                let mut all = segments;
+                all.extend(more);
+                self.finish_stage_with_output(task_id, status, all, previous_task)
+            }
+            Ok(session) => {
+                let operation = TaskReadOperation {
+                    session,
+                    io_chain: io_chain.clone(),
+                    buffer: WString::new(),
+                    unconsumed: vec![],
+                    nbytes: 0,
+                };
+                if let Some(task) = self.task_mut(task_id) {
+                    task.set_read_operation(Box::new(operation));
+                }
+                self.step_task_read(task_id, previous_task)
+            }
+        }
+    }
+
+    /// Advance the record a read builtin stage task receives.
+    fn step_task_read(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
+        loop {
+            let mut operation = self
+                .task_mut(task_id)
+                .and_then(|task| task.take_read_operation())
+                .expect("the task records its read operation");
+            let status = match read_record_from_descriptor(&mut operation) {
+                Ok(status) => status,
+                Err(reason) => {
+                    if let Some(task) = self.task_mut(task_id) {
+                        task.set_read_operation(operation);
+                        let _ = task.transition_lifecycle_to(TaskLifecycle::Blocked);
+                    }
+                    self.set_current_task(previous_task);
+                    self.register_blocked(task_id, reason);
+                    return false;
+                }
+            };
+            if status != 0 {
+                let result = operation
+                    .session
+                    .abort(self, crate::builtins::read::record_status(status));
+                let status = result.builtin_status_code();
+                return self.finish_stage_with_output(task_id, Some(status), vec![], previous_task);
+            }
+            let mut output = TaskBuiltinOutput::new(&operation.io_chain);
+            let step = {
+                let (out_stream, err_stream) = output.streams();
+                let mut streams = IoStreams::new(out_stream, err_stream, &operation.io_chain);
+                operation.session.accept_record(
+                    self,
+                    &mut streams,
+                    operation.buffer.clone(),
+                    crate::builtins::read::record_status(status),
+                )
+            };
+            let segments = output.into_segments();
+            match step {
+                ReadSessionStep::ReadAnother => {
+                    operation.buffer = WString::new();
+                    operation.unconsumed.clear();
+                    operation.nbytes = 0;
+                    if let Some(task) = self.task_mut(task_id) {
+                        task.set_read_operation(operation);
+                    }
+                }
+                ReadSessionStep::Done(result) => {
+                    let status = result.builtin_status_code();
+                    return self.finish_stage_with_output(
+                        task_id,
+                        Some(status),
+                        segments,
+                        previous_task,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Finish a minimal stage task with the output its builtin produced.
+    fn finish_stage_with_output(
+        &mut self,
+        task_id: TaskId,
+        status: Option<c_int>,
+        segments: Vec<crate::task_frame::WriteSegment>,
+        previous_task: TaskId,
+    ) -> bool {
+        if segments.is_empty() {
+            self.finish_stage_task(task_id, status, previous_task);
+            return true;
+        }
+        let operation = TaskWriteOperation {
+            segments,
+            segment: 0,
+            offset: 0,
+            status,
+        };
+        self.step_task_write_operation(task_id, operation, previous_task)
+    }
+
     /// Finish a stage task, recording the status of `stage` when it has one.
     fn finish_stage_task(&mut self, task_id: TaskId, status: Option<c_int>, previous_task: TaskId) {
         if let Some(task) = self.task_mut(task_id) {
@@ -3230,14 +3730,12 @@ impl Parser {
         let Some(stage) = self.task_mut(task_id).and_then(|task| task.take_stage()) else {
             return;
         };
-        if let Some(status) = status {
-            self.complete_stage(task_id, stage, status);
-        }
+        self.complete_stage(task_id, stage, status);
         let _ = self.remove_task(task_id);
     }
 
     /// Record the completion of the stage `stage` with `status`.
-    fn complete_stage(&mut self, task_id: TaskId, stage: StageTask, status: c_int) {
+    fn complete_stage(&mut self, task_id: TaskId, stage: StageTask, status: Option<c_int>) {
         let Some(job) = self.job_with_internal_id(stage.job) else {
             return;
         };
@@ -3249,7 +3747,9 @@ impl Parser {
             return;
         };
 
-        process.status.set(ProcStatus::from_exit_code(status));
+        if let Some(status) = status {
+            process.status.set(ProcStatus::from_exit_code(status));
+        }
 
         let mut io_chain = stage.io_chain;
         let mut buffered = vec![];
