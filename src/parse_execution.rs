@@ -3467,7 +3467,7 @@ impl Parser {
     }
 
     /// The job and process index of the stage the current evaluation waits for input of.
-    fn current_stage_position(&self) -> Option<(InternalJobId, usize)> {
+    pub(crate) fn current_stage_position(&self) -> Option<(InternalJobId, usize)> {
         let job_id = self.current_stage_job()?;
         if let Some(stage) = self.task(self.current_task_id()).and_then(Task::stage) {
             let job = self.job_with_internal_id(stage.job)?;
@@ -3481,7 +3481,12 @@ impl Parser {
     }
 
     /// Return whether `id` consumes a later stage of the same pipeline.
-    fn is_later_stage_of(&self, id: TaskId, job_id: InternalJobId, index: usize) -> bool {
+    pub(crate) fn is_later_stage_of(
+        &self,
+        id: TaskId,
+        job_id: InternalJobId,
+        index: usize,
+    ) -> bool {
         let Some(stage) = self.task(id).and_then(Task::stage) else {
             return false;
         };
@@ -3530,8 +3535,8 @@ impl Parser {
                 break;
             }
         }
-        for task_id in deferred {
-            self.push_runnable_task(task_id);
+        for task_id in &deferred {
+            self.push_runnable_task(*task_id);
         }
         if !ran && std::env::var_os("FISH_TASK_DEBUG").is_some() {
             let current = self.current_task_id();

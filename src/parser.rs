@@ -1382,28 +1382,42 @@ impl Parser {
     }
 
     /// Run the scheduler until the blocked task `target` is woken.
+    ///
+    /// A task whose evaluation blocks on a job runs that job's earlier stages; a later stage of
+    /// the same pipeline consumes output this evaluation has not produced, so it remains runnable
+    /// without being run here.
     pub(crate) fn run_scheduler_until(&mut self, target: TaskId) {
+        let position = self.current_stage_position();
+        let mut deferred = Vec::new();
         loop {
             while let Some(id) = self.take_runnable_task() {
                 if id == self.session_task {
                     continue;
                 }
-                self.step_stage_task(id);
+                if position.is_some_and(|(job_id, index)| self.is_later_stage_of(id, job_id, index))
+                {
+                    deferred.push(id);
+                } else {
+                    self.step_stage_task(id);
+                }
             }
             self.wake_ready_tasks();
             if self.scheduler.reason(target).is_none()
                 || signal_check_cancel() != 0
                 || fish_is_unwinding_for_exit()
             {
-                return;
+                break;
             }
             let _ = self.wait_for_events(None);
             if self.scheduler.reason(target).is_none()
                 || signal_check_cancel() != 0
                 || fish_is_unwinding_for_exit()
             {
-                return;
+                break;
             }
+        }
+        for id in deferred {
+            self.push_runnable_task(id);
         }
     }
 
