@@ -3,7 +3,7 @@ use crate::err_fmt;
 use crate::job_group::{JobId, MaybeJobId};
 use crate::proc::{InternalJobId, Job, Pid, proc_clean_jobs, proc_wait_any};
 use crate::signal::SigChecker;
-use crate::wait_handle::{WaitHandleRef, WaitHandleStore};
+use crate::wait_handle::{TaskJobCompletion, WaitHandleRef, WaitHandleStore};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
@@ -88,6 +88,8 @@ enum WaitTarget {
     Job(Rc<Job>),
     /// A child process completes.
     Handle(WaitHandleRef),
+    /// A background job whose stages are all tasks has already completed.
+    Completion(TaskJobCompletion),
 }
 
 impl WaitTarget {
@@ -100,6 +102,11 @@ impl WaitTarget {
                 identity
             }
             WaitTarget::Handle(handle) => handle.pid.to_wstring(),
+            WaitTarget::Completion(completion) => {
+                let mut identity = WString::from(L!("%"));
+                identity.push_utfstr(&completion.job_id.to_wstring());
+                identity
+            }
         }
     }
 
@@ -110,6 +117,7 @@ impl WaitTarget {
                 .is_completed()
                 .then(|| job.statuses().map_or(0, |statuses| statuses.status)),
             WaitTarget::Handle(handle) => handle.status(),
+            WaitTarget::Completion(completion) => Some(completion.status),
         }
     }
 
@@ -119,16 +127,21 @@ impl WaitTarget {
     }
 }
 
-/// Resolve a job spec `%N` to its job.
-fn job_for_spec(parser: &Parser, spec: &wstr) -> Option<Rc<Job>> {
+/// Resolve a job spec `%N` to its job identifier.
+fn job_id_for_spec(spec: &wstr) -> Option<MaybeJobId> {
     let job_id = fish_wcstoi(&spec[1..]).ok()?;
-    let job_id = if job_id == 0 {
-        JobId::NONE
+    if job_id == 0 {
+        Some(JobId::NONE)
     } else {
         let job_id = u32::try_from(job_id).ok()?;
         let job_id = NonZeroU32::try_from(job_id).ok()?;
-        MaybeJobId(Some(JobId::new(job_id)))
-    };
+        Some(MaybeJobId(Some(JobId::new(job_id))))
+    }
+}
+
+/// Resolve a job spec `%N` to its job.
+fn job_for_spec(parser: &Parser, spec: &wstr) -> Option<Rc<Job>> {
+    let job_id = job_id_for_spec(spec)?;
     parser.job_with_id(job_id)
 }
 
@@ -186,6 +199,11 @@ fn wait_for_targets(
                         .mut_wait_handles()
                         .remove_by_pid(process.pid().unwrap());
                 }
+                // A task-only job that completed during this wait has already been recorded for a
+                // later wait; observing the job entry consumes that record too.
+                parser.remove_task_job_completion(job.internal_job_id);
+            } else if let WaitTarget::Completion(completion) = target {
+                parser.remove_task_job_completion(completion.internal_job_id);
             }
             if any_flag {
                 return BuiltinResult::from_dynamic(last_status);
@@ -290,10 +308,18 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
     proc_clean_jobs(parser);
 
     if w.wopt_index == argc {
+        // Completed task-only jobs were recorded before their entries were removed; a wait
+        // observes them in completion order, then the still-running jobs.
+        for completion in parser.task_job_completions() {
+            targets.push(WaitTarget::Completion(*completion));
+        }
         // No operands: observe every waitable background job other than the job of the calling
         // task. A job whose task stage is the calling task cannot complete while that task waits.
         for job in parser.jobs() {
-            if !can_wait_on_job(job) || parser.job_contains_calling_task(job) {
+            if !job.flags().is_group_root
+                || !can_wait_on_job(job)
+                || parser.job_contains_calling_task(job)
+            {
                 continue;
             }
             targets.push(WaitTarget::Job(Rc::clone(job)));
@@ -304,7 +330,7 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             .iter()
             .filter_map(|target| match target {
                 WaitTarget::Job(job) => Some(job.internal_job_id),
-                WaitTarget::Handle(_) => None,
+                WaitTarget::Handle(_) | WaitTarget::Completion(_) => None,
             })
             .collect();
         for handle in parser.wait_handles().get_list() {
@@ -319,10 +345,21 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
     for item in &argv[optind..argc] {
         if item.char_at(0) == '%' {
             let Some(job) = job_for_spec(parser, item) else {
-                err_fmt!("No suitable job: %s", item)
-                    .cmd(cmd)
-                    .finish(streams);
-                return Err(STATUS_INVALID_ARGS);
+                let completion = job_id_for_spec(item).and_then(|job_id| {
+                    parser
+                        .task_job_completions()
+                        .iter()
+                        .find(|completion| completion.job_id == job_id)
+                        .copied()
+                });
+                let Some(completion) = completion else {
+                    err_fmt!("No suitable job: %s", item)
+                        .cmd(cmd)
+                        .finish(streams);
+                    return Err(STATUS_INVALID_ARGS);
+                };
+                targets.push(WaitTarget::Completion(completion));
+                continue;
             };
             if parser.job_contains_calling_task(&job) {
                 err_fmt!("%s: the calling task's own job", item)

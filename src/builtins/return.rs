@@ -70,6 +70,7 @@ pub fn r#return(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]
         retval = 256 - (retval % 256).abs();
     }
 
+    let status = retval;
     let retval = BuiltinResult::from_dynamic(retval);
 
     // If we're not in a function, exit the current script (but not an interactive shell) when the
@@ -80,7 +81,7 @@ pub fn r#return(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]
                 parser.libdata_mut().exit_current_script = true;
             }
         } else {
-            parser.finish_current_task();
+            parser.finish_current_task_with_status(status);
         }
         return retval;
     }

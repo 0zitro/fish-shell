@@ -1,3 +1,4 @@
+use crate::job_group::MaybeJobId;
 use crate::prelude::*;
 use crate::proc::{InternalJobId, Pid};
 use std::cell::Cell;
@@ -49,6 +50,17 @@ impl WaitHandle {
 }
 
 pub type WaitHandleRef = Rc<WaitHandle>;
+
+/// The completion of a background job whose stages are all tasks.
+///
+/// Such a job has no child process whose wait handle could record the status, so the job entry
+/// carries it until a wait observes the completion.
+#[derive(Clone, Copy)]
+pub struct TaskJobCompletion {
+    pub internal_job_id: InternalJobId,
+    pub job_id: MaybeJobId,
+    pub status: i32,
+}
 
 const WAIT_HANDLE_STORE_DEFAULT_LIMIT: usize = 1024;
 

@@ -37,7 +37,7 @@ use crate::{
     },
     task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
-    wait_handle::WaitHandleStore,
+    wait_handle::{TaskJobCompletion, WaitHandleStore},
     wutil::perror_nix,
 };
 use assert_matches::assert_matches;
@@ -406,6 +406,9 @@ pub struct Parser {
     /// and have been reaped, but may still be wait'ed on.
     wait_handles: WaitHandleStore,
 
+    /// The completed background jobs whose stages are all tasks, in completion order.
+    task_job_completions: Vec<TaskJobCompletion>,
+
     /// The suspensions whose shell ends are open, for a later `resume`.
     suspensions: BTreeMap<SuspensionHandle, Arc<SuspensionRecord>>,
 
@@ -483,6 +486,7 @@ impl Parser {
             current_filename: ScopedRefCell::new(None),
             job_list: Default::default(),
             wait_handles: Default::default(),
+            task_job_completions: Vec::new(),
             suspensions: Default::default(),
             tasks,
             current_task: session_task,
@@ -1156,6 +1160,11 @@ impl Parser {
         self.scheduler.pop()
     }
 
+    /// Record `id` as the next runnable task.
+    pub(crate) fn push_runnable_task_front(&mut self, id: TaskId) {
+        self.scheduler.push_front(id);
+    }
+
     /// Return the job `id` denotes.
     pub(crate) fn job_with_internal_id(&self, id: InternalJobId) -> Option<Rc<Job>> {
         self.job_list
@@ -1209,6 +1218,12 @@ impl Parser {
     /// Return whether the evaluator runs the session task.
     pub(crate) fn current_task_is_session(&self) -> bool {
         self.current_task == self.session_task
+    }
+
+    /// Finish the task the evaluator runs with the status its evaluation finishes at.
+    pub(crate) fn finish_current_task_with_status(&mut self, status: c_int) {
+        self.current_task_mut().set_completion_status(status);
+        self.finish_current_task();
     }
 
     /// Finish the task the evaluator runs.
@@ -1392,6 +1407,22 @@ impl Parser {
     }
     pub fn mut_wait_handles(&mut self) -> &mut WaitHandleStore {
         &mut self.wait_handles
+    }
+
+    /// Record the completion of a background job whose stages are all tasks.
+    pub(crate) fn record_task_job_completion(&mut self, completion: TaskJobCompletion) {
+        self.task_job_completions.push(completion);
+    }
+
+    /// Return the recorded task-only job completions in completion order.
+    pub(crate) fn task_job_completions(&self) -> &[TaskJobCompletion] {
+        &self.task_job_completions
+    }
+
+    /// Forget the completion of the task-only job `internal_job_id`.
+    pub(crate) fn remove_task_job_completion(&mut self, internal_job_id: InternalJobId) {
+        self.task_job_completions
+            .retain(|completion| completion.internal_job_id != internal_job_id);
     }
 
     /// Get and set the last proc statuses.

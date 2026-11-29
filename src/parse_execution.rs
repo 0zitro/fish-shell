@@ -53,8 +53,9 @@ use crate::{
     path::{path_as_implicit_cd, path_try_get_path},
     prelude::*,
     proc::{
-        ConcreteAssignment, Job, JobControl, JobProperties, ProcStatus, Process, ProcessType,
-        TaskStage, get_job_control_mode, job_reap, no_exec, process_mark_finished_children,
+        ConcreteAssignment, InternalJobId, Job, JobControl, JobProperties, ProcStatus, Process,
+        ProcessType, TaskStage, get_job_control_mode, job_reap, no_exec,
+        process_mark_finished_children,
     },
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
@@ -388,7 +389,8 @@ impl ExecutionContext {
                                 frame.active_stage_is_deferred = false;
                                 // Run the job's task stages to their first blocking point before a
                                 // stage that the job frame evaluates in place reads their output.
-                                ctx.parser().run_runnable_tasks();
+                                ctx.parser()
+                                    .run_runnable_tasks_of_job(frame.job.internal_job_id);
                                 return Self::push_stage_frame(frame, stage);
                             }
                             Ok(None) => {
@@ -435,7 +437,8 @@ impl ExecutionContext {
                                     Ok(Some(stage)) => {
                                         frame.active_process_index = Some(dp);
                                         frame.active_stage_is_deferred = true;
-                                        ctx.parser().run_runnable_tasks();
+                                        ctx.parser()
+                                            .run_runnable_tasks_of_job(frame.job.internal_job_id);
                                         return Self::push_stage_frame(frame, stage);
                                     }
                                     Ok(None) => {
@@ -848,7 +851,7 @@ impl ExecutionContext {
                 let chain = chain.clone();
                 let process_index = stage_process_index(&frame.stage);
                 let process = &frame.job.processes()[process_index];
-                let process_argv = process.argv().to_vec();
+                let process_argv = process.argv().clone();
                 let is_first_in_job = process.is_first_in_job;
                 let is_read = process_argv.first().is_some_and(|argv0| argv0 == "read");
                 let mut frame_read = None;
@@ -3264,7 +3267,7 @@ fn write_operation_step(operation: &mut TaskWriteOperation) -> WriteOperationSte
         let remaining = &operation.segments[operation.segment].bytes[offset..];
         // A writable pipe guarantees room for a chunk no larger than its buffer, so the write
         // cannot block the task.
-        let chunk = remaining.len().min(libc::PIPE_BUF as usize);
+        let chunk = remaining.len().min(libc::PIPE_BUF);
         let bytes = &remaining[..chunk];
         let written =
             unsafe { libc::write(fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len()) };
@@ -3286,12 +3289,19 @@ fn write_operation_step(operation: &mut TaskWriteOperation) -> WriteOperationSte
             Some(libc::EINTR) => continue,
             Some(libc::EAGAIN) => return WriteOperationStep::Blocked(fd),
             Some(libc::EPIPE) => {
-                operation.status = Some(128 + libc::SIGPIPE);
+                if operation.status.is_none_or(|status| status == 0) {
+                    operation.status = Some(128 + libc::SIGPIPE);
+                }
                 operation.segment = operation.segments.len();
                 operation.offset = 0;
             }
             _ => {
-                operation.status = Some(1);
+                if let Some(errno) = err.raw_os_error() {
+                    crate::wutil::perror_nix("write", nix::errno::Errno::from_raw(errno));
+                }
+                if operation.status.is_none_or(|status| status == 0) {
+                    operation.status = Some(1);
+                }
                 operation.segment = operation.segments.len();
                 operation.offset = 0;
             }
@@ -3319,7 +3329,7 @@ fn read_record_from_descriptor(operation: &mut TaskReadOperation) -> Result<c_in
             match decode_utf8(
                 &mut operation.buffer,
                 InvalidPolicy::Passthrough,
-                &mut operation.unconsumed,
+                &operation.unconsumed,
             ) {
                 DecodeState::Incomplete => continue,
                 DecodeState::Complete => {
@@ -3414,6 +3424,34 @@ fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
 }
 
 impl Parser {
+    /// Run every runnable task of the job `job_id` until none remains runnable.
+    pub(crate) fn run_runnable_tasks_of_job(&mut self, job_id: InternalJobId) {
+        loop {
+            let mut matching = Vec::new();
+            let mut others = Vec::new();
+            while let Some(id) = self.take_runnable_task() {
+                let belongs = self
+                    .task(id)
+                    .and_then(|task| task.stage())
+                    .is_some_and(|stage| stage.job == job_id);
+                if belongs {
+                    matching.push(id);
+                } else {
+                    others.push(id);
+                }
+            }
+            for id in others.into_iter().rev() {
+                self.push_runnable_task_front(id);
+            }
+            if matching.is_empty() {
+                return;
+            }
+            for id in matching {
+                self.step_stage_task(id);
+            }
+        }
+    }
+
     /// Run every runnable task until no task is runnable and none becomes ready.
     pub fn run_runnable_tasks(&mut self) {
         loop {
@@ -3433,9 +3471,12 @@ impl Parser {
             .task(task_id)
             .is_some_and(|task| task.lifecycle() == TaskLifecycle::Finished)
         {
-            // `exec` in the task finished its evaluation; complete the stage with the command's
-            // status rather than resuming frames that were discarded.
-            let status = self.last_status();
+            // `exec`, `exit` or `return` in the task finished its evaluation; complete the stage
+            // with the status that evaluation recorded.
+            let status = self
+                .task(task_id)
+                .and_then(|task| task.completion_status())
+                .unwrap_or_else(|| self.last_status());
             let previous_task = self.current_task_id();
             self.finish_stage_task(task_id, Some(status), previous_task);
             return true;
@@ -3541,7 +3582,10 @@ impl Parser {
                 false
             }
             EvalOutcome::Completed(_reason) => {
-                let status = self.last_status();
+                let status = self
+                    .task(task_id)
+                    .and_then(|task| task.completion_status())
+                    .unwrap_or_else(|| self.last_status());
                 // Control flow ends the task, not the tasks that run after it.
                 {
                     let libdata = self.libdata_mut();

@@ -15,7 +15,7 @@ pub fn exit(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) ->
     if parser.current_task_is_session() || parser.is_evaluating_file() {
         parser.libdata_mut().exit_current_script = true;
     } else {
-        parser.finish_current_task();
+        parser.finish_current_task_with_status(retval);
     }
 
     BuiltinResult::from_dynamic(retval)

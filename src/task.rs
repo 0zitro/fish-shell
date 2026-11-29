@@ -17,6 +17,7 @@ use crate::proc::{InternalJobId, JobGroupRef};
 use crate::task_frame::{FrameStack, TaskWriteOperation};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::os::raw::c_int;
 use std::sync::Arc;
 
 /// The lifecycle stage of a task.
@@ -251,6 +252,7 @@ pub(crate) struct Task {
     event_handlers: Vec<Arc<EventHandler>>,
     write_operation: Option<TaskWriteOperation>,
     read_operation: Option<Box<crate::exec::TaskReadOperation>>,
+    completion_status: Option<c_int>,
 }
 
 impl Task {
@@ -273,6 +275,7 @@ impl Task {
             event_handlers: Vec::new(),
             write_operation: None,
             read_operation: None,
+            completion_status: None,
         }
     }
 
@@ -289,7 +292,18 @@ impl Task {
             event_handlers: Vec::new(),
             write_operation: None,
             read_operation: None,
+            completion_status: None,
         }
+    }
+
+    /// Record the status at which the task's evaluation finishes.
+    pub fn set_completion_status(&mut self, status: c_int) {
+        self.completion_status = Some(status);
+    }
+
+    /// Return the status at which the task's evaluation finishes.
+    pub fn completion_status(&self) -> Option<c_int> {
+        self.completion_status
     }
 
     /// Return whether the task is receiving a read record.
@@ -381,6 +395,7 @@ impl Task {
             event_handlers: Vec::new(),
             write_operation: None,
             read_operation: None,
+            completion_status: None,
         }
     }
 
@@ -464,6 +479,11 @@ impl Scheduler {
     /// Record `id` as runnable.
     pub fn push(&mut self, id: TaskId) {
         self.runnable.push_back(id);
+    }
+
+    /// Record `id` as the next runnable task.
+    pub fn push_front(&mut self, id: TaskId) {
+        self.runnable.push_front(id);
     }
 
     /// Return the next runnable task.

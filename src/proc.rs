@@ -22,7 +22,7 @@ use crate::{
     redirection::RedirectionSpecList,
     signal::{RawSignal, signal_set_handlers_once},
     topic_monitor::{self, GenerationsList, Topic},
-    wait_handle::{WaitHandle, WaitHandleRef, WaitHandleStore},
+    wait_handle::{TaskJobCompletion, WaitHandle, WaitHandleRef, WaitHandleStore},
     wutil::{fish_wcstoul, perror_nix, wbasename},
 };
 use fish_common::{Timepoint, escape, timef};
@@ -983,6 +983,19 @@ impl Job {
         assert!(!self.processes().is_empty());
         self.processes().iter().all(|p| p.is_completed())
     }
+
+    /// Return whether the job has no process stages and at least one task stage.
+    ///
+    /// Such a job has no child wait handle, so its completion status is held by the job entry
+    /// until a wait observes it.
+    pub fn is_task_only(&self) -> bool {
+        !self.is_foreground()
+            && self.external_procs().next().is_none()
+            && self
+                .processes()
+                .iter()
+                .any(|process| process.task_id.get().is_some())
+    }
     /// The job is in a stopped state
     /// Return true if all processes in the job are stopped or completed, and there is at least one
     /// stopped process.
@@ -1832,6 +1845,22 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
     // Generate process_exit events for finished processes.
     for j in parser.jobs() {
         generate_process_exit_events(j, &mut exit_events);
+    }
+
+    // A completed background job whose stages are all tasks has no child wait handle; record its
+    // status for a later wait before the job entry is removed.
+    let task_completions: Vec<TaskJobCompletion> = parser
+        .jobs()
+        .iter()
+        .filter(|job| job.is_completed() && should_process_job(job) && job.is_task_only())
+        .map(|job| TaskJobCompletion {
+            internal_job_id: job.internal_job_id,
+            job_id: job.job_id(),
+            status: job.statuses().map_or(0, |statuses| statuses.status),
+        })
+        .collect();
+    for completion in task_completions {
+        parser.record_task_job_completion(completion);
     }
 
     // Remove completed, processable jobs from our job list.
