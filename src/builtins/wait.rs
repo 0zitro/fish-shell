@@ -164,12 +164,12 @@ fn wait_for_targets(
 
     loop {
         // Run tasks that can run and collect the jobs that completed before waiting for an event.
-        parser.run_runnable_tasks();
+        let _ = parser.run_scheduler(None);
         proc_clean_jobs(parser);
         // A reaped child can satisfy a blocked stage task; that task must run before the wait
         // sleeps, or the pipe it owns stays open and the waited job never completes.
         parser.wake_ready_tasks();
-        parser.run_runnable_tasks();
+        let _ = parser.run_scheduler(None);
 
         let mut any_observed = false;
         for (index, target) in targets.iter().enumerate() {

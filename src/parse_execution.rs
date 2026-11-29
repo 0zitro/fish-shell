@@ -499,7 +499,7 @@ impl ExecutionContext {
                             .iter()
                             .any(|process| !process.is_completed() && !process.is_stopped())
                         {
-                            ctx.parser().run_runnable_tasks();
+                            let _ = ctx.parser().run_scheduler(None);
                             process_mark_finished_children(
                                 ctx.parser(),
                                 true,
@@ -3466,19 +3466,6 @@ impl Parser {
     /// Run the ordered scheduler while a task waits on a descriptor; return whether a task ran.
     pub(crate) fn pump_runnable_tasks(&mut self) -> bool {
         self.run_scheduler(None)
-    }
-
-    /// Run every runnable task until no task is runnable and none becomes ready.
-    pub fn run_runnable_tasks(&mut self) {
-        loop {
-            while let Some(task_id) = self.take_runnable_task() {
-                self.step_stage_task(task_id);
-            }
-            self.wake_ready_tasks();
-            if !self.scheduler_has_runnable_tasks() {
-                return;
-            }
-        }
     }
 
     /// Advance one stage task by one step; return whether the task finished.

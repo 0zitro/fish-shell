@@ -1412,6 +1412,11 @@ impl Parser {
         ran
     }
 
+    /// Run the scheduler until no task is runnable and none becomes ready.
+    pub fn run_scheduler_to_quiescence(&mut self) {
+        let _ = self.run_scheduler(None);
+    }
+
     /// Reap the children that finished and wake the tasks their completion satisfies.
     pub(crate) fn reap_and_wake(&mut self) {
         process_mark_finished_children(self, /*block_ok=*/ false, None);

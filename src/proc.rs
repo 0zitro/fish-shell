@@ -1060,7 +1060,7 @@ impl Job {
         // Wait for the status of our own job to change.
         while !fish_is_unwinding_for_exit() && !self.is_stopped() && !self.is_completed() {
             // Run the tasks that can run before waiting for an event.
-            parser.run_runnable_tasks();
+            let _ = parser.run_scheduler(None);
             if fish_is_unwinding_for_exit() || self.is_stopped() || self.is_completed() {
                 break;
             }
