@@ -141,6 +141,18 @@ impl FunctionFrame {
         }
     }
 
+    /// Return every definition this frame chain records.
+    fn definitions(&self) -> HashMap<WString, Arc<FunctionProperties>> {
+        let mut definitions = match self.parent.as_deref() {
+            Some(parent) => parent.definitions(),
+            None => HashMap::new(),
+        };
+        for (name, props) in &self.funcs {
+            definitions.insert(name.clone(), Arc::clone(props));
+        }
+        definitions
+    }
+
     /// Drop the autoloaded definitions in this frame chain, copying a frame that a task shares.
     fn remove_autoloaded(&mut self) {
         self.funcs.retain(|_, props| !props.is_autoload.load());
@@ -151,7 +163,7 @@ impl FunctionFrame {
 }
 
 /// The function namespace a store evaluates against.
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(crate) enum FunctionStore {
     /// The shell's namespace, shared by the process.
     #[default]
@@ -191,6 +203,28 @@ impl FunctionStore {
         match self {
             FunctionStore::Shell => function_set().root.get_props(name),
             FunctionStore::Task(frame) => frame.get_props(name),
+        }
+    }
+
+    /// Return the function definitions this store's namespace records.
+    pub(crate) fn definitions_snapshot(&self) -> HashMap<WString, Arc<FunctionProperties>> {
+        match self {
+            FunctionStore::Shell => function_set().root.definitions(),
+            FunctionStore::Task(frame) => frame.definitions(),
+        }
+    }
+
+    /// Add definitions to a task's own frame; the shell store already holds them.
+    pub(crate) fn add_task_definitions(
+        &mut self,
+        definitions: &[(WString, Arc<FunctionProperties>)],
+    ) {
+        let FunctionStore::Task(frame) = self else {
+            return;
+        };
+        let frame = Arc::make_mut(frame);
+        for (name, props) in definitions {
+            frame.add(name.clone(), Arc::clone(props));
         }
     }
 

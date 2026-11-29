@@ -840,7 +840,7 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
                     Ok(chunk) => chunk.contains(&b'\0'),
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
-                        if !parser.pump_current_stage_job() {
+                        if !parser.pump_runnable_tasks() {
                             parser.wait_for_task_events_or_fd(fd);
                         }
                         continue;
@@ -872,7 +872,32 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
-                    if !parser.pump_current_stage_job() {
+                    if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+                        let blocked = parser.blocked_tasks();
+                        eprintln!(
+                            "DBG EAGAIN fd={fd} job={:?} blocked={blocked:?}",
+                            parser.current_stage_job()
+                        );
+                        for (_, reason) in &blocked {
+                            let crate::task::WaitReason::Job(waited) = reason else {
+                                continue;
+                            };
+                            if let Some(job) = parser.job_with_internal_id(*waited) {
+                                for process in job.processes() {
+                                    let lifecycle = process
+                                        .task_id
+                                        .get()
+                                        .and_then(|id| parser.task(*id))
+                                        .map(|task| task.lifecycle());
+                                    eprintln!(
+                                        "DBG waited job {waited:?} argv={:?} lifecycle={lifecycle:?}",
+                                        process.argv0()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !parser.pump_runnable_tasks() {
                         parser.wait_for_task_events_or_fd(fd);
                     }
                     continue;

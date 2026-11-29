@@ -8,7 +8,7 @@
 
 use crate::env::{EnvMode, EnvSetMode, EnvStack};
 use crate::event::EventHandler;
-use crate::function::FunctionStore;
+use crate::function::{FunctionProperties, FunctionStore};
 use crate::io::{IoBufferfill, IoChain, IoFd};
 use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId};
@@ -389,7 +389,7 @@ impl Task {
         Task {
             store: TaskStore {
                 variables: self.store.variables.create_child(false),
-                functions: self.store.functions.clone(),
+                functions: self.store.functions.copy_for_task(),
             },
             descriptors: self.descriptors.copy_for_task(),
             frames: FrameStack::new(),
@@ -599,6 +599,18 @@ impl TaskTable {
             return None;
         }
         slot.task.as_mut()
+    }
+
+    /// Add shell-wide definitions to every task's function frame.
+    pub fn add_task_function_definitions(
+        &mut self,
+        definitions: &[(WString, Arc<FunctionProperties>)],
+    ) {
+        for slot in &mut self.slots {
+            if let Some(task) = slot.task.as_mut() {
+                task.store_mut().functions.add_task_definitions(definitions);
+            }
+        }
     }
 
     /// Remove the task `id` denotes, returning it. A later insertion may reuse the slot.

@@ -3,6 +3,7 @@
 use crate::{
     env::Environment,
     flogf,
+    function::FunctionStore,
     io::IoChain,
     parser::Parser,
     wutil::{FileId, file_id_for_path},
@@ -128,10 +129,13 @@ impl Autoload {
         // We don't create a buffer or check ifs or create a read_limit
         let prev_statuses = parser.last_statuses();
         let mut parser = ScopeGuard::new(parser, |parser| parser.set_last_statuses(prev_statuses));
+        let definitions_before = FunctionStore::shell().definitions_snapshot();
         match path {
             AutoloadPath::OnDisk(p) => {
                 let script_source = L!("source ").to_owned() + &escape(p)[..];
-                parser.eval(&script_source, &IoChain::new());
+                parser.with_shell_functions(|parser| {
+                    parser.eval(&script_source, &IoChain::new());
+                });
             }
             AutoloadPath::Embedded(name) => {
                 use fish_widestring::bytes2wcstring;
@@ -141,12 +145,15 @@ impl Autoload {
                 let src = bytes2wcstring(&emfile.data);
                 let mut widename = L!("embedded:").to_owned();
                 widename.push_str(name);
-                let ret = parser.eval_file_wstr(src, Arc::new(widename), &IoChain::new(), None);
-                if let Err(msg) = ret {
-                    eprintf!("%s", msg);
-                }
+                parser.with_shell_functions(|parser| {
+                    let ret = parser.eval_file_wstr(src, Arc::new(widename), &IoChain::new(), None);
+                    if let Err(msg) = ret {
+                        eprintf!("%s", msg);
+                    }
+                });
             }
         }
+        parser.install_shell_function_definitions(&definitions_before);
     }
 
     /// Mark that a command previously returned from path_to_autoload is finished autoloading.

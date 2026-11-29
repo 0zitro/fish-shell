@@ -968,7 +968,7 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
                 } else if (err == nix::Error::EAGAIN || err == nix::Error::EWOULDBLOCK)
                     && parser.current_stage_job().is_some()
                 {
-                    if !parser.pump_current_stage_job() {
+                    if !parser.pump_runnable_tasks() {
                         parser.wait_for_task_events_or_fd(fd);
                     }
                     continue;

@@ -42,12 +42,13 @@ use crate::{
 };
 use assert_matches::assert_matches;
 use fish_common::{
-    EscapeFlags, EscapeStringStyle, FilenameRef, ScopedCell, ScopedRefCell, escape_string,
+    EscapeFlags, EscapeStringStyle, FilenameRef, ScopeGuard, ScopedCell, ScopedRefCell,
+    escape_string,
 };
 use fish_util::get_time;
 use fish_widestring::{WExt as _, wcs2bytes};
 use libc::c_int;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write as _;
@@ -422,6 +423,9 @@ pub struct Parser {
     /// The job whose stage the enclosing task evaluates in place.
     pending_stage_job: Option<InternalJobId>,
 
+    /// The process index of the stage the enclosing task evaluates in place.
+    pending_stage_index: Option<usize>,
+
     /// The session task, which reads the shell's store.
     session_task: TaskId,
 
@@ -495,6 +499,7 @@ impl Parser {
             tasks,
             current_task: session_task,
             pending_stage_job: None,
+            pending_stage_index: None,
             session_task,
             file_evaluation_depth: 0,
             scheduler: Scheduler::new(),
@@ -541,6 +546,37 @@ impl Parser {
             // If a function sources a file, don't descend further.
             .take_while(|b| b.typ() != BlockType::Source)
             .any(|b| b.typ() == BlockType::Subst)
+    }
+
+    /// Evaluate while writing function definitions to the shell's namespace.
+    ///
+    /// Autoloading is a shell-wide side effect: the definitions it installs are shared by every
+    /// task, so the evaluation must not write them into the loading task's frame.
+    pub(crate) fn with_shell_functions<T>(&mut self, f: impl FnOnce(&mut Parser) -> T) -> T {
+        let saved = std::mem::replace(self.functions_mut(), function::FunctionStore::shell());
+        let mut guard = ScopeGuard::new(self, move |parser: &mut Parser| {
+            *parser.functions_mut() = saved;
+        });
+        f(&mut guard)
+    }
+
+    /// Add the shell-wide function definitions written since `before` to every task's frame.
+    pub(crate) fn install_shell_function_definitions(
+        &mut self,
+        before: &HashMap<WString, Arc<function::FunctionProperties>>,
+    ) {
+        let after = function::FunctionStore::shell().definitions_snapshot();
+        let changed: Vec<_> = after
+            .into_iter()
+            .filter(|(name, props)| {
+                before
+                    .get(name)
+                    .is_none_or(|previous| !Arc::ptr_eq(previous, props))
+            })
+            .collect();
+        if !changed.is_empty() {
+            self.tasks.add_task_function_definitions(&changed);
+        }
     }
 
     pub fn eval(&mut self, cmd: &wstr, io: &IoChain) -> EvalRes {
@@ -1165,6 +1201,11 @@ impl Parser {
         self.scheduler.pop()
     }
 
+    /// Record `id` as a runnable task.
+    pub(crate) fn push_runnable_task(&mut self, id: TaskId) {
+        self.scheduler.push(id);
+    }
+
     /// Record `id` as the next runnable task.
     pub(crate) fn push_runnable_task_front(&mut self, id: TaskId) {
         self.scheduler.push_front(id);
@@ -1227,25 +1268,34 @@ impl Parser {
 
     /// Return the job whose stage the current task evaluates.
     pub(crate) fn current_stage_job(&self) -> Option<InternalJobId> {
-        self.pending_stage_job.or_else(|| {
-            self.current_task()
-                .stage()
-                .map(|stage| stage.job)
-                .or_else(|| {
-                    self.current_task().frames().iter().rev().find_map(|frame| {
-                        if let Frame::Stage(stage) = frame {
-                            Some(stage.job.internal_job_id)
-                        } else {
-                            None
-                        }
-                    })
+        self.current_task()
+            .stage()
+            .map(|stage| stage.job)
+            .or(self.pending_stage_job)
+            .or_else(|| {
+                self.current_task().frames().iter().rev().find_map(|frame| {
+                    if let Frame::Stage(stage) = frame {
+                        Some(stage.job.internal_job_id)
+                    } else {
+                        None
+                    }
                 })
-        })
+            })
     }
 
     /// Record the job whose stage the enclosing task evaluates in place.
     pub(crate) fn set_pending_stage_job(&mut self, job: Option<InternalJobId>) {
         self.pending_stage_job = job;
+    }
+
+    /// Record the process index of the stage the enclosing task evaluates in place.
+    pub(crate) fn set_pending_stage_index(&mut self, index: Option<usize>) {
+        self.pending_stage_index = index;
+    }
+
+    /// Return the process index of the stage the enclosing task evaluates in place.
+    pub(crate) fn pending_stage_index(&self) -> Option<usize> {
+        self.pending_stage_index
     }
 
     /// Finish the task the evaluator runs with the status its evaluation finishes at.
@@ -1291,6 +1341,11 @@ impl Parser {
                 .and_then(|id| self.task(*id))
                 .is_some_and(|task| task.lifecycle() != TaskLifecycle::Finished)
         })
+    }
+
+    /// Return every blocked task and its wait reason.
+    pub(crate) fn blocked_tasks(&self) -> Vec<(TaskId, WaitReason)> {
+        self.scheduler.blocked().collect()
     }
 
     /// Return whether a task can run.

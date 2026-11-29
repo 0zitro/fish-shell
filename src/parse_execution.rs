@@ -60,7 +60,7 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
     signal::RawSignal,
-    task::{StageTask, TaskId, TaskLifecycle, WaitReason},
+    task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
         AndorJobListFrame, BeginFrame, ConjunctionFrame, ForFrame, Frame, FrameStack,
         FunctionCallFrame, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, ProfileItemFinish,
@@ -902,8 +902,10 @@ impl ExecutionContext {
                     );
                 }
                 let previous_pending_job = ctx.parser().current_stage_job();
+                let previous_pending_index = ctx.parser().pending_stage_index();
                 ctx.parser()
                     .set_pending_stage_job(Some(frame.job.internal_job_id));
+                ctx.parser().set_pending_stage_index(Some(process_index));
                 let (status, segments) = exec_builtin_process_for_task(
                     ctx.parser(),
                     &frame.job,
@@ -911,6 +913,7 @@ impl ExecutionContext {
                     &chain,
                 );
                 ctx.parser().set_pending_stage_job(previous_pending_job);
+                ctx.parser().set_pending_stage_index(previous_pending_index);
                 let status = if status.is_empty() {
                     None
                 } else {
@@ -3463,14 +3466,85 @@ impl Parser {
         }
     }
 
-    /// Run the task stages of the current stage task's job that the current read made runnable;
-    /// return whether one was run.
-    pub(crate) fn pump_current_stage_job(&mut self) -> bool {
-        let Some(job_id) = self.current_stage_job() else {
+    /// The job and process index of the stage the current evaluation waits for input of.
+    fn current_stage_position(&self) -> Option<(InternalJobId, usize)> {
+        let job_id = self.current_stage_job()?;
+        if let Some(stage) = self.task(self.current_task_id()).and_then(Task::stage) {
+            let job = self.job_with_internal_id(stage.job)?;
+            let index = job
+                .processes()
+                .iter()
+                .position(|process| process.task_id.get() == Some(&self.current_task_id()))?;
+            return Some((stage.job, index));
+        }
+        self.pending_stage_index().map(|index| (job_id, index))
+    }
+
+    /// Return whether `id` consumes a later stage of the same pipeline.
+    fn is_later_stage_of(&self, id: TaskId, job_id: InternalJobId, index: usize) -> bool {
+        let Some(stage) = self.task(id).and_then(Task::stage) else {
             return false;
         };
+        if stage.job != job_id {
+            return false;
+        }
+        let Some(job) = self.job_with_internal_id(job_id) else {
+            return false;
+        };
+        job.processes()
+            .iter()
+            .position(|process| process.task_id.get() == Some(&id))
+            .is_some_and(|own| own > index)
+    }
+
+    /// Run the scheduler while a task waits on a descriptor; return whether a task was run.
+    ///
+    /// A waiting consumer's input comes from the earlier stages of its pipeline, so those run
+    /// while it waits.  A later stage consumes this task's output and cannot run before this task
+    /// has produced it; running it here would wait on output the suspended task cannot write.
+    pub(crate) fn pump_runnable_tasks(&mut self) -> bool {
         self.reap_and_wake();
-        self.run_runnable_tasks_of_job(job_id)
+        let position = self.current_stage_position();
+        let mut deferred = Vec::new();
+        let mut ran = false;
+        loop {
+            let mut runnable = Vec::new();
+            while let Some(task_id) = self.take_runnable_task() {
+                if position
+                    .is_some_and(|(job_id, index)| self.is_later_stage_of(task_id, job_id, index))
+                {
+                    deferred.push(task_id);
+                } else {
+                    runnable.push(task_id);
+                }
+            }
+            if runnable.is_empty() {
+                break;
+            }
+            for task_id in runnable {
+                self.step_stage_task(task_id);
+                ran = true;
+            }
+            self.wake_ready_tasks();
+            if !self.scheduler_has_runnable_tasks() {
+                break;
+            }
+        }
+        for task_id in deferred {
+            self.push_runnable_task(task_id);
+        }
+        if !ran && std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            let current = self.current_task_id();
+            let stage = self
+                .task(current)
+                .and_then(Task::stage)
+                .map(|stage| stage.job);
+            eprintln!(
+                "DBG pump idle current={current:?} stage={stage:?} position={position:?} deferred={deferred:?} blocked={:?}",
+                self.blocked_tasks()
+            );
+        }
+        ran
     }
 
     /// Run every runnable task until no task is runnable and none becomes ready.
