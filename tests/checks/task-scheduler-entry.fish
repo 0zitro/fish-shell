@@ -23,3 +23,10 @@ set -l handle (printf 'stream\n' | suspend)
 set -l resumed (resume $handle)
 echo resumed=$resumed
 # CHECK: resumed=stream
+
+# The command form starts the operands as a background pipeline before
+# writing its handle.
+set -l command_handle (suspend 'echo command-form')
+set -l command_out (resume $command_handle)
+echo command_out=$command_out
+# CHECK: command_out=command-form
