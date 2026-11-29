@@ -1381,44 +1381,76 @@ impl Parser {
         }
     }
 
-    /// Run the scheduler until the blocked task `target` is woken.
+    /// Run the ordered scheduler until the blocked task `target` is woken.
+    pub(crate) fn run_scheduler_until(&mut self, target: TaskId) {
+        self.run_scheduler(Some(target));
+    }
+
+    /// Run the ordered scheduler, stopping when `target` wakes or when nothing is runnable.
     ///
     /// A task whose evaluation blocks on a job runs that job's earlier stages; a later stage of
     /// the same pipeline consumes output this evaluation has not produced, so it remains runnable
     /// without being run here.
-    pub(crate) fn run_scheduler_until(&mut self, target: TaskId) {
+    pub(crate) fn run_scheduler(&mut self, target: Option<TaskId>) -> bool {
+        self.reap_and_wake();
         let position = self.current_stage_position();
         let mut deferred = Vec::new();
+        let mut ran = false;
         loop {
-            while let Some(id) = self.take_runnable_task() {
-                if id == self.session_task {
+            let mut runnable = Vec::new();
+            while let Some(task_id) = self.take_runnable_task() {
+                if task_id == self.session_task {
                     continue;
                 }
-                if position.is_some_and(|(job_id, index)| self.is_later_stage_of(id, job_id, index))
+                if position
+                    .is_some_and(|(job_id, index)| self.is_later_stage_of(task_id, job_id, index))
                 {
-                    deferred.push(id);
+                    deferred.push(task_id);
                 } else {
-                    self.step_stage_task(id);
+                    runnable.push(task_id);
                 }
             }
+            if runnable.is_empty() && target.is_none() {
+                break;
+            }
+            for task_id in runnable {
+                self.step_stage_task(task_id);
+                ran = true;
+            }
             self.wake_ready_tasks();
-            if self.scheduler.reason(target).is_none()
-                || signal_check_cancel() != 0
-                || fish_is_unwinding_for_exit()
-            {
-                break;
-            }
-            let _ = self.wait_for_events(None);
-            if self.scheduler.reason(target).is_none()
-                || signal_check_cancel() != 0
-                || fish_is_unwinding_for_exit()
-            {
+            if let Some(target) = target {
+                if self.scheduler.reason(target).is_none()
+                    || signal_check_cancel() != 0
+                    || fish_is_unwinding_for_exit()
+                {
+                    break;
+                }
+                let _ = self.wait_for_events(None);
+                if self.scheduler.reason(target).is_none()
+                    || signal_check_cancel() != 0
+                    || fish_is_unwinding_for_exit()
+                {
+                    break;
+                }
+            } else if !self.scheduler_has_runnable_tasks() {
                 break;
             }
         }
-        for id in deferred {
-            self.push_runnable_task(id);
+        for task_id in &deferred {
+            self.push_runnable_task(*task_id);
         }
+        if !ran && target.is_none() && std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            let current = self.current_task_id();
+            let stage = self
+                .task(current)
+                .and_then(Task::stage)
+                .map(|stage| stage.job);
+            eprintln!(
+                "DBG pump idle current={current:?} stage={stage:?} position={position:?} deferred={deferred:?} blocked={:?}",
+                self.blocked_tasks()
+            );
+        }
+        ran
     }
 
     /// Reap the children that finished and wake the tasks their completion satisfies.

@@ -3502,54 +3502,9 @@ impl Parser {
             .is_some_and(|own| own > index)
     }
 
-    /// Run the scheduler while a task waits on a descriptor; return whether a task was run.
-    ///
-    /// A waiting consumer's input comes from the earlier stages of its pipeline, so those run
-    /// while it waits.  A later stage consumes this task's output and cannot run before this task
-    /// has produced it; running it here would wait on output the suspended task cannot write.
+    /// Run the ordered scheduler while a task waits on a descriptor; return whether a task ran.
     pub(crate) fn pump_runnable_tasks(&mut self) -> bool {
-        self.reap_and_wake();
-        let position = self.current_stage_position();
-        let mut deferred = Vec::new();
-        let mut ran = false;
-        loop {
-            let mut runnable = Vec::new();
-            while let Some(task_id) = self.take_runnable_task() {
-                if position
-                    .is_some_and(|(job_id, index)| self.is_later_stage_of(task_id, job_id, index))
-                {
-                    deferred.push(task_id);
-                } else {
-                    runnable.push(task_id);
-                }
-            }
-            if runnable.is_empty() {
-                break;
-            }
-            for task_id in runnable {
-                self.step_stage_task(task_id);
-                ran = true;
-            }
-            self.wake_ready_tasks();
-            if !self.scheduler_has_runnable_tasks() {
-                break;
-            }
-        }
-        for task_id in &deferred {
-            self.push_runnable_task(*task_id);
-        }
-        if !ran && std::env::var_os("FISH_TASK_DEBUG").is_some() {
-            let current = self.current_task_id();
-            let stage = self
-                .task(current)
-                .and_then(Task::stage)
-                .map(|stage| stage.job);
-            eprintln!(
-                "DBG pump idle current={current:?} stage={stage:?} position={position:?} deferred={deferred:?} blocked={:?}",
-                self.blocked_tasks()
-            );
-        }
-        ran
+        self.run_scheduler(None)
     }
 
     /// Run every runnable task until no task is runnable and none becomes ready.
