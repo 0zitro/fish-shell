@@ -32,8 +32,7 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     signal::{RawSignal, signal_check_cancel, signal_clear_cancel},
     task::{
-        DescriptorTable, Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle,
-        TaskTable, WaitReason,
+        Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle, TaskTable, WaitReason,
     },
     task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
@@ -1142,19 +1141,6 @@ impl Parser {
         self.current_task_mut().descriptors_mut()
     }
 
-    /// Get the descriptor table of the current task.
-    pub(crate) fn descriptor_table(&self) -> &DescriptorTable {
-        self.current_task().descriptors().descriptor_table()
-    }
-
-    /// Get the descriptor table of the current task for modification.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn descriptor_table_mut(&mut self) -> &mut DescriptorTable {
-        self.current_task_mut()
-            .descriptors_mut()
-            .descriptor_table_mut()
-    }
-
     /// Remove the current task's frame stack for evaluation.
     pub(crate) fn take_frame_stack(&mut self) -> FrameStack {
         std::mem::take(self.current_task_mut().frames_mut())
@@ -1172,10 +1158,6 @@ impl Parser {
         } else {
             self.current_task().start_from()
         };
-        task.descriptors_mut()
-            .descriptor_table_mut()
-            .record_from_chain(&stage.io_chain);
-        // A stage task evaluates at one block level below the task that launched it.
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
         task.set_stage(stage);
