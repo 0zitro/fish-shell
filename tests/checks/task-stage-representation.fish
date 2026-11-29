@@ -46,9 +46,25 @@ end
 pending_visible
 # CHECK: pending-visible
 
+# A definition made by a task stage does not reach the enclosing task.
+begin
+    function task_private
+        echo task-private
+    end
+end | cat
+type -q task_private
+echo task_private_visible=$status
+# CHECK: task_private_visible=1
+
 # Every shell-evaluated stage of a background job is a task.
 begin
     echo background-task
+    function background_private
+        echo background-private
+    end
 end &
 wait
+type -q background_private
+echo background_private_visible=$status
 # CHECK: background-task
+# CHECK: background_private_visible=1
