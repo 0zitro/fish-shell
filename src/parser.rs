@@ -53,6 +53,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::ops::DerefMut;
+use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1281,6 +1282,17 @@ impl Parser {
         }
     }
 
+    /// Return whether any stage task of `job` has not finished.
+    pub(crate) fn job_has_live_tasks(&self, job: &Job) -> bool {
+        job.processes().iter().any(|process| {
+            process
+                .task_id
+                .get()
+                .and_then(|id| self.task(*id))
+                .is_some_and(|task| task.lifecycle() != TaskLifecycle::Finished)
+        })
+    }
+
     /// Return whether a task can run.
     pub(crate) fn scheduler_has_runnable_tasks(&self) -> bool {
         self.scheduler.has_runnable()
@@ -1330,7 +1342,7 @@ impl Parser {
             {
                 return;
             }
-            self.wait_for_events();
+            let _ = self.wait_for_events(None);
             if self.scheduler.reason(target).is_none()
                 || signal_check_cancel() != 0
                 || fish_is_unwinding_for_exit()
@@ -1347,10 +1359,16 @@ impl Parser {
         self.wake_ready_tasks();
     }
 
+    /// Wait for an event that satisfies a blocked task's wait or makes `fd` readable; return
+    /// whether a blocked task was present.
+    pub(crate) fn wait_for_task_events_or_fd(&mut self, fd: RawFd) -> bool {
+        self.wait_for_events(Some(fd))
+    }
+
     /// Wait for an event that satisfies a blocked task's wait.
-    fn wait_for_events(&mut self) {
+    fn wait_for_events(&mut self, extra_fd: Option<RawFd>) -> bool {
         if self.scheduler.blocked().next().is_none() {
-            return;
+            return false;
         }
 
         let blocked_task_ids_before: Vec<TaskId> =
@@ -1364,12 +1382,15 @@ impl Parser {
                 .iter()
                 .any(|id| self.scheduler.reason(*id).is_none())
         {
-            return;
+            return true;
         }
 
         let topic = topic_monitor::principal();
         let mut fds = FdReadySet::new();
         fds.add(topic.wakeup_fd(), Readiness::Readable);
+        if let Some(fd) = extra_fd {
+            fds.add(fd, Readiness::Readable);
+        }
         for (_, reason) in self.scheduler.blocked() {
             match reason {
                 WaitReason::Readable(fd) => fds.add(fd, Readiness::Readable),
@@ -1380,8 +1401,8 @@ impl Parser {
         fds.check(Timeout::Forever);
         topic.consume_wakeup();
         self.reap_and_wake();
+        true
     }
-
     /// Replace the scoped evaluation data, restoring a saved value when a frame finishes.
     pub(crate) fn set_scope(&self, scope: ScopedData) {
         self.scoped_data.set(scope);

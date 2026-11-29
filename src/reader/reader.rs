@@ -948,6 +948,9 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
 
     // Read all data into a vec.
     let mut fd_contents = Vec::with_capacity(usize::try_from(md.len()).unwrap());
+    if parser.current_stage_job().is_some() {
+        let _ = crate::fds::make_fd_nonblocking(fd);
+    }
     loop {
         let mut buff = [0_u8; 4096];
 
@@ -961,6 +964,13 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
             }
             Err(err) => {
                 if err == nix::Error::EINTR {
+                    continue;
+                } else if (err == nix::Error::EAGAIN || err == nix::Error::EWOULDBLOCK)
+                    && parser.current_stage_job().is_some()
+                {
+                    if !parser.pump_current_stage_job() {
+                        parser.wait_for_task_events_or_fd(fd);
+                    }
                     continue;
                 } else if (err == nix::Error::EAGAIN || err == nix::Error::EWOULDBLOCK)
                     && make_fd_blocking(fd).is_ok()

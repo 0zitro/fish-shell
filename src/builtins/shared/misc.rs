@@ -803,8 +803,6 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
         }
     }
 
-    /// Run the task stages of the current job after a read would block.
-
     pub fn with_split_behavior(mut self, split_behavior: SplitBehavior) -> Self {
         self.split_behavior = split_behavior;
         self
@@ -841,9 +839,9 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
                 let null = match reader.fill_buf() {
                     Ok(chunk) => chunk.contains(&b'\0'),
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
                         if !parser.pump_current_stage_job() {
-                            let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
-                            crate::fd_ready_set::wait_fd_readable(fd);
+                            parser.wait_for_task_events_or_fd(fd);
                         }
                         continue;
                     }
@@ -873,9 +871,9 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
                     chunk.to_vec()
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
                     if !parser.pump_current_stage_job() {
-                        let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
-                        crate::fd_ready_set::wait_fd_readable(fd);
+                        parser.wait_for_task_events_or_fd(fd);
                     }
                     continue;
                 }

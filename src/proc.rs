@@ -1863,10 +1863,20 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
         parser.record_task_job_completion(completion);
     }
 
+    // A job whose stage task is still evaluating is not complete even when its processes report
+    // completion; keep its entry so a wait on it can wake the task.
+    let live_job_ids: Vec<InternalJobId> = parser
+        .jobs()
+        .iter()
+        .filter(|job| parser.job_has_live_tasks(job))
+        .map(|job| job.internal_job_id)
+        .collect();
+
     // Remove completed, processable jobs from our job list.
     let mut completed_jobs = vec![];
     parser.jobs_mut().retain(|j| {
-        if !should_process_job(j) || !j.is_completed() {
+        if !should_process_job(j) || !j.is_completed() || live_job_ids.contains(&j.internal_job_id)
+        {
             return true;
         }
         // We are committed to removing this job.
