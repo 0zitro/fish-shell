@@ -3000,17 +3000,14 @@ impl ExecutionContext {
             let last_process_index = processes.len() - 1;
             for (index, proc) in processes.iter_mut().enumerate() {
                 let before_last_stage = index < last_process_index;
-                proc.is_task_stage = match &proc.typ {
+                proc.is_task_stage = matches!(
+                    &proc.typ,
                     ProcessType::Function { props: Some(_) }
-                    | ProcessType::BlockNode(_)
-                    | ProcessType::Builtin
+                        | ProcessType::BlockNode(_)
+                        | ProcessType::Builtin
                         if job_is_background
-                            || (pipeline_has_multiple_stages && before_last_stage) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                };
+                            || (pipeline_has_multiple_stages && before_last_stage)
+                );
             }
 
             // Link up the processes.
