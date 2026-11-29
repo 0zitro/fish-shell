@@ -61,6 +61,11 @@ impl FrameStack {
     pub fn pop(&mut self) -> Option<Frame> {
         self.0.pop()
     }
+
+    /// Iterate over the frames from the bottom of the stack.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Frame> {
+        self.0.iter()
+    }
 }
 
 /// One frame of a task's evaluation.

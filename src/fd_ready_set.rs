@@ -72,6 +72,24 @@ pub fn poll_fd_ready_or_hangup(fd: i32, readiness: Readiness) -> bool {
     ready > 0 && (pollfd.revents & (events | libc::POLLHUP | libc::POLLERR)) != 0
 }
 
+/// Wait until `fd` is readable or hung up.
+pub fn wait_fd_readable(fd: i32) {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        if ready >= 0 {
+            return;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
+    }
+}
+
 /// Returns whether an fd is readable.
 pub fn poll_fd_readable(fd: i32) -> bool {
     FdReadySet::poll_fd_ready(fd, Readiness::Readable)

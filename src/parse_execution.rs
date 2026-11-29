@@ -901,12 +901,16 @@ impl ExecutionContext {
                         read_segments,
                     );
                 }
+                let previous_pending_job = ctx.parser().current_stage_job();
+                ctx.parser()
+                    .set_pending_stage_job(Some(frame.job.internal_job_id));
                 let (status, segments) = exec_builtin_process_for_task(
                     ctx.parser(),
                     &frame.job,
                     &frame.job.processes()[process_index],
                     &chain,
                 );
+                ctx.parser().set_pending_stage_job(previous_pending_job);
                 let status = if status.is_empty() {
                     None
                 } else {
@@ -3037,7 +3041,12 @@ impl ExecutionContext {
                     {
                         Some(TaskStage::Block(statement.clone()))
                     }
-                    ProcessType::Builtin if job_is_background => Some(TaskStage::Builtin),
+                    ProcessType::Builtin
+                        if job_is_background
+                            || (pipeline_has_multiple_stages && before_last_stage) =>
+                    {
+                        Some(TaskStage::Builtin)
+                    }
                     _ => None,
                 };
                 if let Some(task_stage) = task_stage {
@@ -3424,8 +3433,9 @@ fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
 }
 
 impl Parser {
-    /// Run every runnable task of the job `job_id` until none remains runnable.
-    pub(crate) fn run_runnable_tasks_of_job(&mut self, job_id: InternalJobId) {
+    /// Run every runnable task of the job `job_id`; return whether one was run.
+    pub(crate) fn run_runnable_tasks_of_job(&mut self, job_id: InternalJobId) -> bool {
+        let mut ran = false;
         loop {
             let mut matching = Vec::new();
             let mut others = Vec::new();
@@ -3444,12 +3454,23 @@ impl Parser {
                 self.push_runnable_task_front(id);
             }
             if matching.is_empty() {
-                return;
+                return ran;
             }
+            ran = true;
             for id in matching {
                 self.step_stage_task(id);
             }
         }
+    }
+
+    /// Run the task stages of the current stage task's job that the current read made runnable;
+    /// return whether one was run.
+    pub(crate) fn pump_current_stage_job(&mut self) -> bool {
+        let Some(job_id) = self.current_stage_job() else {
+            return false;
+        };
+        self.reap_and_wake();
+        self.run_runnable_tasks_of_job(job_id)
     }
 
     /// Run every runnable task until no task is runnable and none becomes ready.

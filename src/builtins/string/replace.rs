@@ -82,7 +82,7 @@ impl<'args> StringSubCommand<'args> for Replace<'args> {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -100,7 +100,7 @@ impl<'args> StringSubCommand<'args> for Replace<'args> {
 
         let mut replace_count = 0;
 
-        for InputValue { arg, want_newline } in arguments(args, optind, streams) {
+        for InputValue { arg, want_newline } in arguments(parser, args, optind, streams) {
             let (replaced, result) = match replacer.replace(arg) {
                 Ok(x) => x,
                 Err(e) => {

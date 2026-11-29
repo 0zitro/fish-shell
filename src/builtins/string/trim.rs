@@ -41,7 +41,7 @@ impl<'args> StringSubCommand<'args> for Trim<'args> {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -67,7 +67,7 @@ impl<'args> StringSubCommand<'args> for Trim<'args> {
                 .count()
         };
 
-        for InputValue { arg, want_newline } in arguments(args, optind, streams) {
+        for InputValue { arg, want_newline } in arguments(parser, args, optind, streams) {
             let trim_start = if self.left { to_trim_start(&arg) } else { 0 };
             // collision is only an issue if the whole string is getting trimmed
             let trim_end = if self.right && trim_start != arg.len() {

@@ -30,7 +30,7 @@ impl StringSubCommand<'_> for Escape {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -48,7 +48,7 @@ impl StringSubCommand<'_> for Escape {
         };
 
         let mut escaped_any = false;
-        for InputValue { arg, want_newline } in arguments(args, optind, streams) {
+        for InputValue { arg, want_newline } in arguments(parser, args, optind, streams) {
             let mut escaped = escape_string(&arg, style);
 
             if want_newline {

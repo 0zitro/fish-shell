@@ -24,14 +24,14 @@ impl StringSubCommand<'_> for Length {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
     ) -> Result<(), ErrorCode> {
         let mut nnonempty = 0usize;
 
-        for InputValue { arg, .. } in arguments(args, optind, streams) {
+        for InputValue { arg, .. } in arguments(parser, args, optind, streams) {
             if self.visible {
                 // Visible length only makes sense line-wise.
                 for line in {

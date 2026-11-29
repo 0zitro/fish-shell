@@ -76,7 +76,7 @@ impl StringSubCommand<'_> for Repeat {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -95,7 +95,7 @@ impl StringSubCommand<'_> for Repeat {
         let mut first = true;
         let mut print_trailing_newline = true;
 
-        for InputValue { arg, want_newline } in arguments(args, optind, streams) {
+        for InputValue { arg, want_newline } in arguments(parser, args, optind, streams) {
             print_trailing_newline = want_newline;
             if arg.is_empty() {
                 continue;

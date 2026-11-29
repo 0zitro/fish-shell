@@ -53,7 +53,7 @@ impl StringSubCommand<'_> for Sub {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -71,7 +71,7 @@ impl StringSubCommand<'_> for Sub {
         }
 
         let mut nsub = 0;
-        for InputValue { arg, want_newline } in arguments(args, optind, streams) {
+        for InputValue { arg, want_newline } in arguments(parser, args, optind, streams) {
             let start: usize = match self.start.map(i64::from).unwrap_or_default() {
                 n @ 1.. => n as usize - 1,
                 0 => 0,

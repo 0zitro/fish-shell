@@ -272,11 +272,12 @@ fn width_without_escapes(ins: &wstr, start_pos: usize) -> usize {
 /// but too small means we need to call `read(2)` and bytes2wcstring a lot.
 const STRING_CHUNK_SIZE: usize = 1024;
 fn arguments<'iter, 'args>(
+    parser: &'iter mut Parser,
     args: &'iter [&'args wstr],
     argidx: &'iter mut usize,
     streams: &mut IoStreams,
 ) -> Arguments<'args, 'iter> {
-    Arguments::new(args, argidx, streams, STRING_CHUNK_SIZE)
+    Arguments::new(parser, args, argidx, streams, STRING_CHUNK_SIZE)
 }
 
 /// The string builtin, for manipulating strings.

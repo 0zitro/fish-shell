@@ -418,6 +418,9 @@ pub struct Parser {
     /// The task the evaluator runs.
     current_task: TaskId,
 
+    /// The job whose stage the enclosing task evaluates in place.
+    pending_stage_job: Option<InternalJobId>,
+
     /// The session task, which reads the shell's store.
     session_task: TaskId,
 
@@ -490,6 +493,7 @@ impl Parser {
             suspensions: Default::default(),
             tasks,
             current_task: session_task,
+            pending_stage_job: None,
             session_task,
             file_evaluation_depth: 0,
             scheduler: Scheduler::new(),
@@ -1220,6 +1224,29 @@ impl Parser {
         self.current_task == self.session_task
     }
 
+    /// Return the job whose stage the current task evaluates.
+    pub(crate) fn current_stage_job(&self) -> Option<InternalJobId> {
+        self.pending_stage_job.or_else(|| {
+            self.current_task()
+                .stage()
+                .map(|stage| stage.job)
+                .or_else(|| {
+                    self.current_task().frames().iter().rev().find_map(|frame| {
+                        if let Frame::Stage(stage) = frame {
+                            Some(stage.job.internal_job_id)
+                        } else {
+                            None
+                        }
+                    })
+                })
+        })
+    }
+
+    /// Record the job whose stage the enclosing task evaluates in place.
+    pub(crate) fn set_pending_stage_job(&mut self, job: Option<InternalJobId>) {
+        self.pending_stage_job = job;
+    }
+
     /// Finish the task the evaluator runs with the status its evaluation finishes at.
     pub(crate) fn finish_current_task_with_status(&mut self, status: c_int) {
         self.current_task_mut().set_completion_status(status);
@@ -1314,7 +1341,7 @@ impl Parser {
     }
 
     /// Reap the children that finished and wake the tasks their completion satisfies.
-    fn reap_and_wake(&mut self) {
+    pub(crate) fn reap_and_wake(&mut self) {
         process_mark_finished_children(self, /*block_ok=*/ false, None);
         proc_clean_jobs(self);
         self.wake_ready_tasks();

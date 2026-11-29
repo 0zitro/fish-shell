@@ -372,6 +372,11 @@ impl Task {
     }
 
     /// Return this task's stack of evaluation frames.
+    pub fn frames(&self) -> &FrameStack {
+        &self.frames
+    }
+
+    /// Return this task's stack of evaluation frames.
     pub fn frames_mut(&mut self) -> &mut FrameStack {
         &mut self.frames
     }

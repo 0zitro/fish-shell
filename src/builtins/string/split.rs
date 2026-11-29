@@ -165,7 +165,7 @@ impl<'args> StringSubCommand<'args> for Split<'args> {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&'args wstr],
@@ -187,10 +187,11 @@ impl<'args> StringSubCommand<'args> for Split<'args> {
         let mut split_count = 0usize;
         let mut arg_count = 0usize;
 
-        let argiter = arguments(args, optind, streams).with_split_behavior(match self.is_split0 {
-            false => SplitBehavior::Newline,
-            true => SplitBehavior::Never,
-        });
+        let argiter =
+            arguments(parser, args, optind, streams).with_split_behavior(match self.is_split0 {
+                false => SplitBehavior::Newline,
+                true => SplitBehavior::Never,
+            });
         for InputValue { arg, .. } in argiter {
             let splits: Vec<Cow<'args, wstr>> = match (self.split_from, arg) {
                 (Direction::Right, arg) => {

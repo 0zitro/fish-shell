@@ -286,7 +286,9 @@ pub fn math(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
     }
 
     let mut expression = WString::new();
-    for InputValue { arg, .. } in Arguments::new(argv, &mut optind, streams, MATH_CHUNK_SIZE) {
+    for InputValue { arg, .. } in
+        Arguments::new(parser, argv, &mut optind, streams, MATH_CHUNK_SIZE)
+    {
         if !expression.is_empty() {
             expression.push(' ');
         }

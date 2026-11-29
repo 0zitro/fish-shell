@@ -21,11 +21,12 @@ use nix::unistd::{AccessFlags, Gid, Uid};
 const PATH_CHUNK_SIZE: usize = PATH_MAX as usize;
 #[inline]
 fn arguments<'iter, 'args>(
+    parser: &'iter mut Parser,
     args: &'iter [&'args wstr],
     optind: &'iter mut usize,
     streams: &mut IoStreams,
 ) -> Arguments<'args, 'iter> {
-    Arguments::new(args, optind, streams, PATH_CHUNK_SIZE)
+    Arguments::new(parser, args, optind, streams, PATH_CHUNK_SIZE)
 }
 
 #[derive(Copy, Clone, Default)]
@@ -388,10 +389,11 @@ fn path_transform(
     parse_opts(&mut opts, &mut optind, 0, args, parser, streams)?;
 
     let mut n_transformed = 0;
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
     for InputValue { arg, .. } in arguments {
         // Empty paths make no sense, but e.g. wbasename returns true for them.
         if arg.is_empty() {
@@ -473,10 +475,11 @@ fn path_mtime(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         Err(err) => -(err.duration().as_secs() as i64),
     };
 
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
     for InputValue { arg, .. } in arguments {
         if let Ok(ret) = file_id_for_path(&arg) {
             if opts.quiet {
@@ -535,10 +538,11 @@ fn path_extension(
     parse_opts(&mut opts, &mut optind, 0, args, parser, streams)?;
 
     let mut n_transformed = 0;
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
     for InputValue { arg, .. } in arguments {
         let pos = find_extension(&arg);
         let Some(pos) = pos else {
@@ -574,10 +578,11 @@ fn path_change_extension(
     parse_opts(&mut opts, &mut optind, 1, args, parser, streams)?;
 
     let mut n_transformed = 0usize;
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
     for InputValue { mut arg, .. } in arguments {
         let pos = find_extension(&arg);
         let mut ext = match pos {
@@ -617,10 +622,12 @@ fn path_resolve(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]
     parse_opts(&mut opts, &mut optind, 0, args, parser, streams)?;
 
     let mut n_transformed = 0usize;
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let pwd_slash = parser.vars().get_pwd_slash();
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
     for InputValue { arg, .. } in arguments {
         let mut real = match wrealpath(&arg) {
             Ok(p) => p,
@@ -630,10 +637,7 @@ fn path_resolve(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]
                 let mut next = arg;
                 // First add $PWD if we're relative
                 if !next.is_empty() && next.char_at(0) != '/' {
-                    next = Cow::Owned(path_apply_working_directory(
-                        &next,
-                        &parser.vars().get_pwd_slash(),
-                    ));
+                    next = Cow::Owned(path_apply_working_directory(&next, &pwd_slash));
                 }
                 let mut next: &wstr = &next;
                 let mut rest = wbasename(next).to_owned();
@@ -704,10 +708,11 @@ fn path_sort(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -
         }
     };
 
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
 
     let mut list: Vec<_> = arguments.map(|input_value| input_value.arg).collect();
 
@@ -855,10 +860,11 @@ fn path_filter_maybe_is(
     }
 
     let mut n_transformed = 0;
-    let arguments = arguments(args, &mut optind, streams).with_split_behavior(match opts.null_in {
-        true => SplitBehavior::Null,
-        false => SplitBehavior::InferNull,
-    });
+    let arguments =
+        arguments(parser, args, &mut optind, streams).with_split_behavior(match opts.null_in {
+            true => SplitBehavior::Null,
+            false => SplitBehavior::InferNull,
+        });
 
     // If we're looking for the owner/group, get our euid/egid here once.
     let uid = if opts.perms.unwrap_or_default().user {

@@ -12,7 +12,7 @@ use crate::{
 use fish_common::{Named, assert_sorted_by_name, escape, get_by_sorted_name};
 use fish_fluent::{LocalizedMessage, ToFluentValue};
 use fish_widestring::{L, bytes2wcstring};
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader};
 
 pub type BuiltinCmd = fn(&mut Parser, &mut IoStreams, &mut [&wstr]) -> BuiltinResult;
 
@@ -751,6 +751,7 @@ impl<'args> InputValue<'args> {
 pub struct Arguments<'args, 'iter> {
     split_behavior: SplitBehavior,
     source: ArgvSource<'args, 'iter>,
+    parser: &'iter mut Parser,
 }
 
 /// Either the arguments from argv, or from stdin.
@@ -773,6 +774,7 @@ enum ArgvSource<'args, 'iter> {
 
 impl<'args, 'iter> Arguments<'args, 'iter> {
     pub fn new(
+        parser: &'iter mut Parser,
         args: &'iter [&'args wstr],
         argidx: &'iter mut usize,
         streams: &mut IoStreams,
@@ -785,6 +787,10 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
                 .stdin_file
                 .clone()
                 .expect("should have stdin if redirected");
+            if parser.current_stage_job().is_some() {
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&stdin_file);
+                let _ = crate::fds::make_fd_nonblocking(fd);
+            }
             ArgvSource::Stdin {
                 buffer: Vec::new(),
                 reader: BufReader::with_capacity(chunk_size, stdin_file),
@@ -793,8 +799,11 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
         Arguments {
             split_behavior: SplitBehavior::Newline,
             source,
+            parser,
         }
     }
+
+    /// Run the task stages of the current job after a read would block.
 
     pub fn with_split_behavior(mut self, split_behavior: SplitBehavior) -> Self {
         self.split_behavior = split_behavior;
@@ -815,30 +824,75 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
     /// Return the next argument by reading from stdin ArgvSource.
     fn get_arg_stdin(&mut self) -> Option<InputValue<'args>> {
         use SplitBehavior::*;
-        let ArgvSource::Stdin { reader, buffer } = &mut self.source else {
+        let Self {
+            source,
+            split_behavior,
+            parser,
+        } = self;
+        let ArgvSource::Stdin { reader, buffer } = source else {
             panic!("Not reading from stdin")
         };
 
-        if self.split_behavior == InferNull {
+        if *split_behavior == InferNull {
             // we must determine if the first `PATH_MAX` bytes contains a null.
             // we intentionally do not consume the buffer here
             // the contents will be returned again later
-            let b = reader.fill_buf().ok()?;
-            if b.contains(&b'\0') {
-                self.split_behavior = Null;
-            } else {
-                self.split_behavior = Newline;
+            loop {
+                let null = match reader.fill_buf() {
+                    Ok(chunk) => chunk.contains(&b'\0'),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !parser.pump_current_stage_job() {
+                            let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
+                            crate::fd_ready_set::wait_fd_readable(fd);
+                        }
+                        continue;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                };
+                *split_behavior = if null { Null } else { Newline };
+                break;
             }
         }
 
-        // NOTE: C++ wrongly commented that read_blocked retries for EAGAIN
-        let num_bytes: usize = match self.split_behavior {
-            Newline => reader.read_until(b'\n', buffer),
-            Null => reader.read_until(b'\0', buffer),
-            Never => reader.read_to_end(buffer),
-            _ => unreachable!(),
-        }
-        .ok()?;
+        let delimiter = match *split_behavior {
+            Newline => Some(b'\n'),
+            Null => Some(b'\0'),
+            Never => None,
+            InferNull => unreachable!(),
+        };
+        let num_bytes = loop {
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) => {
+                    if chunk.is_empty() {
+                        if buffer.is_empty() {
+                            return None;
+                        }
+                        break buffer.len();
+                    }
+                    chunk.to_vec()
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if !parser.pump_current_stage_job() {
+                        let fd = std::os::fd::AsRawFd::as_raw_fd(reader.get_ref());
+                        crate::fd_ready_set::wait_fd_readable(fd);
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            };
+            if let Some(delimiter) = delimiter
+                && let Some(index) = chunk.iter().position(|byte| *byte == delimiter)
+            {
+                buffer.extend_from_slice(&chunk[..=index]);
+                reader.consume(index + 1);
+                break buffer.len();
+            }
+            let chunk_len = chunk.len();
+            buffer.extend_from_slice(&chunk);
+            reader.consume(chunk_len);
+        };
 
         // to match behaviour of earlier versions
         if num_bytes == 0 {
@@ -846,7 +900,7 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
         }
 
         // assert_eq!(num_bytes, self.buffer.len());
-        let (end, want_newline) = match (&self.split_behavior, buffer.last()) {
+        let (end, want_newline) = match (&*split_behavior, buffer.last()) {
             // remove the newline — consumers do not expect it
             (Newline, Some(b'\n')) => (num_bytes - 1, true),
             // we are missing a trailing newline!

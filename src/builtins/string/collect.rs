@@ -24,7 +24,7 @@ impl StringSubCommand<'_> for Collect {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -32,7 +32,7 @@ impl StringSubCommand<'_> for Collect {
         let mut appended = 0usize;
 
         for InputValue { arg, want_newline } in
-            arguments(args, optind, streams).with_split_behavior(SplitBehavior::Never)
+            arguments(parser, args, optind, streams).with_split_behavior(SplitBehavior::Never)
         {
             let arg = if !self.no_trim_newlines {
                 let trim_len = arg.len() - arg.chars().rev().take_while(|&c| c == '\n').count();

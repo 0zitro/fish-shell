@@ -61,7 +61,7 @@ impl<'args> StringSubCommand<'args> for Shorten<'args> {
 
     fn handle(
         &mut self,
-        _parser: &mut Parser,
+        parser: &mut Parser,
         streams: &mut IoStreams,
         optind: &mut usize,
         args: &[&wstr],
@@ -69,7 +69,7 @@ impl<'args> StringSubCommand<'args> for Shorten<'args> {
         let mut min_width = usize::MAX;
         let mut inputs = Vec::new();
 
-        let iter = arguments(args, optind, streams);
+        let iter = arguments(parser, args, optind, streams);
 
         if self.max == Some(0) {
             // Special case: Max of 0 means no shortening.
