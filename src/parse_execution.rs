@@ -60,7 +60,7 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
     signal::RawSignal,
-    task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
+    task::{StageTask, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
         AndorJobListFrame, BeginFrame, ConjunctionFrame, ForFrame, Frame, FrameStack,
         FunctionCallFrame, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, ProfileItemFinish,
@@ -902,10 +902,8 @@ impl ExecutionContext {
                     );
                 }
                 let previous_pending_job = ctx.parser().current_stage_job();
-                let previous_pending_index = ctx.parser().pending_stage_index();
                 ctx.parser()
                     .set_pending_stage_job(Some(frame.job.internal_job_id));
-                ctx.parser().set_pending_stage_index(Some(process_index));
                 let (status, segments) = exec_builtin_process_for_task(
                     ctx.parser(),
                     &frame.job,
@@ -913,7 +911,6 @@ impl ExecutionContext {
                     &chain,
                 );
                 ctx.parser().set_pending_stage_job(previous_pending_job);
-                ctx.parser().set_pending_stage_index(previous_pending_index);
                 let status = if status.is_empty() {
                     None
                 } else {
@@ -3464,42 +3461,6 @@ impl Parser {
                 self.step_stage_task(id);
             }
         }
-    }
-
-    /// The job and process index of the stage the current evaluation waits for input of.
-    pub(crate) fn current_stage_position(&self) -> Option<(InternalJobId, usize)> {
-        let job_id = self.current_stage_job()?;
-        if let Some(stage) = self.task(self.current_task_id()).and_then(Task::stage) {
-            let job = self.job_with_internal_id(stage.job)?;
-            let index = job
-                .processes()
-                .iter()
-                .position(|process| process.task_id.get() == Some(&self.current_task_id()))?;
-            return Some((stage.job, index));
-        }
-        self.pending_stage_index().map(|index| (job_id, index))
-    }
-
-    /// Return whether `id` consumes a later stage of the same pipeline.
-    pub(crate) fn is_later_stage_of(
-        &self,
-        id: TaskId,
-        job_id: InternalJobId,
-        index: usize,
-    ) -> bool {
-        let Some(stage) = self.task(id).and_then(Task::stage) else {
-            return false;
-        };
-        if stage.job != job_id {
-            return false;
-        }
-        let Some(job) = self.job_with_internal_id(job_id) else {
-            return false;
-        };
-        job.processes()
-            .iter()
-            .position(|process| process.task_id.get() == Some(&id))
-            .is_some_and(|own| own > index)
     }
 
     /// Run the ordered scheduler while a task waits on a descriptor; return whether a task ran.

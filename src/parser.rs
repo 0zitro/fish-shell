@@ -423,9 +423,6 @@ pub struct Parser {
     /// The job whose stage the enclosing task evaluates in place.
     pending_stage_job: Option<InternalJobId>,
 
-    /// The process index of the stage the enclosing task evaluates in place.
-    pending_stage_index: Option<usize>,
-
     /// The session task, which reads the shell's store.
     session_task: TaskId,
 
@@ -499,7 +496,6 @@ impl Parser {
             tasks,
             current_task: session_task,
             pending_stage_job: None,
-            pending_stage_index: None,
             session_task,
             file_evaluation_depth: 0,
             scheduler: Scheduler::new(),
@@ -1201,11 +1197,6 @@ impl Parser {
         self.scheduler.pop()
     }
 
-    /// Record `id` as a runnable task.
-    pub(crate) fn push_runnable_task(&mut self, id: TaskId) {
-        self.scheduler.push(id);
-    }
-
     /// Record `id` as the next runnable task.
     pub(crate) fn push_runnable_task_front(&mut self, id: TaskId) {
         self.scheduler.push_front(id);
@@ -1286,16 +1277,6 @@ impl Parser {
     /// Record the job whose stage the enclosing task evaluates in place.
     pub(crate) fn set_pending_stage_job(&mut self, job: Option<InternalJobId>) {
         self.pending_stage_job = job;
-    }
-
-    /// Record the process index of the stage the enclosing task evaluates in place.
-    pub(crate) fn set_pending_stage_index(&mut self, index: Option<usize>) {
-        self.pending_stage_index = index;
-    }
-
-    /// Return the process index of the stage the enclosing task evaluates in place.
-    pub(crate) fn pending_stage_index(&self) -> Option<usize> {
-        self.pending_stage_index
     }
 
     /// Finish the task the evaluator runs with the status its evaluation finishes at.
@@ -1381,20 +1362,18 @@ impl Parser {
         }
     }
 
-    /// Run the ordered scheduler until the blocked task `target` is woken.
+    /// Run the scheduler until the blocked task `target` is woken.
     pub(crate) fn run_scheduler_until(&mut self, target: TaskId) {
         self.run_scheduler(Some(target));
     }
 
-    /// Run the ordered scheduler, stopping when `target` wakes or when nothing is runnable.
+    /// Run the scheduler, stopping when `target` wakes or when nothing is runnable.
     ///
-    /// A task whose evaluation blocks on a job runs that job's earlier stages; a later stage of
-    /// the same pipeline consumes output this evaluation has not produced, so it remains runnable
-    /// without being run here.
+    /// Each pass takes the tasks that are runnable when it begins and steps them once.  A task
+    /// that becomes runnable while the pass runs waits for the next pass, so a nested evaluation
+    /// cannot observe and step a task its caller already holds.
     pub(crate) fn run_scheduler(&mut self, target: Option<TaskId>) -> bool {
         self.reap_and_wake();
-        let position = self.current_stage_position();
-        let mut deferred = Vec::new();
         let mut ran = false;
         loop {
             let mut runnable = Vec::new();
@@ -1402,13 +1381,7 @@ impl Parser {
                 if task_id == self.session_task {
                     continue;
                 }
-                if position
-                    .is_some_and(|(job_id, index)| self.is_later_stage_of(task_id, job_id, index))
-                {
-                    deferred.push(task_id);
-                } else {
-                    runnable.push(task_id);
-                }
+                runnable.push(task_id);
             }
             if runnable.is_empty() && target.is_none() {
                 break;
@@ -1435,20 +1408,6 @@ impl Parser {
             } else if !self.scheduler_has_runnable_tasks() {
                 break;
             }
-        }
-        for task_id in &deferred {
-            self.push_runnable_task(*task_id);
-        }
-        if !ran && target.is_none() && std::env::var_os("FISH_TASK_DEBUG").is_some() {
-            let current = self.current_task_id();
-            let stage = self
-                .task(current)
-                .and_then(Task::stage)
-                .map(|stage| stage.job);
-            eprintln!(
-                "DBG pump idle current={current:?} stage={stage:?} position={position:?} deferred={deferred:?} blocked={:?}",
-                self.blocked_tasks()
-            );
         }
         ran
     }
