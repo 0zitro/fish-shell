@@ -151,7 +151,7 @@ impl FunctionFrame {
 }
 
 /// The function namespace a store evaluates against.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) enum FunctionStore {
     /// The shell's namespace, shared by the process.
     #[default]

@@ -389,7 +389,7 @@ impl Task {
         Task {
             store: TaskStore {
                 variables: self.store.variables.create_child(false),
-                functions: self.store.functions.copy_for_task(),
+                functions: self.store.functions.clone(),
             },
             descriptors: self.descriptors.copy_for_task(),
             frames: FrameStack::new(),
