@@ -70,23 +70,8 @@ pub enum ProcessType {
     /// A block of commands, represented as a node.
     /// This is always either block, ifs, or switchs, never boolean or decorated.
     BlockNode(NodeRef<ast::Statement>),
-    /// A shell evaluation that a task performs as one pipeline stage.
-    Task(TaskStage),
     /// The exec builtin.
     Exec,
-}
-
-/// The shell evaluation one task stage performs.
-pub enum TaskStage {
-    /// A function call, with the properties resolved when the stage was populated.
-    Function {
-        /// The properties of the called function.
-        props: Arc<FunctionProperties>,
-    },
-    /// A block, conditional, loop or brace block.
-    Block(NodeRef<ast::Statement>),
-    /// A builtin command.
-    Builtin,
 }
 
 #[repr(u8)]
@@ -388,6 +373,9 @@ pub struct Process {
     /// Type of process.
     pub typ: ProcessType,
 
+    /// Whether this shell-evaluated stage is a task rather than an enclosing-task stage.
+    pub is_task_stage: bool,
+
     /// The expanded variable assignments for this process, as specified by the `a=b cmd` syntax.
     pub variable_assignments: Vec<ConcreteAssignment>,
 
@@ -536,10 +524,7 @@ impl Process {
     /// Return whether this process type is internal (block, function, builtin or task).
     pub fn is_internal(&self) -> bool {
         match self.typ {
-            ProcessType::Builtin
-            | ProcessType::Function { .. }
-            | ProcessType::BlockNode(_)
-            | ProcessType::Task(_) => true,
+            ProcessType::Builtin | ProcessType::Function { .. } | ProcessType::BlockNode(_) => true,
             ProcessType::External | ProcessType::Exec => false,
         }
     }
@@ -555,14 +540,11 @@ impl Process {
         matches!(self.typ, ProcessType::BlockNode(_))
     }
     pub fn is_task_stage(&self) -> bool {
-        matches!(self.typ, ProcessType::Task(_))
+        self.is_task_stage
     }
     /// Return whether this process evaluates a builtin command, directly or as a task stage.
     pub fn evaluates_builtin(&self) -> bool {
-        matches!(
-            self.typ,
-            ProcessType::Builtin | ProcessType::Task(TaskStage::Builtin)
-        )
+        matches!(self.typ, ProcessType::Builtin)
     }
     pub fn is_external(&self) -> bool {
         matches!(self.typ, ProcessType::External)
@@ -573,10 +555,7 @@ impl Process {
 
     /// Return whether this stage evaluates a block statement, directly or as a task.
     pub fn evaluates_block_statement(&self) -> bool {
-        matches!(
-            &self.typ,
-            ProcessType::BlockNode(_) | ProcessType::Task(TaskStage::Block(_))
-        )
+        matches!(&self.typ, ProcessType::BlockNode(_))
     }
 
     /// Return the wait handle for the process, if it exists.

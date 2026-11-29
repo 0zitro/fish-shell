@@ -54,8 +54,7 @@ use crate::{
     prelude::*,
     proc::{
         ConcreteAssignment, InternalJobId, Job, JobControl, JobProperties, ProcStatus, Process,
-        ProcessType, TaskStage, get_job_control_mode, job_reap, no_exec,
-        process_mark_finished_children,
+        ProcessType, get_job_control_mode, job_reap, no_exec, process_mark_finished_children,
     },
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
@@ -557,10 +556,12 @@ impl ExecutionContext {
     }
 
     fn push_stage_frame(frame: &JobFrame, stage: PendingStage) -> FrameAction {
-        let parsed_source = match &stage {
-            PendingStage::Builtin { .. } => frame.parsed_source.clone(),
-            PendingStage::Function { props, .. } => props.func_node.parsed_source_ref(),
-            PendingStage::Block { statement, .. } => statement.parsed_source_ref(),
+        let process = &frame.job.processes()[stage.process_index];
+        let parsed_source = match &process.typ {
+            ProcessType::Builtin => frame.parsed_source.clone(),
+            ProcessType::Function { props: Some(props) } => props.func_node.parsed_source_ref(),
+            ProcessType::BlockNode(statement) => statement.parsed_source_ref(),
+            _ => unreachable!("a pending stage is a shell-evaluated stage"),
         };
         push_frame(Frame::Stage(Box::new(StageFrame {
             job: Rc::clone(&frame.job),
@@ -650,8 +651,8 @@ impl ExecutionContext {
             match write_operation_step(&mut operation) {
                 WriteOperationStep::Finished => {
                     let status = operation.status;
-                    let process_index = stage_process_index(&frame.stage);
-                    let chain = stage_chain(&frame.stage).clone();
+                    let process_index = frame.stage.process_index;
+                    let chain = frame.stage.chain.clone();
                     complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
                     return FrameAction::Done(EndExecutionReason::Ok);
                 }
@@ -716,8 +717,8 @@ impl ExecutionContext {
         segments: Vec<crate::task_frame::WriteSegment>,
     ) -> FrameAction {
         if segments.is_empty() {
-            let process_index = stage_process_index(&frame.stage);
-            let chain = stage_chain(&frame.stage).clone();
+            let process_index = frame.stage.process_index;
+            let chain = frame.stage.chain.clone();
             complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
             return FrameAction::Done(EndExecutionReason::Ok);
         }
@@ -740,8 +741,8 @@ impl ExecutionContext {
             return self.step_stage_frame_io(ctx, frame);
         }
         if let Some(reason) = child_result {
-            let process_index = stage_process_index(&frame.stage);
-            let chain = stage_chain(&frame.stage).clone();
+            let process_index = frame.stage.process_index;
+            let chain = frame.stage.chain.clone();
             self.restore_stage_scope(ctx, frame);
             if let Some(stage_scope_block) = frame.stage_scope_block.take() {
                 ctx.parser().pop_block(stage_scope_block);
@@ -782,41 +783,17 @@ impl ExecutionContext {
         }
 
         frame.started = true;
-        let mut chain = stage_chain(&frame.stage).clone();
-        let assignments = match &frame.stage {
-            PendingStage::Builtin {
-                variable_assignments,
-                ..
-            }
-            | PendingStage::Function {
-                variable_assignments,
-                ..
-            }
-            | PendingStage::Block {
-                variable_assignments,
-                ..
-            } => variable_assignments,
-        };
+        let mut chain = frame.stage.chain.clone();
+        let assignments = &frame.stage.variable_assignments;
 
-        let piped_output_needs_buffering = match &frame.stage {
-            PendingStage::Builtin { .. } => false,
-            PendingStage::Function {
-                piped_output_needs_buffering,
-                ..
-            }
-            | PendingStage::Block {
-                piped_output_needs_buffering,
-                ..
-            } => *piped_output_needs_buffering,
-        };
-        if piped_output_needs_buffering {
+        if frame.stage.piped_output_needs_buffering {
             match IoBufferfill::create() {
                 Ok(bufferfill) => {
                     chain.push(bufferfill.clone());
                     frame.output_bufferfill = Some(bufferfill);
                 }
                 Err(_) => {
-                    abort_pipeline_from(&frame.job, stage_process_index(&frame.stage));
+                    abort_pipeline_from(&frame.job, frame.stage.process_index);
                     return FrameAction::Done(EndExecutionReason::Error);
                 }
             }
@@ -837,20 +814,20 @@ impl ExecutionContext {
         self.job_group = frame.job.group.clone();
 
         frame.assignment_block = push_assignment_block(ctx.parser(), assignments);
+        let process_index = frame.stage.process_index;
+        let process = &frame.job.processes()[process_index];
         if matches!(
-            &frame.stage,
-            PendingStage::Function { .. } | PendingStage::Block { .. }
+            process.typ,
+            ProcessType::Function { .. } | ProcessType::BlockNode(_)
         ) {
             frame.stage_scope_block =
                 Some(ctx.parser().push_block(Block::scope_block(BlockType::Top)));
         }
         frame.block_io_before = Some(std::mem::replace(&mut self.block_io, chain));
 
-        match &frame.stage {
-            PendingStage::Builtin { chain, .. } => {
-                let chain = chain.clone();
-                let process_index = stage_process_index(&frame.stage);
-                let process = &frame.job.processes()[process_index];
+        match &process.typ {
+            ProcessType::Builtin => {
+                let chain = frame.stage.chain.clone();
                 let process_argv = process.argv().clone();
                 let is_first_in_job = process.is_first_in_job;
                 let is_read = process_argv.first().is_some_and(|argv0| argv0 == "read");
@@ -904,12 +881,8 @@ impl ExecutionContext {
                 let previous_pending_job = ctx.parser().current_stage_job();
                 ctx.parser()
                     .set_pending_stage_job(Some(frame.job.internal_job_id));
-                let (status, segments) = exec_builtin_process_for_task(
-                    ctx.parser(),
-                    &frame.job,
-                    &frame.job.processes()[process_index],
-                    &chain,
-                );
+                let (status, segments) =
+                    exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &chain);
                 ctx.parser().set_pending_stage_job(previous_pending_job);
                 let status = if status.is_empty() {
                     None
@@ -919,20 +892,21 @@ impl ExecutionContext {
                 self.restore_builtin_stage_scope(ctx, frame);
                 self.finish_stage_builtin_output(ctx, frame, status, segments)
             }
-            PendingStage::Function { props, argv, .. } => {
+            ProcessType::Function { props: Some(props) } => {
                 push_frame(Frame::FunctionCall(Box::new(FunctionCallFrame {
                     props: Arc::clone(props),
-                    argv: argv.clone(),
+                    argv: process.argv().clone(),
                     function_block: None,
                     scope_block: None,
                     prev_exec_count: 0,
                 })))
             }
-            PendingStage::Block { statement, .. } => push_frame(Frame::Statement(StatementFrame {
+            ProcessType::BlockNode(statement) => push_frame(Frame::Statement(StatementFrame {
                 statement: statement.clone(),
                 associated_block: None,
                 started: false,
             })),
+            _ => unreachable!("a pending stage is a shell-evaluated stage"),
         }
     }
 
@@ -3026,32 +3000,17 @@ impl ExecutionContext {
             let last_process_index = processes.len() - 1;
             for (index, proc) in processes.iter_mut().enumerate() {
                 let before_last_stage = index < last_process_index;
-                let task_stage = match &proc.typ {
-                    ProcessType::Function { props: Some(props) }
+                proc.is_task_stage = match &proc.typ {
+                    ProcessType::Function { props: Some(_) }
+                    | ProcessType::BlockNode(_)
+                    | ProcessType::Builtin
                         if job_is_background
                             || (pipeline_has_multiple_stages && before_last_stage) =>
                     {
-                        Some(TaskStage::Function {
-                            props: Arc::clone(props),
-                        })
+                        true
                     }
-                    ProcessType::BlockNode(statement)
-                        if job_is_background
-                            || (pipeline_has_multiple_stages && before_last_stage) =>
-                    {
-                        Some(TaskStage::Block(statement.clone()))
-                    }
-                    ProcessType::Builtin
-                        if job_is_background
-                            || (pipeline_has_multiple_stages && before_last_stage) =>
-                    {
-                        Some(TaskStage::Builtin)
-                    }
-                    _ => None,
+                    _ => false,
                 };
-                if let Some(task_stage) = task_stage {
-                    proc.typ = ProcessType::Task(task_stage);
-                }
             }
 
             // Link up the processes.
@@ -3158,7 +3117,7 @@ pub(crate) fn abandon_stage_frame(parser: &mut Parser, frame: &mut StageFrame, s
     if !frame.started {
         return;
     }
-    let process_index = stage_process_index(&frame.stage);
+    let process_index = frame.stage.process_index;
     let process = &frame.job.processes()[process_index];
     process.status.set(ProcStatus::from_signal(signal));
     run_internal_process_or_short_circuit(
@@ -3384,24 +3343,6 @@ fn read_record_from_descriptor(operation: &mut TaskReadOperation) -> Result<c_in
                 _ => return Ok(STATUS_CMD_ERROR),
             }
         }
-    }
-}
-
-/// Return the descriptors a pending stage runs with.
-fn stage_chain(stage: &PendingStage) -> &IoChain {
-    match stage {
-        PendingStage::Builtin { chain, .. }
-        | PendingStage::Function { chain, .. }
-        | PendingStage::Block { chain, .. } => chain,
-    }
-}
-
-/// Return the index of the process a pending stage records.
-pub(crate) fn stage_process_index(stage: &PendingStage) -> usize {
-    match stage {
-        PendingStage::Builtin { process_index, .. }
-        | PendingStage::Function { process_index, .. }
-        | PendingStage::Block { process_index, .. } => *process_index,
     }
 }
 

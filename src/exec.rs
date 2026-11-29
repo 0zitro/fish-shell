@@ -32,7 +32,7 @@ use crate::null_terminated_array::OwningNullTerminatedArray;
 use crate::parser::{Block, BlockId, BlockType, Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::proc::{
-    InternalProc, Job, JobGroupRef, Pid, ProcStatus, Process, ProcessType, TaskStage, hup_jobs,
+    InternalProc, Job, JobGroupRef, Pid, ProcStatus, Process, ProcessType, hup_jobs,
     is_interactive_session, jobs_requiring_warning_on_exit, print_exit_warning_for_jobs,
 };
 use crate::reader::{reader_run_count, restore_term_mode};
@@ -43,7 +43,6 @@ use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
 use crate::threads::{ThreadPool, is_forked_child};
 use crate::trace::trace_if_enabled_with_args;
 use crate::wutil::{fish_wcstol, perror_nix};
-use crate::{ast, parse_tree::NodeRef};
 use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul, write_loop};
 use fish_widestring::{ToWString as _, bytes2wcstring, wcs2bytes, wcs2zstring};
 use libc::{EXIT_FAILURE, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
@@ -756,19 +755,13 @@ type ProcPerformer =
     dyn FnOnce(&mut Parser, Option<&mut OutputStream>, Option<&mut OutputStream>) -> ProcStatus;
 
 /// Schedule a task stage: build its frames and make its task runnable.
-fn exec_task_process(
-    parser: &mut Parser,
-    j: &Job,
-    p: &Process,
-    stage: &TaskStage,
-    io_chain: IoChain,
-) -> LaunchResult {
+fn exec_task_process(parser: &mut Parser, j: &Job, p: &Process, io_chain: IoChain) -> LaunchResult {
     // A task stage writes through readiness frames, so its output reaches the next stage without a
     // capture held between the stages.
     let buffered_output = None;
 
-    let (frames, source) = match stage {
-        TaskStage::Function { props } => {
+    let (frames, source) = match &p.typ {
+        ProcessType::Function { props: Some(props) } => {
             let mut frames = FrameStack::new();
             frames.push(Frame::FunctionCall(Box::new(FunctionCallFrame {
                 props: Arc::clone(props),
@@ -779,7 +772,7 @@ fn exec_task_process(
             })));
             (frames, props.func_node.parsed_source_ref())
         }
-        TaskStage::Block(statement) => {
+        ProcessType::BlockNode(statement) => {
             let mut frames = FrameStack::new();
             frames.push(Frame::Statement(StatementFrame {
                 statement: statement.clone(),
@@ -788,12 +781,13 @@ fn exec_task_process(
             }));
             (frames, statement.parsed_source_ref())
         }
-        TaskStage::Builtin => (
+        ProcessType::Builtin => (
             FrameStack::new(),
             j.parsed_source()
                 .cloned()
                 .expect("a job read from source records its parsed source"),
         ),
+        _ => panic!("a task stage is a shell-evaluated stage"),
     };
 
     let task_id = parser.create_stage_task(
@@ -1031,32 +1025,11 @@ pub(crate) struct PartialPipes {
 }
 
 /// One shell-evaluated stage that its job's frames evaluate instead of a separate task.
-pub(crate) enum PendingStage {
-    /// A builtin command.
-    Builtin {
-        process_index: usize,
-        chain: IoChain,
-        variable_assignments: Vec<crate::proc::ConcreteAssignment>,
-    },
-
-    /// A function call.
-    Function {
-        process_index: usize,
-        props: Arc<FunctionProperties>,
-        argv: Vec<WString>,
-        chain: IoChain,
-        piped_output_needs_buffering: bool,
-        variable_assignments: Vec<crate::proc::ConcreteAssignment>,
-    },
-
-    /// A block, conditional, loop or switch statement.
-    Block {
-        process_index: usize,
-        statement: NodeRef<ast::Statement>,
-        chain: IoChain,
-        piped_output_needs_buffering: bool,
-        variable_assignments: Vec<crate::proc::ConcreteAssignment>,
-    },
+pub(crate) struct PendingStage {
+    pub process_index: usize,
+    pub chain: IoChain,
+    pub piped_output_needs_buffering: bool,
+    pub variable_assignments: Vec<crate::proc::ConcreteAssignment>,
 }
 
 /// Return the descriptors a background job inherits from `block_io`.
@@ -1118,8 +1091,19 @@ pub(crate) fn launch_stage(
 
     p.check_generations_before_launch();
 
-    let piped_output_needs_buffering = !p.is_last_in_job && !is_deferred_run;
+    let piped_output_needs_buffering =
+        !p.is_last_in_job && !is_deferred_run && !p.evaluates_builtin();
     let assignments = p.variable_assignments.clone();
+    let process_index = j
+        .processes()
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, p))
+        .expect("the stage belongs to the job");
+
+    if p.is_task_stage() {
+        exec_task_process(parser, j, p, chain)?;
+        return Ok(None);
+    }
 
     match &p.typ {
         ProcessType::External => {
@@ -1131,42 +1115,25 @@ pub(crate) fn launch_stage(
             Ok(None)
         }
         ProcessType::Exec => panic!("an exec process appeared in a pipeline"),
-        ProcessType::Task(stage) => {
-            exec_task_process(parser, j, p, stage, chain)?;
-            Ok(None)
-        }
-        ProcessType::Builtin => Ok(Some(PendingStage::Builtin {
-            process_index: j
-                .processes()
-                .iter()
-                .position(|candidate| std::ptr::eq(candidate, p))
-                .expect("the stage belongs to the job"),
-            chain,
-            variable_assignments: assignments,
-        })),
-        ProcessType::Function { props } => Ok(Some(PendingStage::Function {
-            process_index: j
-                .processes()
-                .iter()
-                .position(|candidate| std::ptr::eq(candidate, p))
-                .expect("the stage belongs to the job"),
-            props: Arc::clone(
-                props
-                    .as_ref()
-                    .expect("a function stage records its properties"),
-            ),
-            argv: p.argv().clone(),
+        ProcessType::Builtin => Ok(Some(PendingStage {
+            process_index,
             chain,
             piped_output_needs_buffering,
             variable_assignments: assignments,
         })),
-        ProcessType::BlockNode(statement) => Ok(Some(PendingStage::Block {
-            process_index: j
-                .processes()
-                .iter()
-                .position(|candidate| std::ptr::eq(candidate, p))
-                .expect("the stage belongs to the job"),
-            statement: statement.clone(),
+        ProcessType::Function { props } => {
+            props
+                .as_ref()
+                .expect("a function stage records its properties");
+            Ok(Some(PendingStage {
+                process_index,
+                chain,
+                piped_output_needs_buffering,
+                variable_assignments: assignments,
+            }))
+        }
+        ProcessType::BlockNode(_) => Ok(Some(PendingStage {
+            process_index,
             chain,
             piped_output_needs_buffering,
             variable_assignments: assignments,
