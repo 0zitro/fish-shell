@@ -34,20 +34,20 @@ use crate::null_terminated_array::OwningNullTerminatedArray;
 use crate::parser::{Block, BlockId, BlockType, Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::proc::{
-    InternalProc, Job, JobGroupRef, Pid, ProcStatus, Process, ProcessType, hup_jobs,
-    is_interactive_session, jobs_requiring_warning_on_exit, print_exit_warning_for_jobs,
+    InternalJobId, InternalProc, Job, JobGroupRef, Pid, ProcStatus, Process, ProcessType,
+    SuspensionDirection, hup_jobs, is_interactive_session, jobs_requiring_warning_on_exit,
+    print_exit_warning_for_jobs,
 };
 use crate::reader::{reader_run_count, restore_term_mode};
 use crate::redirection::{Dup2List, dup2_list_resolve_chain};
 use crate::task::StageTask;
-use crate::task_frame::WriteSegment;
 use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
 use crate::threads::{ThreadPool, is_forked_child};
 use crate::trace::trace_if_enabled_with_args;
 use crate::wutil::{fish_wcstol, perror_nix};
 use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul, write_loop};
 use fish_widestring::{ToWString as _, bytes2wcstring, wcs2bytes, wcs2zstring};
-use libc::{EXIT_FAILURE, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
+use libc::{EXIT_FAILURE, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, c_int};
 use nix::{
     errno::Errno,
     fcntl::OFlag,
@@ -1052,6 +1052,42 @@ pub(crate) fn exec_builtin_process_for_task(
     (status, output.into_segments())
 }
 
+/// One buffered output segment of a builtin stage.
+pub(crate) struct WriteSegment {
+    /// The descriptor the bytes are written to.
+    pub(crate) fd: RawFd,
+    /// The bytes not yet written.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// The buffered output a builtin stage writes after its operation returns.
+pub(crate) struct TaskWriteOperation {
+    /// The segments in the order the builtin produced them.
+    pub(crate) segments: Vec<WriteSegment>,
+    /// The segment the write has reached.
+    pub(crate) segment: usize,
+    /// The bytes of the current segment already written.
+    pub(crate) offset: usize,
+    /// The status the stage records, or `None` when the builtin leaves the previous status.
+    pub(crate) status: Option<c_int>,
+}
+
+/// One blocking operation the stage the evaluator runs is completing.
+///
+/// The operation is part of the task's retained evaluation state: it is what the stage has left to
+/// do when it waits, and the evaluator steps it whenever the task runs. A builtin that starts an
+/// operation writes no captured output of its own; the operation produces the output.
+pub(crate) enum StageOperation {
+    /// The bytes the stage's builtin produced, written through the stage's descriptors.
+    Write(TaskWriteOperation),
+    /// The records the stage's read builtin receives.
+    Read(Box<TaskReadOperation>),
+    /// The recorded descriptors the stage's resume builtin moves.
+    Resume(Box<ResumeOperation>),
+    /// A terminal read the stage's read builtin waits to consume while its job is background.
+    TerminalRead(Box<TerminalReadOperation>),
+}
+
 /// One `read` record a task is receiving from a descriptor.
 pub(crate) struct TaskReadOperation {
     /// The read invocation whose records the task supplies.
@@ -1064,6 +1100,71 @@ pub(crate) struct TaskReadOperation {
     pub(crate) unconsumed: Vec<u8>,
     /// The bytes of the record read so far.
     pub(crate) nbytes: usize,
+}
+
+/// A terminal read a background task holds until its job is foregrounded.
+pub(crate) struct TerminalReadOperation {
+    /// The read invocation the task resumes when the job is foregrounded.
+    pub(crate) session: crate::builtins::read::ReadSession,
+    /// The stage's descriptors.
+    pub(crate) io_chain: IoChain,
+}
+
+/// Where a resumed segment's recorded output goes.
+#[derive(Clone)]
+pub(crate) enum ResumeDestination {
+    /// A descriptor of the resuming command.
+    Descriptor(RawFd),
+    /// The command's output capture.
+    Buffer(IoBuffer),
+    /// The command discards the bytes.
+    Discard,
+}
+
+/// One recorded descriptor the resuming command moves bytes across.
+pub(crate) struct ResumeEndpoint {
+    /// The shell's end of the recorded descriptor, while either side is open.
+    pub(crate) shell_end: Option<Arc<OwnedFd>>,
+    /// The side the suspended evaluation uses.
+    pub(crate) direction: SuspensionDirection,
+    /// Where the recorded output goes.
+    pub(crate) destination: ResumeDestination,
+    /// The resuming command's descriptor the recorded input comes from, when it is not the
+    /// command's standard input.
+    pub(crate) source: Option<RawFd>,
+    /// Whether the recorded input is fed from the command's standard input.
+    pub(crate) stdin_fed: bool,
+    /// Bytes read from `source` and not yet written to the recorded input.
+    pub(crate) pending_input: Vec<u8>,
+    /// Bytes read from the recorded output and not yet written to its destination.
+    pub(crate) pending_output: Vec<u8>,
+    /// Whether the recorded output has more bytes to come.
+    pub(crate) output_open: bool,
+    /// Whether the recorded input accepts more bytes.
+    pub(crate) input_open: bool,
+}
+
+/// The command's standard input, copied to every recorded input that takes it.
+///
+/// The command form records its own standard input as descriptor 0 and each duplex binding as
+/// another recorded input, and the resuming command feeds them all with one stream.
+pub(crate) struct StdinFeed {
+    /// The resuming command's standard input.
+    pub(crate) source: RawFd,
+    /// Whether the command's standard input has more bytes to give.
+    pub(crate) open: bool,
+}
+
+/// The descriptors a descriptor-only suspension moves while the scheduler runs.
+pub(crate) struct ResumeOperation {
+    /// The recorded descriptors and their destinations.
+    pub(crate) endpoints: Vec<ResumeEndpoint>,
+    /// The command's standard input when a recorded input takes it.
+    pub(crate) stdin: Option<StdinFeed>,
+    /// The job entry the suspension names, whose stop ends the move.
+    pub(crate) job: Option<InternalJobId>,
+    /// Whether writing the recorded output to its destination failed.
+    pub(crate) failed: bool,
 }
 
 #[derive(Default)]

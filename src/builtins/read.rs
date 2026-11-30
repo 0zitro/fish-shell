@@ -6,6 +6,7 @@ use crate::{
     common::valid_var_name,
     env::{EnvMode, EnvVar, Environment as _, READ_BYTE_LIMIT},
     err_fmt, err_str,
+    exec::{StageOperation, TaskReadOperation, TerminalReadOperation},
     fds::read_blocked_cancellable,
     history::{HistoryId, MemoryHistoryId},
     input::{DecodeState, InvalidPolicy, decode_utf8},
@@ -17,18 +18,12 @@ use crate::{
         set_shell_modes_temporarily,
     },
     tokenizer::{Tok, TokFlags, Tokenizer},
-    wutil::{self, perror_nix},
+    wutil,
 };
 use fish_common::{UnescapeStringStyle, escape, unescape_string};
 use fish_wcstringutil::{split_about, split_string_tok};
-use fish_widestring::bytes2wcstring;
-use libc::SIGINT;
-use nix::unistd::{Whence, lseek};
-use std::{
-    num::NonZeroUsize,
-    os::fd::{BorrowedFd, RawFd},
-    sync::atomic::Ordering,
-};
+use libc::{SIGINT, STDIN_FILENO};
+use std::{num::NonZeroUsize, os::fd::RawFd, sync::atomic::Ordering};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum TokenOutputMode {
@@ -303,71 +298,6 @@ fn read_interactive(
     exit_res
 }
 
-/// Bash uses 128 bytes for its chunk size. Very informal testing I did suggested that a smaller
-/// chunk size performed better. However, we're going to use the bash value under the assumption
-/// they've done more extensive testing.
-const READ_CHUNK_SIZE: usize = 128;
-
-/// Read from the fd in chunks until we see newline or null, as requested, is seen. This is only
-/// used when the fd is seekable (so not from a tty or pipe) and we're not reading a specific number
-/// of chars.
-///
-/// Returns an exit status.
-fn read_in_chunks(fd: RawFd, buff: &mut WString, split_null: bool, do_seek: bool) -> BuiltinResult {
-    let mut exit_res = Ok(SUCCESS);
-    let mut narrow_buff = vec![];
-    let mut eof = false;
-    let mut finished = false;
-
-    while !finished {
-        let mut inbuf = [0_u8; READ_CHUNK_SIZE];
-
-        let bytes_read = match read_blocked_cancellable(fd, &mut inbuf) {
-            Err(nix::Error::EINTR) => return Err(128 + SIGINT),
-            Ok(0) | Err(_) => {
-                eof = true;
-                break;
-            }
-            Ok(read) => read,
-        };
-
-        let bytes_consumed = inbuf[..bytes_read]
-            .iter()
-            .position(|c| *c == if split_null { b'\0' } else { b'\n' })
-            .unwrap_or(bytes_read);
-        assert!(bytes_consumed <= bytes_read);
-        narrow_buff.extend_from_slice(&inbuf[..bytes_consumed]);
-        if bytes_consumed < bytes_read {
-            // We found a splitter. The +1 because we need to treat the splitter as consumed, but
-            // not append it to the string.
-            if do_seek {
-                if let Err(err) = lseek(
-                    unsafe { BorrowedFd::borrow_raw(fd) },
-                    libc::off_t::try_from(
-                        isize::try_from(bytes_consumed).unwrap() - (bytes_read as isize) + 1,
-                    )
-                    .unwrap(),
-                    Whence::SeekCur,
-                ) {
-                    perror_nix("lseek", err);
-                    return Err(STATUS_CMD_ERROR);
-                }
-            }
-            finished = true;
-        } else if narrow_buff.len() > READ_BYTE_LIMIT.load(Ordering::Relaxed) {
-            exit_res = Err(STATUS_READ_TOO_MUCH);
-            finished = true;
-        }
-    }
-
-    *buff = bytes2wcstring(&narrow_buff);
-    if buff.is_empty() && eof {
-        exit_res = Err(STATUS_CMD_ERROR);
-    }
-
-    exit_res
-}
-
 /// Read from the fd on char at a time until we've read the requested number of characters or a
 /// newline or null, as appropriate, is seen. This is inefficient so should only be used when the
 /// fd is not seekable.
@@ -605,7 +535,10 @@ impl ReadSession {
             opts,
             argv: args.iter().map(|arg| (*arg).to_owned()).collect(),
             var_ptr: 0,
-            stdin_fd: streams.stdin_fd(),
+            stdin_fd: streams
+                .io_chain
+                .resolve_fd(STDIN_FILENO)
+                .unwrap_or_else(|| streams.stdin_fd()),
         })
     }
 
@@ -835,21 +768,20 @@ impl ReadSession {
     }
 }
 
-/// The read builtin. Reads from stdin and stores the values in environment variables.
-pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
-    let mut session = match ReadSession::start(parser, streams, argv) {
-        Ok(session) => session,
-        Err(result) => return result,
-    };
-
-    // Normally, we either consume a line of input or all available input. But if we are reading a
-    // line at a time, we need a middle ground where we only consume as many lines as we need to
-    // fill the given vars.
+/// Run a `read` session synchronously, record by record.
+///
+/// Used when the session's descriptor is the terminal and the job is foreground: the input is
+/// consumed as the user types it, so there is nothing to block the task on.
+pub(crate) fn run_session(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    session: &mut ReadSession,
+) -> BuiltinResult {
     loop {
         let mut buff = WString::new();
-        if session.stdin_is_tty() && !session.opts.split_null {
+        let exit_res = if session.stdin_is_tty() && !session.opts.split_null {
             // Read interactively using reader_readline(). This does not support splitting on null.
-            let exit_res = read_interactive(
+            read_interactive(
                 parser,
                 &mut buff,
                 session.opts.nchars,
@@ -864,42 +796,6 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
                 &session.opts.right_prompt,
                 session.opts.commandline.as_ref(),
                 session.stdin_fd(),
-            );
-            if exit_res.is_err() {
-                return session.abort(parser, exit_res);
-            }
-            match session.accept_record(parser, streams, buff, exit_res) {
-                ReadSessionStep::ReadAnother => continue,
-                ReadSessionStep::Done(result) => return result,
-            }
-        }
-
-        let exit_res = if session.opts.nchars.is_none()
-            && !session.stdin_is_tty()
-            // "one_line" is implemented as reading n-times to a new line,
-            // if we're chunking we could get multiple lines so we would have to advance
-            // more than 1 per run through the loop. Let's skip that for now.
-            && !session.opts.one_line
-            && (streams.stdin_is_directly_redirected
-                || lseek(
-                    unsafe { BorrowedFd::borrow_raw(session.stdin_fd()) },
-                    0,
-                    Whence::SeekCur,
-                )
-                .is_ok())
-        {
-            // We read in chunks when we either can seek (so we put the bytes back),
-            // or we have the bytes to ourselves (because it's directly redirected).
-            //
-            // Note we skip seeking back even if we're directly redirected to a seekable stream,
-            // under the assumption that the stream will be closed soon anyway.
-            // You don't rewind VHS tapes before throwing them in the trash.
-            // TODO: Do this when nchars is set by seeking back.
-            read_in_chunks(
-                session.stdin_fd(),
-                &mut buff,
-                session.opts.split_null,
-                !streams.stdin_is_directly_redirected,
             )
         } else {
             read_one_char_at_a_time(
@@ -909,7 +805,6 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
                 session.opts.split_null,
             )
         };
-
         if exit_res.is_err() {
             return session.abort(parser, exit_res);
         }
@@ -918,4 +813,45 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             ReadSessionStep::Done(result) => return result,
         }
     }
+}
+
+/// The read builtin. Reads from stdin and stores the values in environment variables.
+///
+/// The records are received by the stage's blocking operation: a terminal read of a background job
+/// stops the task until the job is foregrounded, and every other read blocks the task on the
+/// descriptor. The session itself does the reading only when a foreground job reads its terminal.
+pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
+    let session = match ReadSession::start(parser, streams, argv) {
+        Ok(session) => session,
+        Err(result) => return result,
+    };
+    let io_chain = streams.io_chain.clone();
+
+    let terminal_read = session.stdin_is_tty()
+        && !session.opts.split_null
+        && parser
+            .current_stage_job()
+            .and_then(|id| parser.job_with_internal_id(id))
+            .is_some_and(|job| !job.is_foreground());
+    if terminal_read {
+        let operation =
+            StageOperation::TerminalRead(Box::new(TerminalReadOperation { session, io_chain }));
+        parser.set_task_operation(parser.current_task_id(), operation);
+        return Ok(SUCCESS);
+    }
+
+    if session.stdin_is_tty() && !session.opts.split_null {
+        let mut session = session;
+        return run_session(parser, streams, &mut session);
+    }
+
+    let operation = StageOperation::Read(Box::new(TaskReadOperation {
+        session,
+        io_chain,
+        buffer: WString::new(),
+        unconsumed: vec![],
+        nbytes: 0,
+    }));
+    parser.set_task_operation(parser.current_task_id(), operation);
+    Ok(SUCCESS)
 }

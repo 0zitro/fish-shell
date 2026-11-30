@@ -879,7 +879,15 @@ impl<'args, 'iter> Arguments<'args, 'iter> {
                             parser.current_stage_job()
                         );
                         for (_, reason) in &blocked {
-                            let crate::task::WaitReason::Job(waited) = reason else {
+                            let waited =
+                                reason
+                                    .conditions()
+                                    .iter()
+                                    .find_map(|condition| match condition {
+                                        crate::task::WaitCondition::Job(job) => Some(job),
+                                        _ => None,
+                                    });
+                            let Some(waited) = waited else {
                                 continue;
                             };
                             if let Some(job) = parser.job_with_internal_id(*waited) {

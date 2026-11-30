@@ -33,7 +33,7 @@ use crate::{
     signal::{RawSignal, signal_check_cancel, signal_clear_cancel},
     task::{
         DescriptorTable, Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle,
-        TaskTable, WaitReason,
+        TaskTable, WaitCondition, WaitReason,
     },
     task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
@@ -1265,16 +1265,31 @@ impl Parser {
             .is_some_and(|task| task.lifecycle() == TaskLifecycle::Suspended)
     }
 
+    /// Return whether the task `id` is stopped because its terminal read waits for the foreground.
+    fn task_is_terminal_read_stopped(&self, id: TaskId) -> bool {
+        self.task(id)
+            .is_some_and(|task| task.lifecycle() == TaskLifecycle::Blocked)
+            && self.scheduler.reason(id).is_some_and(|reason| {
+                reason
+                    .conditions()
+                    .iter()
+                    .any(|condition| matches!(condition, WaitCondition::TerminalRead(_)))
+            })
+    }
+
     /// Suspend a running or blocked task of `job` and retain its evaluation state.
     ///
     /// The suspension is recorded with the job link so `fg`, `bg` and `disown` find it, and no
-    /// handle is written: a stop signal names its job rather than a suspension.
+    /// handle is written: a stop signal names its job rather than a suspension. A task already
+    /// stopped by its terminal read is stopped and is left as it is.
     pub(crate) fn suspend_job_tasks(&mut self, job: &Job) {
         for task_id in self.job_task_ids(job) {
             let Some(task) = self.task(task_id) else {
                 continue;
             };
-            if task.lifecycle() != TaskLifecycle::Blocked {
+            if task.lifecycle() != TaskLifecycle::Blocked
+                || self.task_is_terminal_read_stopped(task_id)
+            {
                 continue;
             }
             let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
@@ -1289,17 +1304,23 @@ impl Parser {
     }
 
     /// Make every suspended task of `job` runnable and return its continuation statuses.
+    ///
+    /// A task stopped by its terminal read is woken to read again; the job is still not foreground,
+    /// so it stops again, which is what continuing the job means.
     pub(crate) fn resume_job_tasks(&mut self, job: &Job) {
         for task_id in self.job_task_ids(job) {
-            if !self.task_is_suspended(task_id) {
+            let terminal_read_stopped = self.task_is_terminal_read_stopped(task_id);
+            if !self.task_is_suspended(task_id) && !terminal_read_stopped {
                 continue;
             }
-            let Some(record) = self.suspension_of_task(task_id) else {
-                continue;
-            };
-            let Some(_continuation) = record.take_continuation() else {
-                continue;
-            };
+            if !terminal_read_stopped {
+                let Some(record) = self.suspension_of_task(task_id) else {
+                    continue;
+                };
+                if record.take_continuation().is_none() {
+                    continue;
+                }
+            }
             self.scheduler.forget(task_id);
             if let Some(task) = self.task_mut(task_id) {
                 let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
@@ -1326,6 +1347,10 @@ impl Parser {
     }
 
     /// Terminate every task of `job` with `signal`, recording the signal as its stage's status.
+    ///
+    /// The processes the evaluation started are signalled and left for the ordinary reaper: the
+    /// evaluation's closure has no owner left to wait for them, so removing their entries here
+    /// would orphan them.
     pub(crate) fn terminate_job_tasks(&mut self, job: &Job, signal: RawSignal) {
         for task_id in self.job_task_ids(job) {
             self.discard_task_evaluation(task_id, Some(signal));
@@ -1333,6 +1358,7 @@ impl Parser {
                 .processes()
                 .iter()
                 .find(|process| process.task_id.get() == Some(&task_id))
+                && process.pid().is_none()
             {
                 process.status.set(ProcStatus::from_signal(signal));
                 process.completed.store(true);
@@ -1363,18 +1389,34 @@ impl Parser {
         }
     }
 
-    /// Discard `job`'s stages and remove its entry, which a discarded evaluation started.
+    /// Discard `job`'s stages and hand its processes to the reaper.
+    ///
+    /// A discarded job's entry stays in the table while it has processes to reap: an entry removed
+    /// early leaves them unreaped. A job whose stages never ran as separate processes has nothing
+    /// to reap, so its entry is removed when its evaluation is discarded. A signal terminates the
+    /// processes; with no signal they are left running, which is what discarding the evaluation
+    /// means before a detachment is specified.
     fn discard_job_entry(&mut self, job: &Rc<Job>, signal: Option<RawSignal>) {
         for task_id in self.job_task_ids(job) {
             self.discard_task_evaluation(task_id, signal);
         }
         for process in job.processes() {
-            if let Some(signal) = signal {
-                process.status.set(ProcStatus::from_signal(signal));
+            if process.task_id.get().is_some() {
+                // The stage's evaluation is discarded; it never ran as a separate process.
+                if let Some(signal) = signal {
+                    process.status.set(ProcStatus::from_signal(signal));
+                }
+                process.completed.store(true);
+            } else if let Some(signal) = signal
+                && let Some(pid) = process.pid()
+            {
+                // SAFETY: `kill(2)` only reads the two scalar arguments.
+                unsafe { libc::kill(pid.get(), signal.code()) };
             }
-            process.completed.store(true);
         }
-        let _ = crate::parse_execution::remove_job(self, job);
+        if job.is_completed() {
+            let _ = crate::parse_execution::remove_job(self, job);
+        }
     }
 
     /// Return whether `job` has a stage whose command the shell evaluates as a task.
@@ -1391,35 +1433,50 @@ impl Parser {
             .any(|record| record.job() == Some(job_id))
     }
 
-    /// Return whether every task of `job` is suspended and every process stage is stopped.
+    /// Return whether every live stage of `job` is stopped and at least one is.
     ///
-    /// The job therefore waits for a resume operation; a running process stage keeps it running.
+    /// A stage is stopped when its task is suspended, when its task's terminal read waits for the
+    /// foreground, or when its process is stopped; a finished stage is compatible. The job
+    /// therefore waits for a resume or foreground operation, and a running stage keeps it running.
     pub(crate) fn job_is_suspended(&self, job: &Job) -> bool {
-        let mut has_suspended_task = false;
+        let mut has_stopped_stage = false;
         for process in job.processes() {
             if let Some(task_id) = process.task_id.get() {
-                match self.task(*task_id).map(Task::lifecycle) {
-                    Some(TaskLifecycle::Suspended) => has_suspended_task = true,
-                    Some(TaskLifecycle::Finished) => (),
-                    _ => return false,
+                if self.task_is_suspended(*task_id) || self.task_is_terminal_read_stopped(*task_id)
+                {
+                    has_stopped_stage = true;
+                } else if self
+                    .task(*task_id)
+                    .is_some_and(|task| task.lifecycle() != TaskLifecycle::Finished)
+                {
+                    return false;
                 }
-            } else if !process.is_completed() && !process.is_stopped() {
+            } else if process.is_completed() {
+            } else if process.is_stopped() {
+                has_stopped_stage = true;
+            } else {
                 return false;
             }
         }
-        has_suspended_task
+        has_stopped_stage
     }
 
-    /// Return the status a suspended job reports: the status of its last suspended task.
+    /// Return the status a stopped job reports: the status of its last stopped task, or the job's
+    /// stop status when its stopped stages are processes.
     pub(crate) fn job_suspended_status(&self, job: &Job) -> Option<c_int> {
-        let task_id = job
+        let task_status = job
             .processes()
             .iter()
             .rev()
             .filter_map(|process| process.task_id.get().copied())
-            .find(|task_id| self.task_is_suspended(*task_id))?;
-        self.task(task_id)
-            .map(|task| task.store().variables().last_status())
+            .find(|task_id| {
+                self.task_is_suspended(*task_id) || self.task_is_terminal_read_stopped(*task_id)
+            })
+            .and_then(|task_id| {
+                self.task(task_id)
+                    .map(|task| task.store().variables().last_status())
+            });
+        task_status.or_else(|| job.statuses().map(|statuses| statuses.status))
     }
 
     /// Run the job's tasks and process stages until the job completes, and return its status.
@@ -1647,23 +1704,17 @@ impl Parser {
         self.scheduler.block(id, reason);
     }
 
-    /// Forget the registered wait of the task `id` without making it runnable.
-    pub(crate) fn forget_blocked(&mut self, id: TaskId) {
-        self.scheduler.forget(id);
-    }
-
-    /// Return whether `reason` is satisfied now.
-    fn wait_reason_ready(&self, reason: WaitReason) -> bool {
-        match reason {
-            WaitReason::Job(job_id) => self
-                .job_with_internal_id(job_id)
-                .is_none_or(|job| job.is_completed() || job.is_stopped()),
-            WaitReason::TerminalRead(job_id) => self
-                .job_with_internal_id(job_id)
+    /// Return whether any condition of `reason` is satisfied now.
+    fn wait_reason_ready(&self, reason: &WaitReason) -> bool {
+        reason.conditions().iter().any(|condition| match condition {
+            WaitCondition::Job(job_id) => self.job_with_internal_id(*job_id).is_none_or(|job| {
+                job.is_completed() || job.is_stopped() || self.job_is_suspended(&job)
+            }),
+            WaitCondition::TerminalRead(job_id) => self
+                .job_with_internal_id(*job_id)
                 .is_none_or(|job| job.is_foreground()),
-            WaitReason::Readable(fd) => poll_fd_ready_or_hangup(fd, Readiness::Readable),
-            WaitReason::Writable(fd) => poll_fd_ready_or_hangup(fd, Readiness::Writable),
-        }
+            WaitCondition::Descriptor(wait) => poll_fd_ready_or_hangup(wait.fd, wait.readiness),
+        })
     }
 
     /// Return whether any stage task of `job` has not finished.
@@ -1679,7 +1730,10 @@ impl Parser {
 
     /// Return every blocked task and its wait reason.
     pub(crate) fn blocked_tasks(&self) -> Vec<(TaskId, WaitReason)> {
-        self.scheduler.blocked().collect()
+        self.scheduler
+            .blocked()
+            .map(|(id, reason)| (id, reason.clone()))
+            .collect()
     }
 
     /// Return whether a task can run.
@@ -1693,9 +1747,13 @@ impl Parser {
     /// A running task is resumed in place by its own evaluator. A finished task is queued only so
     /// `step_stage_task` can record its stage completion; its lifecycle stays `Finished`.
     pub(crate) fn wake_ready_tasks(&mut self) {
-        let waits: Vec<(TaskId, WaitReason)> = self.scheduler.blocked().collect();
+        let waits: Vec<(TaskId, WaitReason)> = self
+            .scheduler
+            .blocked()
+            .map(|(id, reason)| (id, reason.clone()))
+            .collect();
         for (id, reason) in waits {
-            if !self.wait_reason_ready(reason) {
+            if !self.wait_reason_ready(&reason) {
                 continue;
             }
             if id == self.session_task {
@@ -1810,10 +1868,10 @@ impl Parser {
             fds.add(fd, Readiness::Readable);
         }
         for (_, reason) in self.scheduler.blocked() {
-            match reason {
-                WaitReason::Readable(fd) => fds.add(fd, Readiness::Readable),
-                WaitReason::Writable(fd) => fds.add(fd, Readiness::Writable),
-                WaitReason::Job(_) | WaitReason::TerminalRead(_) => (),
+            for condition in reason.conditions() {
+                if let WaitCondition::Descriptor(wait) = condition {
+                    fds.add(wait.fd, wait.readiness);
+                }
             }
         }
         fds.check(Timeout::Forever);
@@ -1839,6 +1897,31 @@ impl Parser {
     /// Return the task `id` denotes for modification, or `None` when the identity is stale.
     pub(crate) fn task_mut(&mut self, id: TaskId) -> Option<&mut Task> {
         self.tasks.get_mut(id)
+    }
+
+    /// Record the blocking operation the task `id`'s stage is completing.
+    pub(crate) fn set_task_operation(
+        &mut self,
+        id: TaskId,
+        operation: crate::exec::StageOperation,
+    ) {
+        if let Some(task) = self.task_mut(id) {
+            task.set_operation(operation);
+        }
+    }
+
+    /// Take the blocking operation the task `id`'s stage is completing.
+    pub(crate) fn take_task_operation(
+        &mut self,
+        id: TaskId,
+    ) -> Option<crate::exec::StageOperation> {
+        self.task_mut(id).and_then(Task::take_operation)
+    }
+
+    /// Return whether the current task's stage has a blocking operation left.
+    pub(crate) fn current_task_has_operation(&self) -> bool {
+        self.task(self.current_task_id())
+            .is_some_and(Task::has_operation)
     }
 
     /// Start a task from the current task's store and return its identity.

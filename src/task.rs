@@ -8,13 +8,15 @@
 
 use crate::env::{EnvMode, EnvSetMode, EnvStack};
 use crate::event::EventHandler;
+use crate::exec::StageOperation;
+use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
 use crate::io::{IoBufferfill, IoChain, IoFd};
 use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId};
 use crate::prelude::*;
 use crate::proc::{InternalJobId, JobGroupRef};
-use crate::task_frame::{FrameStack, TaskWriteOperation};
+use crate::task_frame::FrameStack;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::raw::c_int;
@@ -250,8 +252,7 @@ pub(crate) struct Task {
     blocks: Vec<Block>,
     assignment_block: Option<BlockId>,
     event_handlers: Vec<Arc<EventHandler>>,
-    write_operation: Option<TaskWriteOperation>,
-    read_operation: Option<Box<crate::exec::TaskReadOperation>>,
+    operation: Option<StageOperation>,
     completion_status: Option<c_int>,
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
     resume_chain_restore: Option<usize>,
@@ -275,8 +276,7 @@ impl Task {
             blocks: Vec::new(),
             assignment_block: None,
             event_handlers: Vec::new(),
-            write_operation: None,
-            read_operation: None,
+            operation: None,
             completion_status: None,
             suspension_request: None,
             resume_chain_restore: None,
@@ -294,8 +294,7 @@ impl Task {
             blocks: self.blocks.clone(),
             assignment_block: None,
             event_handlers: Vec::new(),
-            write_operation: None,
-            read_operation: None,
+            operation: None,
             completion_status: None,
             suspension_request: None,
             resume_chain_restore: None,
@@ -312,29 +311,19 @@ impl Task {
         self.completion_status
     }
 
-    /// Return whether the task is receiving a read record.
-    pub fn has_read_operation(&self) -> bool {
-        self.read_operation.is_some()
+    /// Return whether the task's stage has a blocking operation left to complete.
+    pub fn has_operation(&self) -> bool {
+        self.operation.is_some()
     }
 
-    /// Record the read operation the task is receiving.
-    pub fn set_read_operation(&mut self, operation: Box<crate::exec::TaskReadOperation>) {
-        self.read_operation = Some(operation);
+    /// Record the blocking operation the task's stage is completing.
+    pub fn set_operation(&mut self, operation: StageOperation) {
+        self.operation = Some(operation);
     }
 
-    /// Take the read operation the task is receiving.
-    pub fn take_read_operation(&mut self) -> Option<Box<crate::exec::TaskReadOperation>> {
-        self.read_operation.take()
-    }
-
-    /// Record the write operation the task is completing.
-    pub fn set_write_operation(&mut self, operation: TaskWriteOperation) {
-        self.write_operation = Some(operation);
-    }
-
-    /// Take the write operation the task is completing.
-    pub fn take_write_operation(&mut self) -> Option<TaskWriteOperation> {
-        self.write_operation.take()
+    /// Take the blocking operation the task's stage is completing.
+    pub fn take_operation(&mut self) -> Option<StageOperation> {
+        self.operation.take()
     }
 
     /// Return this task's block stack.
@@ -404,8 +393,7 @@ impl Task {
             blocks: self.blocks.clone(),
             assignment_block: None,
             event_handlers: Vec::new(),
-            write_operation: None,
-            read_operation: None,
+            operation: None,
             completion_status: None,
             suspension_request: None,
             resume_chain_restore: None,
@@ -496,17 +484,83 @@ impl Task {
     }
 }
 
-/// The event a blocked task waits for.
+/// One descriptor event a blocked task waits for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WaitReason {
-    /// The job `InternalJobId` completes.
+pub(crate) struct DescriptorWait {
+    /// The descriptor to watch.
+    pub(crate) fd: RawFd,
+    /// The readiness the descriptor is watched for.
+    pub(crate) readiness: Readiness,
+}
+
+/// One condition a blocked task waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WaitCondition {
+    /// The job `InternalJobId` completes or is stopped.
     Job(InternalJobId),
     /// The job `InternalJobId` is foregrounded, so a terminal read can consume its input.
     TerminalRead(InternalJobId),
-    /// The descriptor has bytes available or its peer closed it.
-    Readable(RawFd),
-    /// The descriptor has space available or its peer closed it.
-    Writable(RawFd),
+    /// The descriptor has the readiness.
+    Descriptor(DescriptorWait),
+}
+
+/// The conditions a blocked task waits for; the task wakes when any of them is satisfied.
+///
+/// A task that moves several recorded descriptors waits for whichever of their events happens
+/// first, and a task that moves a recorded stream also waits for the producing job to stop, so its
+/// wait is a set of conditions rather than one event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WaitReason(Vec<WaitCondition>);
+
+impl WaitReason {
+    /// Return a wait for one condition.
+    fn one(condition: WaitCondition) -> WaitReason {
+        WaitReason(vec![condition])
+    }
+
+    /// Return the wait for the job `job` stopping or completing.
+    pub(crate) fn job(job: InternalJobId) -> WaitReason {
+        Self::one(WaitCondition::Job(job))
+    }
+
+    /// Return the wait for the job `job` being foregrounded.
+    pub(crate) fn terminal_read(job: InternalJobId) -> WaitReason {
+        Self::one(WaitCondition::TerminalRead(job))
+    }
+
+    /// Return the wait for `fd` becoming readable.
+    pub(crate) fn readable(fd: RawFd) -> WaitReason {
+        Self::one(WaitCondition::Descriptor(DescriptorWait {
+            fd,
+            readiness: Readiness::Readable,
+        }))
+    }
+
+    /// Return the wait for `fd` becoming writable.
+    pub(crate) fn writable(fd: RawFd) -> WaitReason {
+        Self::one(WaitCondition::Descriptor(DescriptorWait {
+            fd,
+            readiness: Readiness::Writable,
+        }))
+    }
+
+    /// Return every condition this wait covers.
+    pub(crate) fn conditions(&self) -> &[WaitCondition] {
+        &self.0
+    }
+
+    /// Return the wait for the descriptor conditions `waits`.
+    pub(crate) fn descriptors(waits: Vec<DescriptorWait>) -> WaitReason {
+        WaitReason(waits.into_iter().map(WaitCondition::Descriptor).collect())
+    }
+
+    /// Add the job `job` as a condition when it is recorded.
+    pub(crate) fn with_job(mut self, job: Option<InternalJobId>) -> WaitReason {
+        if let Some(job) = job {
+            self.0.push(WaitCondition::Job(job));
+        }
+        self
+    }
 }
 
 /// The tasks that can run, and the event each blocked task waits for.
@@ -562,13 +616,13 @@ impl Scheduler {
     }
 
     /// Return the wait `id` records.
-    pub fn reason(&self, id: TaskId) -> Option<WaitReason> {
-        self.blocked.get(&id).copied()
+    pub fn reason(&self, id: TaskId) -> Option<&WaitReason> {
+        self.blocked.get(&id)
     }
 
     /// Return every blocked task and its wait.
-    pub fn blocked(&self) -> impl Iterator<Item = (TaskId, WaitReason)> + '_ {
-        self.blocked.iter().map(|(id, reason)| (*id, *reason))
+    pub fn blocked(&self) -> impl Iterator<Item = (TaskId, &WaitReason)> + '_ {
+        self.blocked.iter().map(|(id, reason)| (*id, reason))
     }
 }
 

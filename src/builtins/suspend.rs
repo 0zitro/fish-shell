@@ -414,9 +414,9 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
 /// `--fd` binding suspended besides.
 ///
 /// The record describes the descriptors of the whole evaluation: every job the source starts
-/// writes its recorded descriptors into the shell ends of the pipes. Those stages the shell
-/// evaluates are tasks, so the command does not wait for the source; the handle is written after
-/// the source reached its first blocking point.
+/// writes its recorded descriptors into the shell ends of the pipes. The source's stages are tasks,
+/// so the command does not wait for them; the handle is written once the source job exists, and its
+/// suspensions are separate records minted when the source reaches them.
 fn suspend_command_pipeline(
     parser: &mut Parser,
     streams: &mut IoStreams,
@@ -573,9 +573,6 @@ fn suspend_command_pipeline(
     if let Some(job) = started_job {
         suspension.record_job(job);
     }
-    // The source stages are tasks of the background job; run them to their first blocking point
-    // before the handle is written, so a later resume finds the recorded stream producing.
-    let _ = parser.run_scheduler(None);
     let cancel_signal = signal_check_cancel();
     if cancel_signal != 0 {
         return Err(128 + cancel_signal);
