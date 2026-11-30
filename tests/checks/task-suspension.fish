@@ -312,14 +312,17 @@ command rm -f $handle_file
 # CHECK: disown_handle=1
 # CHECK: shell_continues
 
-# The session task keeps the process-level behaviour: suspend stops the shell process.
+# The session task keeps the process-level behaviour: suspend stops the shell process.  The
+# process identifier is captured while the job is still stopped, so the wait observes that
+# process's recorded status instead of racing the job entry's removal.
 $fish --no-config -c 'suspend' &
 sleep 0.5
 set -l session_listing (builtin jobs)
 string match -q '*stopped*' -- $session_listing
 echo session_stopped=$status
-kill -CONT %1
-wait %1
+set -l session_pid (builtin jobs -lp %1)
+kill -CONT $session_pid
+wait $session_pid
 echo session_resumed=$status
 # CHECK: session_stopped=0
 # CHECK: session_resumed=0
