@@ -11,6 +11,7 @@ use fish_common::STDIN_FD;
 use fish_util::perror;
 use libc::STDIN_FILENO;
 use nix::sys::termios::{self, tcsetattr};
+use std::rc::Rc;
 
 use super::prelude::*;
 
@@ -37,7 +38,8 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         match jobs.iter().enumerate().find(|(_pos, job)| {
             job.is_constructed()
                 && !job.is_completed()
-                && ((job.is_stopped() || !job.is_foreground()) && job.wants_job_control())
+                && ((job.is_stopped() || parser.job_is_suspended(job) || !job.is_foreground())
+                    && job.wants_job_control())
         }) {
             None => {
                 err_str!(Error::NO_SUITABLE_JOBS).cmd(cmd).finish(streams);
@@ -53,7 +55,9 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         // try to locate the job $argv[1], since we need to determine which error message to
         // emit (ambiguous job specification vs malformed job ID).
         let mut found_job = false;
-        if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
+        if argv[optind].char_at(0) == '%' {
+            found_job = parser.job_from_job_spec(argv[optind]).is_some();
+        } else if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
             found_job = parser.job_get_from_pid(pid).is_some();
         }
 
@@ -66,6 +70,35 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
 
         job_pos = None;
         job = None;
+    } else if argv[optind].char_at(0) == '%' {
+        let operand = argv[optind];
+        match parser.job_from_job_spec(operand) {
+            Some(j) if j.is_constructed() && !j.is_completed() => {
+                job_pos = parser
+                    .jobs()
+                    .iter()
+                    .position(|candidate| Rc::ptr_eq(candidate, &j));
+                job = if !j.wants_job_control() {
+                    err_fmt!(
+                        "Can't put job %s, '%s' to foreground because it is not under job control",
+                        operand,
+                        j.command()
+                    )
+                    .cmd(cmd)
+                    .finish(streams);
+                    None
+                } else {
+                    Some(j)
+                };
+            }
+            _ => {
+                err_fmt!("No suitable job: %s", operand)
+                    .cmd(cmd)
+                    .finish(streams);
+                job_pos = None;
+                job = None;
+            }
+        }
     } else {
         match parse_pid(streams, cmd, argv[optind]) {
             Ok(pid) => {
@@ -130,6 +163,21 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
 
     // Note if tty transfer fails, we still try running the job.
     parser.job_promote_at(job_pos);
+
+    if parser.job_has_task_stages(&job) {
+        // A task job has no process group to hand the terminal to: foregrounding it resumes its
+        // tasks and waits for the job's completion, whose status is this command's status.
+        job.group().set_is_foreground(true);
+        if !job.resume() {
+            return Err(STATUS_CMD_ERROR);
+        }
+        parser.resume_job_tasks(&job);
+        return match parser.run_until_job_completes(&job) {
+            Some(status) => BuiltinResult::from_dynamic(status),
+            None => Ok(SUCCESS),
+        };
+    }
+
     let mut handoff = TtyHandoff::new(reader_save_screen_state);
     _ = make_fd_blocking(STDIN_FILENO);
     {

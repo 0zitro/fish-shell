@@ -38,7 +38,6 @@ fn disown_job(cmd: &wstr, streams: &mut IoStreams, j: &Job) {
     j.flags_mut().disown_requested = true;
     add_disowned_job(j);
 }
-
 /// Builtin for removing jobs from the job list.
 pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> BuiltinResult {
     let opts = HelpOnlyCmdOpts::parse(args, parser, streams)?;
@@ -64,6 +63,7 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         }
 
         if let Some(job) = job {
+            parser.discard_job_tasks(&job);
             disown_job(cmd, streams, &job);
             retval = Ok(SUCCESS);
         } else {
@@ -79,6 +79,18 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         let mut jobs: Vec<_> = args[opts.optind..]
             .iter()
             .filter_map(|arg| {
+                if arg.char_at(0) == '%' {
+                    return match parser.job_from_job_spec(arg) {
+                        Some(job) => Some(job),
+                        None => {
+                            err_fmt!("No suitable job: %s", arg)
+                                .cmd(cmd)
+                                .finish(streams);
+                            retval = Err(STATUS_CMD_ERROR);
+                            None
+                        }
+                    };
+                }
                 let pid = match parse_pid(streams, cmd, arg) {
                     Ok(pid) => pid,
                     Err(code) => {
@@ -105,6 +117,7 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
 
         // Disown all target jobs.
         for j in jobs {
+            parser.discard_job_tasks(&j);
             disown_job(cmd, streams, &j);
         }
     }

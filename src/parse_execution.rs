@@ -154,6 +154,9 @@ enum FrameAction {
 
     /// The frame waits for an event before it can continue.
     Block(WaitReason),
+
+    /// The running task suspends; the frame retains the position that continues it.
+    Suspend,
 }
 
 /// The outcome of evaluating one task's frames.
@@ -163,6 +166,9 @@ pub(crate) enum EvalOutcome {
 
     /// The evaluation waits for an event; its frame records where it continues.
     Blocked(WaitReason),
+
+    /// The evaluation suspends; its frame stack records where a resume continues it.
+    Suspended,
 }
 
 /// Return a push action for `frame`.
@@ -237,6 +243,10 @@ impl ExecutionContext {
                     frames.push(frame);
                     return EvalOutcome::Blocked(reason);
                 }
+                FrameAction::Suspend => {
+                    frames.push(frame);
+                    return EvalOutcome::Suspended;
+                }
             }
         }
     }
@@ -295,7 +305,8 @@ impl ExecutionContext {
                 .expect("a completed stage records its process");
             frame.processes_launched += 1;
             if frame.suspended_at.is_none()
-                && ctx.parser().suspension_count() != frame.suspension_count
+                && !frame.suspension_present
+                && ctx.parser().job_has_suspension(frame.job.internal_job_id)
             {
                 frame.suspended_at = Some(process_index);
             }
@@ -346,7 +357,6 @@ impl ExecutionContext {
                             continue;
                         }
                         frame.deferred_process = get_deferred_process(&frame.job);
-                        frame.suspension_count = ctx.parser().suspension_count();
                         frame.started = true;
                     }
 
@@ -390,15 +400,12 @@ impl ExecutionContext {
                                 // stage that the job frame evaluates in place reads their output.
                                 ctx.parser()
                                     .run_runnable_tasks_of_job(frame.job.internal_job_id);
+                                frame.suspension_present =
+                                    ctx.parser().job_has_suspension(frame.job.internal_job_id);
                                 return Self::push_stage_frame(frame, stage);
                             }
                             Ok(None) => {
                                 frame.processes_launched += 1;
-                                if frame.suspended_at.is_none()
-                                    && ctx.parser().suspension_count() != frame.suspension_count
-                                {
-                                    frame.suspended_at = Some(index);
-                                }
                                 if process.leads_pgrp && frame.job.group().wants_terminal() {
                                     frame
                                         .handoff
@@ -438,16 +445,13 @@ impl ExecutionContext {
                                         frame.active_stage_is_deferred = true;
                                         ctx.parser()
                                             .run_runnable_tasks_of_job(frame.job.internal_job_id);
+                                        frame.suspension_present = ctx
+                                            .parser()
+                                            .job_has_suspension(frame.job.internal_job_id);
                                         return Self::push_stage_frame(frame, stage);
                                     }
                                     Ok(None) => {
                                         frame.processes_launched += 1;
-                                        if frame.suspended_at.is_none()
-                                            && ctx.parser().suspension_count()
-                                                != frame.suspension_count
-                                        {
-                                            frame.suspended_at = Some(dp);
-                                        }
                                     }
                                     Err(()) => {
                                         frame.job.processes()[dp].mark_aborted_before_launch();
@@ -542,6 +546,22 @@ impl ExecutionContext {
                         return self.finish_job_frame(ctx, frame);
                     }
 
+                    if ctx.parser().job_has_task_stages(&frame.job)
+                        && ctx.parser().job_is_suspended(&frame.job)
+                    {
+                        // Every task of the job is suspended and every process stage is stopped, so
+                        // no stage can progress without a job-control operation. The enclosing task
+                        // stops waiting and the job stays in the table as a suspended job.
+                        if let Some(statuses) = frame.job.statuses() {
+                            ctx.parser().set_last_statuses(statuses);
+                            ctx.parser().libdata_mut().status_count += 1;
+                        }
+                        if !frame.job.is_completed() {
+                            frame.job.group().set_is_foreground(false);
+                        }
+                        return self.finish_job_frame(ctx, frame);
+                    }
+
                     if frame.job.is_stopped() || fish_is_unwinding_for_exit() {
                         if frame.job.is_stopped() {
                             frame.handoff.save_tty_modes();
@@ -570,6 +590,7 @@ impl ExecutionContext {
             assignment_block: None,
             stage_scope_block: None,
             started: false,
+            stage_completed: false,
             block_io_before: None,
             node_before: None,
             scoped_data_before: None,
@@ -654,6 +675,10 @@ impl ExecutionContext {
                     let process_index = frame.stage.process_index;
                     let chain = frame.stage.chain.clone();
                     complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+                    if ctx.parser().current_task_requested_suspension() {
+                        frame.stage_completed = true;
+                        return FrameAction::Suspend;
+                    }
                     return FrameAction::Done(EndExecutionReason::Ok);
                 }
                 WriteOperationStep::Blocked(fd) => {
@@ -720,6 +745,10 @@ impl ExecutionContext {
             let process_index = frame.stage.process_index;
             let chain = frame.stage.chain.clone();
             complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+            if ctx.parser().current_task_requested_suspension() {
+                frame.stage_completed = true;
+                return FrameAction::Suspend;
+            }
             return FrameAction::Done(EndExecutionReason::Ok);
         }
         frame.write_operation = Some(TaskWriteOperation {
@@ -737,6 +766,9 @@ impl ExecutionContext {
         frame: &mut StageFrame,
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
+        if frame.stage_completed {
+            return FrameAction::Done(EndExecutionReason::Ok);
+        }
         if frame.write_operation.is_some() || frame.read_operation.is_some() {
             return self.step_stage_frame_io(ctx, frame);
         }
@@ -834,6 +866,7 @@ impl ExecutionContext {
                 let mut frame_read = None;
                 let mut read_status = None;
                 let mut read_segments = vec![];
+                let mut terminal_stop = false;
                 if is_read {
                     let mut output = TaskBuiltinOutput::new(&chain);
                     let mut argv: Vec<&wstr> =
@@ -858,6 +891,9 @@ impl ExecutionContext {
                                 nbytes: 0,
                             }));
                         }
+                        Ok(_session) if !frame.job.is_foreground() => {
+                            terminal_stop = true;
+                        }
                         Err(result) => {
                             read_status = Some(result.builtin_status_code());
                         }
@@ -868,6 +904,13 @@ impl ExecutionContext {
                     self.restore_builtin_stage_scope(ctx, frame);
                     frame.read_operation = Some(operation);
                     return self.step_stage_frame_io(ctx, frame);
+                }
+                if terminal_stop {
+                    // A terminal read by a background job stops its task until the job is
+                    // foregrounded (§5.4); `fg` foregrounds it and the read then consumes the
+                    // terminal input.
+                    self.restore_builtin_stage_scope(ctx, frame);
+                    return FrameAction::Block(WaitReason::TerminalRead(frame.job.internal_job_id));
                 }
                 if let Some(status) = read_status {
                     self.restore_builtin_stage_scope(ctx, frame);
@@ -2914,12 +2957,16 @@ impl ExecutionContext {
             active_stage_is_deferred: false,
             active_process_index: None,
             pipeline_aborted: false,
-            suspension_count: 0,
+            suspension_present: false,
             end_reason: None,
             phase: JobPhase::Launch,
             started: false,
         };
         ctx.parser().job_add(Rc::clone(&job));
+        if job_is_background {
+            ctx.parser()
+                .record_started_background_job(job.internal_job_id);
+        }
         JobStep::Frame(Box::new(Frame::Job(Box::new(frame))))
     }
 
@@ -3027,6 +3074,21 @@ impl ExecutionContext {
             && !j.is_initially_background()
         {
             j.group.clone_from(&ctx.job_group);
+            return;
+        }
+
+        // A background job whose stages include a task has the job-control state without a process
+        // group: `fg` and `bg` resume its tasks and the job has no pgroup to move the terminal to.
+        if j.is_initially_background()
+            && self.use_job_control(ctx)
+            && j.processes().iter().any(|process| process.is_task_stage())
+        {
+            j.group = Some(JobGroup::create_with_job_control(
+                j.command().to_owned(),
+                false,
+            ));
+            j.group().is_foreground.store(false);
+            j.flags_mut().is_group_root = true;
             return;
         }
 
@@ -3358,7 +3420,7 @@ fn complete_stage_process(
     run_internal_process_or_short_circuit(parser, job, process, vec![], vec![], chain);
 }
 
-fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
+pub(crate) fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
     let jobs = parser.jobs_mut();
     let num_jobs = jobs.len();
     for i in 0..num_jobs {
@@ -3493,6 +3555,12 @@ impl Parser {
                 Some(status.status_value())
             };
             if segments.is_empty() {
+                if self
+                    .task(task_id)
+                    .is_some_and(|task| task.has_suspension_request())
+                {
+                    return self.suspend_stage_task(task_id, previous_task);
+                }
                 self.finish_stage_task(task_id, status, previous_task);
                 return true;
             }
@@ -3522,6 +3590,15 @@ impl Parser {
                 self.register_blocked(task_id, reason);
                 false
             }
+            EvalOutcome::Suspended => {
+                let suspension = self
+                    .task_mut(task_id)
+                    .and_then(|task| task.take_suspension_request())
+                    .expect("a suspended task records the suspension it requested");
+                self.suspend_task(task_id, &suspension, frames);
+                self.set_current_task(previous_task);
+                false
+            }
             EvalOutcome::Completed(_reason) => {
                 let status = self
                     .task(task_id)
@@ -3549,6 +3626,12 @@ impl Parser {
     ) -> bool {
         match write_operation_step(&mut operation) {
             WriteOperationStep::Finished => {
+                if self
+                    .task(task_id)
+                    .is_some_and(|task| task.has_suspension_request())
+                {
+                    return self.suspend_stage_task(task_id, previous_task);
+                }
                 let status = operation.status;
                 self.finish_stage_task(task_id, status, previous_task);
                 true
@@ -3563,6 +3646,20 @@ impl Parser {
                 false
             }
         }
+    }
+
+    /// Suspend the stage task `task_id`, retaining the continuation of its evaluation.
+    fn suspend_stage_task(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
+        let suspension = self
+            .task_mut(task_id)
+            .and_then(|task| task.take_suspension_request())
+            .expect("a suspended task records the suspension it requested");
+        let frames = self
+            .take_task_frames(task_id)
+            .expect("the suspended task records its frames");
+        self.suspend_task(task_id, &suspension, frames);
+        self.set_current_task(previous_task);
+        false
     }
 
     /// Start a task that runs the `read` builtin through record frames.
@@ -3591,9 +3688,19 @@ impl Parser {
                 let status = result.builtin_status_code();
                 self.finish_stage_with_output(task_id, Some(status), segments, previous_task)
             }
-            Ok(session) if session.stdin_is_tty() => {
-                // A terminal read is the task's terminal-read stop (§5.4), which belongs to the
-                // task suspension work; until then the read runs in place.
+            Ok(session) if session.stdin_is_tty() && !job.is_foreground() => {
+                // A terminal read by a background job stops its task until the job is foregrounded
+                // (§5.4). No suspension handle is created; `fg` foregrounds the job and the read
+                // then consumes the terminal input.
+                if let Some(task) = self.task_mut(task_id) {
+                    let _ = task.transition_lifecycle_to(TaskLifecycle::Blocked);
+                }
+                self.set_current_task(previous_task);
+                self.register_blocked(task_id, WaitReason::TerminalRead(job.internal_job_id));
+                false
+            }
+            Ok(_session) if _session.stdin_is_tty() => {
+                // The job is foregrounded: the terminal read runs in place and consumes the input.
                 let (status, more) = exec_builtin_process_for_task(self, job, process, io_chain);
                 let status = if status.is_empty() {
                     None

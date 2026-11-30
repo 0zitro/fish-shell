@@ -7,6 +7,10 @@
 
 use super::prelude::*;
 use crate::err_fmt;
+use crate::proc::Job;
+use crate::signal::RawSignal;
+use libc::c_int;
+use nix::sys::signal::Signal;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 #[cfg(target_os = "linux")]
@@ -871,6 +875,34 @@ fn signal_argument_and_targets(
 
     let mut run = KillRun::default();
     for argument in &argv[index..] {
+        if argument.char_at(0) == '%' {
+            let Some(job) = parser.job_from_job_spec(argument) else {
+                err_fmt!("No suitable job: %s", argument).finish(streams);
+                run.attempted += 1;
+                run.failed += 1;
+                continue;
+            };
+            if do_pid {
+                for process in job.external_procs() {
+                    if let Some(pid) = process.pid() {
+                        streams.out.appendln(&sprintf!("%d", pid));
+                    }
+                }
+                continue;
+            }
+            run.attempted += 1;
+            if verbose {
+                streams.out.appendln(&wgettext_fmt!(
+                    "sending signal %d to job %s",
+                    signal.code(),
+                    job.job_id().to_wstring()
+                ));
+            }
+            if !send_signal_to_job(parser, &job, signal) {
+                run.failed += 1;
+            }
+            continue;
+        }
         let targets = match parse_target(argument) {
             Some(target) => vec![target],
             None => matching_process_ids(argument, all_users)
@@ -943,9 +975,59 @@ fn signal_argument_and_targets(
                 err_fmt!("sending signal to %s failed: %s", argument, err.to_string())
                     .finish(streams);
             }
+
+            // A task has no process to receive the signal; the job the signalled process belongs to
+            // changes the state of its tasks.
+            if let Some(job) = parser.job_get_from_pid(crate::proc::Pid::new(pid)) {
+                apply_job_task_signal(parser, &job, signal.code());
+            }
         }
     }
     run.status()
+}
+
+/// Send `signal` to a job: every process stage receives it and the job's tasks change state.
+fn send_signal_to_job(parser: &mut Parser, job: &Job, signal: SignalNumber) -> bool {
+    match signal.code() {
+        libc::SIGSTOP => {
+            let sent = job.signal(Signal::SIGSTOP);
+            parser.suspend_job_tasks(job);
+            sent
+        }
+        libc::SIGTSTP => {
+            let sent = job.signal(Signal::SIGTSTP);
+            parser.suspend_job_tasks(job);
+            sent
+        }
+        libc::SIGCONT => {
+            let sent = job.resume();
+            parser.resume_job_tasks(job);
+            sent
+        }
+        code => {
+            let mut sent = true;
+            for process in job.external_procs() {
+                let Some(pid) = process.pid() else {
+                    continue;
+                };
+                if send_with_kill(pid.get(), code).is_err() {
+                    sent = false;
+                }
+            }
+            parser.terminate_job_tasks(job, RawSignal::new(code));
+            sent
+        }
+    }
+}
+
+/// Change the state of a job's tasks for a signal sent to one of its processes.
+fn apply_job_task_signal(parser: &mut Parser, job: &Job, signal: c_int) {
+    match signal {
+        libc::SIGSTOP | libc::SIGTSTP => parser.suspend_job_tasks(job),
+        libc::SIGCONT => parser.resume_job_tasks(job),
+        0 => (),
+        code => parser.terminate_job_tasks(job, RawSignal::new(code)),
+    }
 }
 
 fn send_with_kill(pid: i32, signal: i32) -> Result<(), nix::Error> {

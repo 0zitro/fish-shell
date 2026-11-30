@@ -564,6 +564,7 @@ impl IoChain {
             };
             match io.io_mode() {
                 IoMode::Close | IoMode::BufferFill => return None,
+                IoMode::Fd if io.source_fd() == current => return Some(current),
                 IoMode::Fd => current = io.source_fd(),
                 IoMode::Pipe | IoMode::File => return Some(io.source_fd()),
             }
@@ -582,6 +583,7 @@ impl IoChain {
             let io = self.io_for_fd(current)?;
             match io.io_mode() {
                 IoMode::Close | IoMode::BufferFill => return None,
+                IoMode::Fd if io.source_fd() == current => return None,
                 IoMode::Fd => current = io.source_fd(),
                 IoMode::Pipe | IoMode::File => return io.shared_source_fd(),
             }

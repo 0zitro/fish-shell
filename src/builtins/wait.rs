@@ -1,15 +1,17 @@
 use super::prelude::*;
 use crate::err_fmt;
-use crate::job_group::{JobId, MaybeJobId};
+use crate::parser::job_id_from_spec;
 use crate::proc::{InternalJobId, Job, Pid, proc_clean_jobs, proc_wait_any};
 use crate::signal::SigChecker;
 use crate::wait_handle::{TaskJobCompletion, WaitHandleRef, WaitHandleStore};
-use std::num::NonZeroU32;
 use std::rc::Rc;
 
 /// Return true if we can wait on a job.
-fn can_wait_on_job(j: &Job) -> bool {
-    j.is_constructed() && !j.is_foreground() && !j.is_stopped()
+///
+/// A stopped job and a job whose tasks are all suspended wait for a job-control operation rather
+/// than for completion, so neither is awaited.
+fn can_wait_on_job(parser: &Parser, j: &Job) -> bool {
+    j.is_constructed() && !j.is_foreground() && !j.is_stopped() && !parser.job_is_suspended(j)
 }
 
 /// Return true if a wait handle matches a pid or a process name.
@@ -65,7 +67,7 @@ fn find_wait_handles(
             continue;
         }
         // We want to set 'matched' to true if we could have matched, even if the job was stopped.
-        let provide_handle = can_wait_on_job(j);
+        let provide_handle = can_wait_on_job(parser, j);
         let internal_job_id = j.internal_job_id;
         for proc in j.processes().iter() {
             let Some(wh) = proc.make_wait_handle(internal_job_id) else {
@@ -110,12 +112,16 @@ impl WaitTarget {
         }
     }
 
-    /// Return the target's status when it has completed.
-    fn status(&self) -> Option<i32> {
+    /// Return the target's status when it has completed or reached a suspension point.
+    fn status(&self, parser: &Parser) -> Option<i32> {
         match self {
-            WaitTarget::Job(job) => job
-                .is_completed()
-                .then(|| job.statuses().map_or(0, |statuses| statuses.status)),
+            WaitTarget::Job(job) => {
+                if parser.job_is_suspended(job) {
+                    return parser.job_suspended_status(job);
+                }
+                job.is_completed()
+                    .then(|| job.statuses().map_or(0, |statuses| statuses.status))
+            }
             WaitTarget::Handle(handle) => handle.status(),
             WaitTarget::Completion(completion) => Some(completion.status),
         }
@@ -125,24 +131,6 @@ impl WaitTarget {
     fn is_handle(&self) -> bool {
         matches!(self, WaitTarget::Handle(_))
     }
-}
-
-/// Resolve a job spec `%N` to its job identifier.
-fn job_id_for_spec(spec: &wstr) -> Option<MaybeJobId> {
-    let job_id = fish_wcstoi(&spec[1..]).ok()?;
-    if job_id == 0 {
-        Some(JobId::NONE)
-    } else {
-        let job_id = u32::try_from(job_id).ok()?;
-        let job_id = NonZeroU32::try_from(job_id).ok()?;
-        Some(MaybeJobId(Some(JobId::new(job_id))))
-    }
-}
-
-/// Resolve a job spec `%N` to its job.
-fn job_for_spec(parser: &Parser, spec: &wstr) -> Option<Rc<Job>> {
-    let job_id = job_id_for_spec(spec)?;
-    parser.job_with_id(job_id)
 }
 
 /// Wait for the targets, writing an identity/status pair for each observed event when `emit` is
@@ -176,7 +164,7 @@ fn wait_for_targets(
             if observed[index] {
                 continue;
             }
-            let Some(status) = target.status() else {
+            let Some(status) = target.status(parser) else {
                 continue;
             };
             observed[index] = true;
@@ -317,7 +305,7 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
         // task. A job whose task stage is the calling task cannot complete while that task waits.
         for job in parser.jobs() {
             if !job.flags().is_group_root
-                || !can_wait_on_job(job)
+                || !can_wait_on_job(parser, job)
                 || parser.job_contains_calling_task(job)
             {
                 continue;
@@ -344,8 +332,8 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
     let optind = w.wopt_index;
     for item in &argv[optind..argc] {
         if item.char_at(0) == '%' {
-            let Some(job) = job_for_spec(parser, item) else {
-                let completion = job_id_for_spec(item).and_then(|job_id| {
+            let Some(job) = parser.job_from_job_spec(item) else {
+                let completion = job_id_from_spec(item).and_then(|job_id| {
                     parser
                         .task_job_completions()
                         .iter()

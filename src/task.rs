@@ -253,6 +253,8 @@ pub(crate) struct Task {
     write_operation: Option<TaskWriteOperation>,
     read_operation: Option<Box<crate::exec::TaskReadOperation>>,
     completion_status: Option<c_int>,
+    suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
+    resume_chain_restore: Option<usize>,
 }
 
 impl Task {
@@ -276,6 +278,8 @@ impl Task {
             write_operation: None,
             read_operation: None,
             completion_status: None,
+            suspension_request: None,
+            resume_chain_restore: None,
         }
     }
 
@@ -293,6 +297,8 @@ impl Task {
             write_operation: None,
             read_operation: None,
             completion_status: None,
+            suspension_request: None,
+            resume_chain_restore: None,
         }
     }
 
@@ -401,6 +407,8 @@ impl Task {
             write_operation: None,
             read_operation: None,
             completion_status: None,
+            suspension_request: None,
+            resume_chain_restore: None,
         }
     }
 
@@ -434,8 +442,41 @@ impl Task {
         self.stage.take()
     }
 
+    /// Return the job stage this task evaluates for modification.
+    pub fn stage_mut(&mut self) -> Option<&mut StageTask> {
+        self.stage.as_mut()
+    }
+
+    /// Record the suspension the task's evaluation requests once its current stage completes.
+    pub fn request_suspension(&mut self, suspension: Arc<crate::proc::SuspensionRecord>) {
+        let previous = self.suspension_request.replace(suspension);
+        assert!(
+            previous.is_none(),
+            "a task requests one suspension at a time"
+        );
+    }
+
+    /// Take the suspension the task's evaluation requested.
+    pub fn take_suspension_request(&mut self) -> Option<Arc<crate::proc::SuspensionRecord>> {
+        self.suspension_request.take()
+    }
+
+    /// Return whether the task's evaluation requested a suspension.
+    pub fn has_suspension_request(&self) -> bool {
+        self.suspension_request.is_some()
+    }
+
+    /// Record the descriptor chain length the resumed segment's descriptors were appended to.
+    pub fn set_resume_chain_restore(&mut self, chain_len: usize) {
+        self.resume_chain_restore = Some(chain_len);
+    }
+
+    /// Take the descriptor chain length a resumed segment appended to.
+    pub fn take_resume_chain_restore(&mut self) -> Option<usize> {
+        self.resume_chain_restore.take()
+    }
+
     /// Return this task's lifecycle stage.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn lifecycle(&self) -> TaskLifecycle {
         self.lifecycle
     }
@@ -460,6 +501,8 @@ impl Task {
 pub(crate) enum WaitReason {
     /// The job `InternalJobId` completes.
     Job(InternalJobId),
+    /// The job `InternalJobId` is foregrounded, so a terminal read can consume its input.
+    TerminalRead(InternalJobId),
     /// The descriptor has bytes available or its peer closed it.
     Readable(RawFd),
     /// The descriptor has space available or its peer closed it.

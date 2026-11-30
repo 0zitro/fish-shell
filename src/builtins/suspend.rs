@@ -328,12 +328,6 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
 
     let source_words = &w.argv[w.wopt_index..];
     if !source_words.is_empty() {
-        if streams.stdin_is_directly_redirected {
-            streams.err.appendln(wgettext!(
-                "suspend: the command form is not a pipeline stage"
-            ));
-            return Err(STATUS_INVALID_ARGS);
-        }
         return suspend_command_pipeline(parser, streams, source_words, &bindings);
     }
     if !bindings.is_empty() {
@@ -359,9 +353,33 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
         };
         let suspension = SuspensionRecord::new(SuspensionForm::Stream);
         suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::Out, shell_end);
-        let handle = parser.add_suspension(suspension);
+        if let Some(job) = parser.current_stage_job() {
+            suspension.record_job(job);
+        }
+        let handle = parser.add_suspension(Arc::new(suspension));
         streams.out.appendln(&handle.to_wstring());
         return Ok(SUCCESS);
+    }
+
+    if !parser.current_task_is_session() {
+        // A task suspends its own evaluation: the suspension retains the frames that continue it,
+        // and a resume writes the handle to the standard output of the `suspend` command.
+        if parser.current_task_frames_held_natively() {
+            streams.err.appendln(wgettext!(
+                "suspend: a task cannot suspend inside a nested evaluation"
+            ));
+            return Err(STATUS_CMD_ERROR);
+        }
+        let suspension = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
+        if let Some(job) = parser.current_stage_job() {
+            suspension.record_job(job);
+        }
+        let handle = parser.add_suspension(Arc::clone(&suspension));
+        streams.out.appendln(&handle.to_wstring());
+        parser.request_task_suspension(suspension);
+        // The suspended command keeps the status it was given; the values a resume delivers are
+        // data, not status.
+        return BuiltinResult::from_dynamic(parser.last_status());
     }
 
     if !force && get_login() && is_interactive_session() {
@@ -392,13 +410,13 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
     }
 }
 
-/// Start the joined source as one pipeline with descriptors 0, 1 and 2 suspended and every `--fd`
-/// binding suspended besides.
+/// Start the joined source as one evaluation with descriptors 0, 1 and 2 suspended and every
+/// `--fd` binding suspended besides.
 ///
-/// The source is one pipeline, so the job it starts is the unit whose descriptors the record
-/// describes. Its stdin is fed by the shell end of one pipe; its stdout and stderr write into the
-/// other ends of two pipes. A binding adds one more pipe for its descriptor. The handle is written
-/// after the job starts.
+/// The record describes the descriptors of the whole evaluation: every job the source starts
+/// writes its recorded descriptors into the shell ends of the pipes. Those stages the shell
+/// evaluates are tasks, so the command does not wait for the source; the handle is written after
+/// the source reached its first blocking point.
 fn suspend_command_pipeline(
     parser: &mut Parser,
     streams: &mut IoStreams,
@@ -414,19 +432,6 @@ fn suspend_command_pipeline(
         eprintf!("%s", parser.get_backtrace(&source, &errors));
         return Err(STATUS_INVALID_ARGS);
     };
-
-    let job_list = parsed_source.top_job_list();
-    let mut conjunctions = job_list.iter();
-    let first_conjunction = conjunctions.next();
-    if conjunctions.next().is_some() {
-        return report_source_not_one_pipeline(streams);
-    }
-    let Some(conjunction) = first_conjunction else {
-        return report_source_not_one_pipeline(streams);
-    };
-    if !conjunction.continuations.is_empty() || conjunction.job.bg.is_some() {
-        return report_source_not_one_pipeline(streams);
-    }
 
     let Ok(stdin_pipe) = make_autoclose_pipes() else {
         perror_nix("pipe", nix::Error::last());
@@ -564,7 +569,10 @@ fn suspend_command_pipeline(
         }
     }
 
-    let eval_res = parser.eval_parsed_source_background(&parsed_source, &io_chain);
+    let (eval_res, started_job) = parser.eval_parsed_source_background(&parsed_source, &io_chain);
+    if let Some(job) = started_job {
+        suspension.record_job(job);
+    }
     // The source stages are tasks of the background job; run them to their first blocking point
     // before the handle is written, so a later resume finds the recorded stream producing.
     let _ = parser.run_scheduler(None);
@@ -578,15 +586,7 @@ fn suspend_command_pipeline(
     if eval_res.break_expand {
         return Err(STATUS_CMD_ERROR);
     }
-    let handle = parser.add_suspension(suspension);
+    let handle = parser.add_suspension(Arc::new(suspension));
     streams.out.appendln(&handle.to_wstring());
     Ok(SUCCESS)
-}
-
-/// Report that the joined source is not one pipeline.
-fn report_source_not_one_pipeline(streams: &mut IoStreams) -> BuiltinResult {
-    streams.err.appendln(wgettext!(
-        "suspend: the joined source is not one foreground pipeline"
-    ));
-    Err(STATUS_INVALID_ARGS)
 }

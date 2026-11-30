@@ -1,8 +1,9 @@
 // Implementation of the bg builtin.
 
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
+use std::rc::Rc;
 
-use crate::{builtins::Error, err_fmt, err_str, proc::Pid};
+use crate::{builtins::Error, err_fmt, err_str};
 
 use super::prelude::*;
 
@@ -14,9 +15,8 @@ fn send_to_bg(
     job_pos: usize,
 ) -> BuiltinResult {
     {
-        let jobs = parser.jobs();
-        if !jobs[job_pos].wants_job_control() {
-            let job = &jobs[job_pos];
+        let job = Rc::clone(&parser.jobs()[job_pos]);
+        if !job.wants_job_control() {
             err_fmt!(
                 "Can't put job %s, '%s' to background because it is not under job control",
                 job.job_id().to_wstring(),
@@ -27,7 +27,6 @@ fn send_to_bg(
             return Err(STATUS_CMD_ERROR);
         }
 
-        let job = &jobs[job_pos];
         streams.err.appendln(&wgettext_fmt!(
             "Send job %s '%s' to background",
             job.job_id().to_wstring(),
@@ -39,6 +38,8 @@ fn send_to_bg(
         if !job.resume() {
             return Err(STATUS_CMD_ERROR);
         }
+        // A task job has no process group to continue; its suspended tasks make it runnable.
+        parser.resume_job_tasks(&job);
     }
     parser.job_promote_at(job_pos);
 
@@ -62,8 +63,11 @@ pub fn bg(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
         // No jobs were specified so use the most recent (i.e., last) job.
         let job_pos = {
             let jobs = parser.jobs();
-            jobs.iter()
-                .position(|job| job.is_stopped() && job.wants_job_control() && !job.is_completed())
+            jobs.iter().position(|job| {
+                (job.is_stopped() || parser.job_is_suspended(job))
+                    && job.wants_job_control()
+                    && !job.is_completed()
+            })
         };
 
         let Some(job_pos) = job_pos else {
@@ -78,32 +82,50 @@ pub fn bg(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
     // If one argument is not a valid pid (i.e. integer >= 0), fail without backgrounding anything,
     // but still print errors for all of them.
     let mut retval: BuiltinResult = Ok(SUCCESS);
-    let pids: Vec<Pid> = args[opts.optind..]
-        .iter()
-        .filter_map(|arg| match parse_pid(streams, cmd, arg) {
-            Ok(pid) => Some(pid),
-            _ => {
-                retval = Err(STATUS_INVALID_ARGS);
-                None
+    let mut job_positions: Vec<usize> = Vec::new();
+    let mut seen = HashSet::new();
+    for arg in &args[opts.optind..] {
+        let job = if arg.char_at(0) == '%' {
+            let Some(job) = parser.job_from_job_spec(arg) else {
+                err_fmt!("No suitable job: %s", arg)
+                    .cmd(cmd)
+                    .finish(streams);
+                retval = Err(STATUS_CMD_ERROR);
+                continue;
+            };
+            job
+        } else {
+            let pid = match parse_pid(streams, cmd, arg) {
+                Ok(pid) => pid,
+                Err(code) => {
+                    retval = Err(code);
+                    continue;
+                }
+            };
+            match parser.job_get_with_index_from_pid(pid) {
+                Some((_pos, job)) => job,
+                None => {
+                    err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
+                        .cmd(cmd)
+                        .finish(streams);
+                    continue;
+                }
             }
-        })
-        .collect();
+        };
+        if seen.insert(Rc::as_ptr(&job))
+            && let Some(job_pos) = parser
+                .jobs()
+                .iter()
+                .position(|candidate| Rc::ptr_eq(candidate, &job))
+        {
+            job_positions.push(job_pos);
+        }
+    }
 
     retval?;
 
-    // Background all existing jobs that match the pids.
-    // Non-existent jobs aren't an error, but information about them is useful.
-    let mut seen = HashSet::new();
-    for pid in pids {
-        if let Some((job_pos, job)) = parser.job_get_with_index_from_pid(pid) {
-            if seen.insert(Rc::as_ptr(&job)) {
-                send_to_bg(parser, streams, cmd, job_pos)?;
-            }
-        } else {
-            err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
-                .cmd(cmd)
-                .finish(streams);
-        }
+    for job_pos in job_positions {
+        send_to_bg(parser, streams, cmd, job_pos)?;
     }
 
     Ok(SUCCESS)

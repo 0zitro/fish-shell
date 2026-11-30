@@ -43,7 +43,13 @@ fn cpu_use(j: &Job) -> f64 {
 }
 
 /// Print information about the specified job.
-fn builtin_jobs_print(j: &Job, mode: JobsPrintMode, header: bool, streams: &mut IoStreams) {
+fn builtin_jobs_print(
+    parser: &Parser,
+    j: &Job,
+    mode: JobsPrintMode,
+    header: bool,
+    streams: &mut IoStreams,
+) {
     let pgid = match j.pgid() {
         Some(pgid) => pgid.to_string(),
         None => "-".to_owned(),
@@ -75,7 +81,13 @@ fn builtin_jobs_print(j: &Job, mode: JobsPrintMode, header: bool, streams: &mut 
                 sprintf!(=> &mut out, "%.0f%%\t", 100.0 * cpu_use(j));
             }
 
-            out += if j.is_stopped() {
+            out += if parser.job_has_task_stages(j) {
+                if parser.job_is_suspended(j) {
+                    wgettext!("suspended")
+                } else {
+                    wgettext!("running")
+                }
+            } else if j.is_stopped() {
                 wgettext!("stopped")
             } else {
                 wgettext!("running")
@@ -198,7 +210,7 @@ pub fn jobs(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
         // Ignore unconstructed jobs, i.e. ourself.
         for j in parser.jobs() {
             if j.is_visible() {
-                builtin_jobs_print(j, mode, !streams.out_is_redirected, streams);
+                builtin_jobs_print(parser, j, mode, !streams.out_is_redirected, streams);
                 return Ok(SUCCESS);
             }
         }
@@ -233,7 +245,7 @@ pub fn jobs(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             }
 
             if let Some(j) = j.filter(|j| !j.is_completed() && j.is_constructed()) {
-                builtin_jobs_print(&j, mode, false, streams);
+                builtin_jobs_print(parser, &j, mode, false, streams);
                 found = true;
             } else {
                 if mode != JobsPrintMode::PrintNothing {
@@ -248,7 +260,13 @@ pub fn jobs(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
         for j in parser.jobs() {
             // Ignore unconstructed jobs, i.e. ourself.
             if j.is_visible() {
-                builtin_jobs_print(j, mode, !found && !streams.out_is_redirected, streams);
+                builtin_jobs_print(
+                    parser,
+                    j,
+                    mode,
+                    !found && !streams.out_is_redirected,
+                    streams,
+                );
                 found = true;
             }
         }

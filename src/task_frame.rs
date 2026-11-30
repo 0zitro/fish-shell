@@ -292,8 +292,8 @@ pub(crate) struct JobFrame {
     /// Whether the pipeline was aborted.
     pub(crate) pipeline_aborted: bool,
 
-    /// The suspension count when the job started.
-    pub(crate) suspension_count: usize,
+    /// Whether a suspension named the job when the running stage started.
+    pub(crate) suspension_present: bool,
 
     /// The control-flow reason a stage reported.
     pub(crate) end_reason: Option<EndExecutionReason>,
@@ -324,6 +324,12 @@ pub(crate) struct StageFrame {
 
     /// Whether the stage's frames have been pushed.
     pub(crate) started: bool,
+
+    /// Whether the stage completed and only reports its outcome.
+    ///
+    /// A stage whose command suspends the task completes before the task stops, so a resume reports
+    /// the stage's outcome rather than running it again.
+    pub(crate) stage_completed: bool,
 
     /// The block descriptors before the stage's own chain applied.
     pub(crate) block_io_before: Option<IoChain>,

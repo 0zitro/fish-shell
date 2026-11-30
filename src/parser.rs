@@ -15,7 +15,7 @@ use crate::{
     fds::{BEST_O_SEARCH, open_dir},
     flog, flogf, function,
     io::IoChain,
-    job_group::MaybeJobId,
+    job_group::{JobId, MaybeJobId},
     operation_context::{EXPANSION_LIMIT_DEFAULT, OperationContext},
     parse_constants::{
         FISH_MAX_EVAL_DEPTH, FISH_MAX_STACK_DEPTH, ParseError, ParseErrorList, ParseTreeFlags,
@@ -25,8 +25,8 @@ use crate::{
     parse_tree::{NodeRef, ParsedSourceRef, SourceLineCache, parse_source},
     prelude::*,
     proc::{
-        InternalJobId, Job, JobGroupRef, Pid, ProcStatus, SuspensionAvailability, SuspensionHandle,
-        SuspensionRecord, SuspensionResolution, job_reap, proc_clean_jobs,
+        InternalJobId, Job, JobGroupRef, Pid, ProcStatus, SuspensionAvailability, SuspensionForm,
+        SuspensionHandle, SuspensionRecord, SuspensionResolution, job_reap, proc_clean_jobs,
         process_mark_finished_children,
     },
     reader::fish_is_unwinding_for_exit,
@@ -38,7 +38,7 @@ use crate::{
     task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
     wait_handle::{TaskJobCompletion, WaitHandleStore},
-    wutil::perror_nix,
+    wutil::{fish_wcstoi, perror_nix},
 };
 use assert_matches::assert_matches;
 use fish_common::{
@@ -423,11 +423,17 @@ pub struct Parser {
     /// The job whose stage the enclosing task evaluates in place.
     pending_stage_job: Option<InternalJobId>,
 
+    /// The last job a background evaluation started.
+    last_started_background_job: Option<InternalJobId>,
+
     /// The session task, which reads the shell's store.
     session_task: TaskId,
 
     /// The number of file evaluations the evaluator is inside.
     file_evaluation_depth: u32,
+
+    /// The tasks whose frame stacks a native call holds.
+    native_frame_holders: Vec<TaskId>,
 
     /// The tasks that can run, in the order they were made runnable.
     scheduler: Scheduler,
@@ -496,8 +502,10 @@ impl Parser {
             tasks,
             current_task: session_task,
             pending_stage_job: None,
+            last_started_background_job: None,
             session_task,
             file_evaluation_depth: 0,
+            native_frame_holders: Vec::new(),
             scheduler: Scheduler::new(),
             scoped_data: ScopedCell::new(ScopedData::default()),
             library_data: LibraryData::new(),
@@ -525,6 +533,10 @@ impl Parser {
     /// Adds a job to the beginning of the job list.
     pub fn job_add(&mut self, job: Rc<Job>) {
         assert!(!job.processes().is_empty());
+        // The job spec names one job: a completion recorded for an earlier job whose spec this job
+        // reuses is no longer addressable through that spec.
+        self.task_job_completions
+            .retain(|completion| completion.job_id != job.job_id());
         self.jobs_mut().insert(0, job);
     }
 
@@ -648,9 +660,17 @@ impl Parser {
     }
 
     /// Evaluate the parsed source with its top-level job started in the background.
-    pub fn eval_parsed_source_background(&mut self, ps: &ParsedSourceRef, io: &IoChain) -> EvalRes {
+    ///
+    /// Return the evaluation result and the job the evaluation started, so the caller can name the
+    /// producer the evaluation created.
+    pub fn eval_parsed_source_background(
+        &mut self,
+        ps: &ParsedSourceRef,
+        io: &IoChain,
+    ) -> (EvalRes, Option<InternalJobId>) {
+        self.last_started_background_job = None;
         let job_list = ps.top_job_list();
-        if !job_list.is_empty() {
+        let eval_res = if !job_list.is_empty() {
             self.eval_node(&job_list, io, None, BlockType::Top, true)
         } else {
             let status = ProcStatus::from_exit_code(self.last_status());
@@ -660,7 +680,13 @@ impl Parser {
                 was_empty: true,
                 no_status: true,
             }
-        }
+        };
+        (eval_res, self.last_started_background_job)
+    }
+
+    /// Record the job a background evaluation started.
+    pub(crate) fn record_started_background_job(&mut self, job: InternalJobId) {
+        self.last_started_background_job = Some(job);
     }
 
     pub fn eval_wstr(
@@ -712,6 +738,27 @@ impl Parser {
     /// Evaluates a node.
     /// The node type must be ast::Statement or ast::JobList.
     pub fn eval_node<T: Node>(
+        &mut self,
+        node: &NodeRef<T>,
+        block_io: &IoChain,
+        job_group: Option<&JobGroupRef>,
+        block_type: BlockType,
+        background_job: bool,
+    ) -> EvalRes {
+        // This native call holds the evaluation's frames; a task suspension cannot resume through
+        // them, so `suspend` refuses a suspension of the task whose frames are held here.
+        self.native_frame_holders.push(self.current_task_id());
+        let result = self.eval_node_inner(node, block_io, job_group, block_type, background_job);
+        self.native_frame_holders.pop();
+        result
+    }
+
+    /// Return whether a native call holds the current task's frame stack.
+    pub(crate) fn current_task_frames_held_natively(&self) -> bool {
+        self.native_frame_holders.contains(&self.current_task_id())
+    }
+
+    fn eval_node_inner<T: Node>(
         &mut self,
         node: &NodeRef<T>,
         block_io: &IoChain,
@@ -831,6 +878,11 @@ impl Parser {
             };
             match outcome {
                 EvalOutcome::Completed(reason) => break reason,
+                EvalOutcome::Suspended => {
+                    // A task suspends only through its own frame stack, which this native call does
+                    // not hold; `suspend` refuses a suspension inside a nested evaluation.
+                    unreachable!("a nested evaluation does not suspend its task");
+                }
                 EvalOutcome::Blocked(reason) => {
                     let current = self.current_task_id();
                     self.register_blocked(current, reason);
@@ -1064,9 +1116,9 @@ impl Parser {
     }
 
     /// Record a suspension for a later `resume`, returning the handle that denotes it.
-    pub fn add_suspension(&mut self, suspension: SuspensionRecord) -> SuspensionHandle {
+    pub fn add_suspension(&mut self, suspension: Arc<SuspensionRecord>) -> SuspensionHandle {
         let handle = SuspensionHandle::allocate();
-        self.suspensions.insert(handle, Arc::new(suspension));
+        self.suspensions.insert(handle, suspension);
         handle
     }
 
@@ -1097,9 +1149,302 @@ impl Parser {
         }
     }
 
-    /// Return how many suspensions this shell records.
-    pub fn suspension_count(&self) -> usize {
-        self.suspensions.len()
+    /// Return the job the job spec `%N` names, or `None` when the spec denotes no job.
+    pub(crate) fn job_from_job_spec(&self, spec: &wstr) -> Option<Rc<Job>> {
+        let job_id = job_id_from_spec(spec)?;
+        self.job_with_id(job_id)
+    }
+
+    /// Record that the current task suspends its evaluation once its current stage completes.
+    pub(crate) fn request_task_suspension(&mut self, suspension: Arc<SuspensionRecord>) {
+        self.current_task_mut().request_suspension(suspension);
+    }
+
+    /// Return whether the current task requested a suspension.
+    pub(crate) fn current_task_requested_suspension(&self) -> bool {
+        self.current_task().has_suspension_request()
+    }
+
+    /// Suspend the task `id`, retaining `frames` as the evaluation state `suspension` continues.
+    ///
+    /// A resumed segment appends descriptors to the task's chain; the chain loses them here, so a
+    /// later resume starts from the task's own descriptors.
+    pub(crate) fn suspend_task(
+        &mut self,
+        id: TaskId,
+        suspension: &SuspensionRecord,
+        frames: FrameStack,
+    ) {
+        if let Some(task) = self.task_mut(id) {
+            if let Some(chain_len) = task.take_resume_chain_restore()
+                && let Some(stage) = task.stage_mut()
+            {
+                stage.io_chain.0.truncate(chain_len);
+            }
+            *task.frames_mut() = frames;
+            let _ = task.transition_lifecycle_to(TaskLifecycle::Suspended);
+        }
+        suspension.record_continuation(id);
+    }
+
+    /// Make the task `continuation` names runnable and hand it the segment's descriptors.
+    ///
+    /// `segment_chain` supplies the descriptors the resumed segment writes through; they are
+    /// appended to the task's chain, except standard input, which a resume does not replace.
+    /// Return the task's identity and the job whose stage it evaluates.
+    pub(crate) fn start_resumed_task(
+        &mut self,
+        continuation: TaskId,
+        segment_chain: &IoChain,
+    ) -> Option<(TaskId, Option<InternalJobId>)> {
+        let task_id = continuation;
+        let job_id = {
+            let task = self.task_mut(task_id)?;
+            if let Some(stage) = task.stage_mut() {
+                let restore_len = stage.io_chain.0.len();
+                for io in &segment_chain.0 {
+                    if io.fd() != libc::STDIN_FILENO {
+                        stage.io_chain.push(Arc::clone(io));
+                    }
+                }
+                task.set_resume_chain_restore(restore_len);
+            }
+            let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
+            task.stage().map(|stage| stage.job)
+        };
+        self.schedule_runnable_task(task_id);
+        Some((task_id, job_id))
+    }
+
+    /// Return the status of the point at which the task `id` is stopped.
+    pub(crate) fn task_point_status(&self, id: TaskId) -> Option<c_int> {
+        self.task(id)
+            .map(|task| task.store().variables().last_status())
+    }
+
+    /// Return the status the stage task `task_id` of `job` recorded when it finished.
+    pub(crate) fn task_stage_status(&self, job: InternalJobId, task_id: TaskId) -> Option<c_int> {
+        let job = self.job_with_internal_id(job)?;
+        let process = job
+            .processes()
+            .iter()
+            .find(|process| process.task_id.get() == Some(&task_id))?;
+        Some(process.status().status_value())
+    }
+
+    /// Wait for an event that may continue a blocked task; return whether a task was blocked.
+    pub(crate) fn wait_for_task_event(&mut self) -> bool {
+        self.wait_for_events(None)
+    }
+
+    /// Return the identities of the task stages of `job`.
+    fn job_task_ids(&self, job: &Job) -> Vec<TaskId> {
+        job.processes()
+            .iter()
+            .filter_map(|process| process.task_id.get().copied())
+            .collect()
+    }
+
+    /// Return the task-form suspension that retains the evaluation state of the task `id`.
+    fn suspension_of_task(&self, id: TaskId) -> Option<Arc<SuspensionRecord>> {
+        self.suspensions
+            .values()
+            .find(|record| record.continuation_task() == Some(id))
+            .cloned()
+    }
+
+    /// Remove every suspension that retains the evaluation state of the task `id`.
+    fn forget_task_suspensions(&mut self, id: TaskId) {
+        self.suspensions
+            .retain(|_, record| record.continuation_task() != Some(id));
+    }
+
+    /// Return whether a suspension retains the evaluation state of the task `id`.
+    pub(crate) fn task_is_suspended(&self, id: TaskId) -> bool {
+        self.task(id)
+            .is_some_and(|task| task.lifecycle() == TaskLifecycle::Suspended)
+    }
+
+    /// Suspend a running or blocked task of `job` and retain its evaluation state.
+    ///
+    /// The suspension is recorded with the job link so `fg`, `bg` and `disown` find it, and no
+    /// handle is written: a stop signal names its job rather than a suspension.
+    pub(crate) fn suspend_job_tasks(&mut self, job: &Job) {
+        for task_id in self.job_task_ids(job) {
+            let Some(task) = self.task(task_id) else {
+                continue;
+            };
+            if task.lifecycle() != TaskLifecycle::Blocked {
+                continue;
+            }
+            let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
+            record.record_job(job.internal_job_id);
+            let _ = self.add_suspension(Arc::clone(&record));
+            self.scheduler.forget(task_id);
+            let frames = self
+                .take_task_frames(task_id)
+                .expect("a blocked task records its frames");
+            self.suspend_task(task_id, &record, frames);
+        }
+    }
+
+    /// Make every suspended task of `job` runnable and return its continuation statuses.
+    pub(crate) fn resume_job_tasks(&mut self, job: &Job) {
+        for task_id in self.job_task_ids(job) {
+            if !self.task_is_suspended(task_id) {
+                continue;
+            }
+            let Some(record) = self.suspension_of_task(task_id) else {
+                continue;
+            };
+            let Some(_continuation) = record.take_continuation() else {
+                continue;
+            };
+            self.scheduler.forget(task_id);
+            if let Some(task) = self.task_mut(task_id) {
+                let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
+            }
+            self.schedule_runnable_task(task_id);
+        }
+    }
+
+    /// Remove the evaluation state of every suspended task of `job`.
+    pub(crate) fn discard_job_tasks(&mut self, job: &Job) {
+        for task_id in self.job_task_ids(job) {
+            if !self.task_is_suspended(task_id) {
+                continue;
+            }
+            self.discard_task_evaluation(task_id, None);
+            if let Some(process) = job
+                .processes()
+                .iter()
+                .find(|process| process.task_id.get() == Some(&task_id))
+            {
+                process.mark_aborted_before_launch();
+            }
+        }
+    }
+
+    /// Terminate every task of `job` with `signal`, recording the signal as its stage's status.
+    pub(crate) fn terminate_job_tasks(&mut self, job: &Job, signal: RawSignal) {
+        for task_id in self.job_task_ids(job) {
+            self.discard_task_evaluation(task_id, Some(signal));
+            if let Some(process) = job
+                .processes()
+                .iter()
+                .find(|process| process.task_id.get() == Some(&task_id))
+            {
+                process.status.set(ProcStatus::from_signal(signal));
+                process.completed.store(true);
+            }
+        }
+    }
+
+    /// Discard the evaluation state of the task `id` and the job entries it started.
+    fn discard_task_evaluation(&mut self, id: TaskId, signal: Option<RawSignal>) {
+        let _continuation = self
+            .suspension_of_task(id)
+            .and_then(|record| record.take_continuation());
+        self.forget_task_suspensions(id);
+        let frames = self.take_task_frames(id).unwrap_or_default();
+        self.discard_frames(frames, signal);
+        let _ = self.remove_task(id);
+    }
+
+    /// Discard the frames of a discarded evaluation, together with the jobs they were evaluating.
+    fn discard_frames(&mut self, mut frames: FrameStack, signal: Option<RawSignal>) {
+        while let Some(frame) = frames.pop() {
+            let Frame::Job(mut job_frame) = frame else {
+                continue;
+            };
+            let job = Rc::clone(&job_frame.job);
+            crate::parse_execution::finish_abandoned_job_frame(self, job_frame.as_mut());
+            self.discard_job_entry(&job, signal);
+        }
+    }
+
+    /// Discard `job`'s stages and remove its entry, which a discarded evaluation started.
+    fn discard_job_entry(&mut self, job: &Rc<Job>, signal: Option<RawSignal>) {
+        for task_id in self.job_task_ids(job) {
+            self.discard_task_evaluation(task_id, signal);
+        }
+        for process in job.processes() {
+            if let Some(signal) = signal {
+                process.status.set(ProcStatus::from_signal(signal));
+            }
+            process.completed.store(true);
+        }
+        let _ = crate::parse_execution::remove_job(self, job);
+    }
+
+    /// Return whether `job` has a stage whose command the shell evaluates as a task.
+    pub(crate) fn job_has_task_stages(&self, job: &Job) -> bool {
+        job.processes()
+            .iter()
+            .any(|process| process.task_id.get().is_some())
+    }
+
+    /// Return whether a suspension names the job `job_id`.
+    pub(crate) fn job_has_suspension(&self, job_id: InternalJobId) -> bool {
+        self.suspensions
+            .values()
+            .any(|record| record.job() == Some(job_id))
+    }
+
+    /// Return whether every task of `job` is suspended and every process stage is stopped.
+    ///
+    /// The job therefore waits for a resume operation; a running process stage keeps it running.
+    pub(crate) fn job_is_suspended(&self, job: &Job) -> bool {
+        let mut has_suspended_task = false;
+        for process in job.processes() {
+            if let Some(task_id) = process.task_id.get() {
+                match self.task(*task_id).map(Task::lifecycle) {
+                    Some(TaskLifecycle::Suspended) => has_suspended_task = true,
+                    Some(TaskLifecycle::Finished) => (),
+                    _ => return false,
+                }
+            } else if !process.is_completed() && !process.is_stopped() {
+                return false;
+            }
+        }
+        has_suspended_task
+    }
+
+    /// Return the status a suspended job reports: the status of its last suspended task.
+    pub(crate) fn job_suspended_status(&self, job: &Job) -> Option<c_int> {
+        let task_id = job
+            .processes()
+            .iter()
+            .rev()
+            .filter_map(|process| process.task_id.get().copied())
+            .find(|task_id| self.task_is_suspended(*task_id))?;
+        self.task(task_id)
+            .map(|task| task.store().variables().last_status())
+    }
+
+    /// Run the job's tasks and process stages until the job completes, and return its status.
+    pub(crate) fn run_until_job_completes(&mut self, job: &Job) -> Option<c_int> {
+        loop {
+            self.reap_and_wake();
+            if !self.job_has_live_tasks(job) && job.is_completed() {
+                break;
+            }
+            if self.job_with_internal_id(job.internal_job_id).is_none() {
+                break;
+            }
+            let _ = self.run_scheduler(None);
+            self.reap_and_wake();
+            if !self.job_has_live_tasks(job) && job.is_completed() {
+                break;
+            }
+            if self.job_with_internal_id(job.internal_job_id).is_none() {
+                break;
+            }
+            if !self.wait_for_events(None) && !self.scheduler_has_runnable_tasks() {
+                break;
+            }
+        }
+        job.statuses().map(|statuses| statuses.status)
     }
 
     /// Return the task the evaluator runs.
@@ -1302,12 +1647,20 @@ impl Parser {
         self.scheduler.block(id, reason);
     }
 
+    /// Forget the registered wait of the task `id` without making it runnable.
+    pub(crate) fn forget_blocked(&mut self, id: TaskId) {
+        self.scheduler.forget(id);
+    }
+
     /// Return whether `reason` is satisfied now.
     fn wait_reason_ready(&self, reason: WaitReason) -> bool {
         match reason {
             WaitReason::Job(job_id) => self
                 .job_with_internal_id(job_id)
                 .is_none_or(|job| job.is_completed() || job.is_stopped()),
+            WaitReason::TerminalRead(job_id) => self
+                .job_with_internal_id(job_id)
+                .is_none_or(|job| job.is_foreground()),
             WaitReason::Readable(fd) => poll_fd_ready_or_hangup(fd, Readiness::Readable),
             WaitReason::Writable(fd) => poll_fd_ready_or_hangup(fd, Readiness::Writable),
         }
@@ -1460,7 +1813,7 @@ impl Parser {
             match reason {
                 WaitReason::Readable(fd) => fds.add(fd, Readiness::Readable),
                 WaitReason::Writable(fd) => fds.add(fd, Readiness::Writable),
-                WaitReason::Job(_) => (),
+                WaitReason::Job(_) | WaitReason::TerminalRead(_) => (),
             }
         }
         fds.check(Timeout::Forever);
@@ -1474,9 +1827,13 @@ impl Parser {
     }
 
     /// Return the task `id` denotes, or `None` when the identity is stale.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn task(&self, id: TaskId) -> Option<&Task> {
         self.tasks.get(id)
+    }
+
+    /// Return the lifecycle stage of the task `id` denotes.
+    pub(crate) fn task_lifecycle_of(&self, id: TaskId) -> Option<TaskLifecycle> {
+        self.task(id).map(Task::lifecycle)
     }
 
     /// Return the task `id` denotes for modification, or `None` when the identity is stale.
@@ -1924,6 +2281,20 @@ impl Parser {
 // Given a file path, return something nicer. Currently we just "unexpand" tildes.
 fn user_presentable_path(path: &wstr, vars: &dyn Environment) -> WString {
     replace_home_directory_with_tilde(path, vars)
+}
+
+/// Return the job identifier the job spec `%N` names.
+///
+/// `%0` names no job, which is the last job used, and a word that is not a job spec names none.
+pub(crate) fn job_id_from_spec(spec: &wstr) -> Option<MaybeJobId> {
+    let digits = spec.strip_prefix('%')?;
+    let job_id = fish_wcstoi(digits).ok()?;
+    if job_id == 0 {
+        return Some(JobId::NONE);
+    }
+    let job_id = u32::try_from(job_id).ok()?;
+    let job_id = NonZeroU32::try_from(job_id).ok()?;
+    Some(MaybeJobId(Some(JobId::new(job_id))))
 }
 
 /// Print profiling information to the specified stream.

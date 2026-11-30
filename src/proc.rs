@@ -666,6 +666,8 @@ pub enum SuspensionForm {
     Stream,
     /// A command pipeline's descriptors 0, 1 and 2.
     Command,
+    /// A task's evaluation, recorded as its continuation.
+    Task,
 }
 
 /// Which side of a recorded descriptor the suspended pipeline uses.
@@ -704,7 +706,9 @@ pub enum SuspensionResolution {
 ///
 /// The record is shared by an `Arc`, and each descriptor entry by an `Arc` of its own, so sharing a
 /// record does not duplicate kernel descriptors. One consuming operation takes the suspension; the
-/// record then reports that it was consumed rather than disappearing.
+/// record then reports that it was consumed rather than disappearing. A task suspension names the
+/// task whose retained frame stack is its continuation, and every form records the job entry the
+/// suspension names for `fg`, `bg`, `kill` and `disown`.
 pub struct SuspensionRecord {
     /// The descriptors the suspension records.
     pub form: SuspensionForm,
@@ -713,6 +717,10 @@ pub struct SuspensionRecord {
     descriptors: Mutex<BTreeMap<RawFd, (SuspensionDirection, Arc<OwnedFd>)>>,
     /// Whether a consuming operation has taken the suspension.
     availability: Mutex<SuspensionAvailability>,
+    /// The task whose retained evaluation is a task suspension's continuation.
+    continuation: Mutex<Option<TaskId>>,
+    /// The job entry the suspension names.
+    job: Mutex<Option<InternalJobId>>,
 }
 
 impl SuspensionRecord {
@@ -722,6 +730,8 @@ impl SuspensionRecord {
             form,
             descriptors: Mutex::new(BTreeMap::new()),
             availability: Mutex::new(SuspensionAvailability::Available),
+            continuation: Mutex::new(None),
+            job: Mutex::new(None),
         }
     }
 
@@ -766,6 +776,53 @@ impl SuspensionRecord {
             .availability
             .lock()
             .expect("the suspension availability lock is not poisoned")
+    }
+
+    /// Record the task whose retained evaluation this suspension continues.
+    pub(crate) fn record_continuation(&self, task: TaskId) {
+        let previous = self
+            .continuation
+            .lock()
+            .expect("the suspension continuation lock is not poisoned")
+            .replace(task);
+        assert!(
+            previous.is_none(),
+            "the suspension records one continuation"
+        );
+    }
+
+    /// Take the task whose retained evaluation this suspension continues.
+    pub(crate) fn take_continuation(&self) -> Option<TaskId> {
+        self.continuation
+            .lock()
+            .expect("the suspension continuation lock is not poisoned")
+            .take()
+    }
+
+    /// Return the task whose retained evaluation this suspension continues.
+    pub(crate) fn continuation_task(&self) -> Option<TaskId> {
+        *self
+            .continuation
+            .lock()
+            .expect("the suspension continuation lock is not poisoned")
+    }
+
+    /// Record the job entry this suspension names.
+    pub(crate) fn record_job(&self, job: InternalJobId) {
+        let previous = self
+            .job
+            .lock()
+            .expect("the suspension job lock is not poisoned")
+            .replace(job);
+        assert!(previous.is_none(), "the suspension names one job");
+    }
+
+    /// Return the job entry this suspension names.
+    pub(crate) fn job(&self) -> Option<InternalJobId> {
+        *self
+            .job
+            .lock()
+            .expect("the suspension job lock is not poisoned")
     }
 
     /// Consume this suspension. Return `false` when an operation already consumed it.
