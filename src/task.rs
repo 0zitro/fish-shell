@@ -727,14 +727,117 @@ impl TaskTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{DescriptorTable, Task, TaskLifecycle, TaskTable};
+    use super::{
+        DescriptorTable, DescriptorWait, Scheduler, Task, TaskId, TaskLifecycle, TaskTable,
+        WaitCondition, WaitReason,
+    };
     use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _};
+    use crate::fd_ready_set::Readiness;
     use crate::fds::make_autoclose_pipes;
     use crate::io::{IoChain, IoFd, IoPipe};
+    use crate::proc::InternalJobId;
     use crate::tests::prelude::*;
     use fish_widestring::L;
     use std::os::fd::AsRawFd as _;
     use std::sync::Arc;
+
+    /// Return a task identity that no table records.
+    fn task_id(index: u32) -> TaskId {
+        TaskId {
+            index,
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn test_wait_reason_is_a_condition_set() {
+        let descriptor = DescriptorWait {
+            fd: 3,
+            readiness: Readiness::Readable,
+        };
+        let reason = WaitReason::descriptors(vec![
+            descriptor,
+            DescriptorWait {
+                fd: 5,
+                readiness: Readiness::Writable,
+            },
+        ]);
+        assert_eq!(
+            reason.conditions(),
+            &[
+                WaitCondition::Descriptor(descriptor),
+                WaitCondition::Descriptor(DescriptorWait {
+                    fd: 5,
+                    readiness: Readiness::Writable,
+                }),
+            ]
+        );
+
+        let job = InternalJobId::default();
+        let with_job = reason.clone().with_job(Some(job));
+        assert_eq!(with_job.conditions().len(), 3);
+        assert_eq!(with_job.conditions()[2], WaitCondition::Job(job));
+        assert_eq!(reason.with_job(None).conditions().len(), 2);
+
+        assert_eq!(
+            WaitReason::readable(7).conditions(),
+            &[WaitCondition::Descriptor(DescriptorWait {
+                fd: 7,
+                readiness: Readiness::Readable,
+            })]
+        );
+        assert_eq!(
+            WaitReason::writable(9).conditions(),
+            &[WaitCondition::Descriptor(DescriptorWait {
+                fd: 9,
+                readiness: Readiness::Writable,
+            })]
+        );
+        assert_eq!(
+            WaitReason::job(job).conditions(),
+            &[WaitCondition::Job(job)]
+        );
+        assert_eq!(
+            WaitReason::terminal_read(job).conditions(),
+            &[WaitCondition::TerminalRead(job)]
+        );
+    }
+
+    #[test]
+    fn test_scheduler_blocks_wakes_and_forgets_one_task() {
+        let first = task_id(1);
+        let second = task_id(2);
+        let mut scheduler = Scheduler::new();
+        assert!(!scheduler.has_runnable());
+        assert!(scheduler.reason(first).is_none());
+
+        let reason = WaitReason::descriptors(vec![DescriptorWait {
+            fd: 3,
+            readiness: Readiness::Readable,
+        }]);
+        scheduler.block(first, reason.clone());
+        assert_eq!(scheduler.reason(first), Some(&reason));
+        assert_eq!(scheduler.blocked().count(), 1);
+
+        scheduler.wake(first);
+        assert!(scheduler.reason(first).is_none(), "a wake clears the wait");
+        assert_eq!(
+            scheduler.pop(),
+            Some(first),
+            "a wake makes the task runnable"
+        );
+        assert_eq!(scheduler.blocked().count(), 0);
+
+        // A second wake of an unblocked task records nothing.
+        scheduler.wake(first);
+        assert!(!scheduler.has_runnable());
+
+        // Forgetting a wait does not make the task runnable.
+        scheduler.block(second, WaitReason::writable(5));
+        scheduler.forget(second);
+        assert!(scheduler.reason(second).is_none());
+        assert!(!scheduler.has_runnable());
+    }
 
     #[test]
     #[serial]
