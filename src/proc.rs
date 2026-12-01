@@ -2037,15 +2037,42 @@ mod tests {
                 );
             }
             ConsumerOp::TakeDescriptor => {
-                assert_eq!(record.take_descriptor(0).is_some(), cell.descriptor);
+                match record.take_descriptor(0) {
+                    Some((direction, _)) => {
+                        assert!(
+                            cell.descriptor,
+                            "the descriptor is recorded until it is taken"
+                        );
+                        assert_eq!(
+                            direction,
+                            SuspensionDirection::In,
+                            "the take reports the recorded direction"
+                        );
+                    }
+                    None => assert!(!cell.descriptor, "a taken descriptor is reported once"),
+                }
                 cell.descriptor = false;
             }
             ConsumerOp::TakeAllDescriptors => {
-                assert_eq!(!record.take_all_descriptors().is_empty(), cell.descriptor);
+                let taken = record.take_all_descriptors();
+                assert_eq!(!taken.is_empty(), cell.descriptor);
+                if let Some((direction, _)) = taken.get(&0) {
+                    assert_eq!(direction, &SuspensionDirection::In);
+                }
                 cell.descriptor = false;
             }
             ConsumerOp::TakeContinuation => {
-                assert_eq!(record.take_continuation().is_some(), cell.continuation);
+                match record.take_continuation() {
+                    Some(taken) => {
+                        assert!(cell.continuation);
+                        assert_eq!(
+                            taken,
+                            TaskId::test_identity(1, 1),
+                            "the take returns the recorded continuation"
+                        );
+                    }
+                    None => assert!(!cell.continuation, "a taken continuation is reported once"),
+                }
                 cell.continuation = false;
             }
         }

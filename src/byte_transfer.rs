@@ -409,7 +409,17 @@ mod tests {
 
     /// Move every byte of `transfer` into the pipe whose read end is `read`, draining on `seed`'s
     /// schedule, and return the byte sequence the sink received.
-    fn move_all(mut transfer: ByteTransfer, read: &OwnedFd, capacity: usize, seed: u64) -> Vec<u8> {
+    ///
+    /// `expected` is the source's sequence: after every drain the sink's bytes are a prefix of it, so
+    /// a byte that arrives early, late or twice fails at the step that produced it, not only at the
+    /// end.
+    fn move_all(
+        mut transfer: ByteTransfer,
+        read: &OwnedFd,
+        capacity: usize,
+        seed: u64,
+        expected: &[u8],
+    ) -> Vec<u8> {
         let mut schedule = DrainSchedule::new(seed);
         let mut moved = Vec::new();
         let mut steps = 0;
@@ -420,6 +430,10 @@ mod tests {
                 TransferStep::Complete => {
                     moved.extend(drain(read));
                     assert!(!transfer.has_pending_bytes());
+                    assert!(
+                        expected.starts_with(&moved),
+                        "the sink has the source's bytes"
+                    );
                     return moved;
                 }
                 TransferStep::Wait(wait) => {
@@ -430,6 +444,10 @@ mod tests {
                     );
                     let limit = schedule.next(capacity);
                     moved.extend(drain_at_most(read, limit));
+                    assert!(
+                        expected.starts_with(&moved),
+                        "the sink receives the source's sequence in order and once"
+                    );
                 }
                 TransferStep::Failed(failure) => panic!("the transfer failed: {failure:?}"),
             }
@@ -472,6 +490,7 @@ mod tests {
                         &read,
                         capacity,
                         seed,
+                        &data,
                     );
                     assert_eq!(moved, data, "a memory source keeps every byte in order");
 
@@ -490,6 +509,7 @@ mod tests {
                         &read,
                         capacity,
                         seed,
+                        &data,
                     );
                     assert_eq!(moved, data, "a descriptor source keeps every byte in order");
                 }
@@ -516,6 +536,7 @@ mod tests {
                 &read,
                 TRANSFER_CHUNK,
                 7,
+                &long[..cut],
             );
             assert_eq!(moved, long[..cut], "the transfer's prefix at cut {cut}");
         }
@@ -538,6 +559,10 @@ mod tests {
             transfer.step(),
             TransferStep::Failed(TransferFailure::Descriptor(libc::EPIPE))
         );
+        assert!(
+            transfer.has_pending_bytes(),
+            "a sink that took no bytes leaves the whole run pending"
+        );
     }
 
     #[test]
@@ -547,13 +572,18 @@ mod tests {
         nix::unistd::write(write.as_fd(), &data).expect("the pipe takes the data");
         drop(write);
         let mut transfer = ByteTransfer::descriptor(read.as_raw_fd(), TransferSink::Discard);
+        let mut completed = false;
         for _ in 0..64 {
             match transfer.step() {
-                TransferStep::Complete => break,
+                TransferStep::Complete => {
+                    completed = true;
+                    break;
+                }
                 TransferStep::Wait(_) => continue,
                 other => panic!("a discard transfer failed: {other:?}"),
             }
         }
+        assert!(completed, "the transfer reaches the source's end of file");
         assert!(drain(&read).is_empty(), "the transfer drains the source");
     }
 
@@ -562,5 +592,10 @@ mod tests {
         let mut discard = ByteTransfer::memory(Arc::new(bytes(10_000)), TransferSink::Discard);
         assert_eq!(discard.step(), TransferStep::Complete);
         assert!(!discard.has_pending_bytes());
+        assert_eq!(
+            discard.step(),
+            TransferStep::Complete,
+            "a completed transfer reports completion again"
+        );
     }
 }
