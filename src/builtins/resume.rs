@@ -516,15 +516,21 @@ pub(crate) fn step_resume_operation(
                     .as_ref()
                     .is_some_and(ByteTransfer::has_pending_bytes)
         });
-        let producer_stopped = producer_stopped(parser, operation.job);
-        let outputs_closed = !operation
+        let transfers_done = operation
             .endpoints
             .iter()
-            .any(|endpoint| endpoint.output_open);
-        let done = match operation.job {
-            Some(_) => producer_stopped && !pending,
-            None => outputs_closed && !pending,
-        };
+            .all(|endpoint| !endpoint.output_open && !endpoint.input_open);
+        let producer_stopped = producer_stopped(parser, operation.job);
+        // A stopped producer is one condition for completion, not the completion itself: a stream
+        // suspension's producing job is suspended for as long as its record is being relayed, and a
+        // transfer waiting for a full sink to drain has no pending bytes. The operation completes
+        // when every transfer has reached its end and the producer cannot produce more.
+        let done = transfers_done
+            && !pending
+            && match operation.job {
+                Some(_) => producer_stopped,
+                None => true,
+            };
         if done {
             return OperationStep::Done(Some(producer_status(parser, operation.job)));
         }
