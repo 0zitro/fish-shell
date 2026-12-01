@@ -176,6 +176,32 @@ command rm -f $finished_ready $finished_marker
 # CHECK: closure_finished_wait=0
 # CHECK: closure_finished_child=0
 
+# A job spec names the group root, not a nested job that shares its user-visible id: once the root
+# entry is terminated, the spec resolves the root's completion, and a nested child that survived
+# the closure is not addressable through it.
+set -l stubborn_ready (task_fifo)
+begin
+    command sh -c 'trap "" TERM; echo ready > '$stubborn_ready'; while :; do sleep 0.1; done'
+end &
+set -l stubborn_root (job_spec_of 'end &')
+command sh -c 'read ready < '$stubborn_ready
+builtin kill -TERM %$stubborn_root
+echo root_terminated=$status
+builtin wait %$stubborn_root
+echo root_completion=$status
+set -l stubborn_pids (builtin jobs -p)
+command kill -0 $stubborn_pids[1]
+echo nested_survived=$status
+builtin kill -KILL $stubborn_pids[1]
+wait
+command kill -0 $stubborn_pids[1] 2>/dev/null
+echo nested_gone=$status
+command rm -f $stubborn_ready
+# CHECK: root_terminated=0
+# CHECK: root_completion=143
+# CHECK: nested_survived=0
+# CHECK: nested_gone=1
+
 # A stop signal on a task stops its evaluation but not a `&` job it started: while the task is
 # suspended the child keeps running, and after the task is continued and terminated the child
 # completes and wait collects it.

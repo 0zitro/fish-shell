@@ -2320,8 +2320,10 @@ impl Parser {
     }
 
     /// Return the job with the specified job ID. If id is none or 0, return the last job used.
+    ///
+    /// A job spec names the user-visible job, which is the group root. A nested job shares its
+    /// group's id and is found through that job's stages, not through the spec.
     pub fn job_with_id(&self, job_id: MaybeJobId) -> Option<Rc<Job>> {
-        let mut first_match = None;
         for job in self.jobs() {
             if job_id.is_some() && job_id != job.job_id() {
                 continue;
@@ -2329,9 +2331,8 @@ impl Parser {
             if job.flags().is_group_root {
                 return Some(job.clone());
             }
-            first_match.get_or_insert_with(|| job.clone());
         }
-        first_match
+        None
     }
 
     /// Returns the job with the given pid.
@@ -3029,6 +3030,45 @@ mod tests {
             crate::parser::JobControlResolution::UnknownHandle
         ));
         assert!(parser.forget_suspension(orphan_handle).is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn test_job_spec_names_only_the_group_root() {
+        test_init();
+        let mut parser = TestParser::new();
+
+        let mut root = build_job(&mut parser, &[StageState::RunningProcess]);
+        let group = {
+            let job = Rc::get_mut(&mut root).expect("the built job is unshared");
+            job.group = Some(crate::job_group::JobGroup::create(
+                L!("root").to_owned(),
+                true,
+            ));
+            job.flags_mut().is_group_root = true;
+            job.group.as_ref().expect("the root has a group").clone()
+        };
+        let spec = {
+            let mut spec = WString::from(L!("%"));
+            spec.push_utfstr(&root.group().job_id.to_wstring());
+            spec
+        };
+
+        // A nested job shares its group's user-visible id, but the id names the group root.
+        let mut nested = build_job(&mut parser, &[StageState::RunningProcess]);
+        Rc::get_mut(&mut nested)
+            .expect("the built job is unshared")
+            .group = Some(group);
+        parser.job_add(Rc::clone(&nested));
+        assert!(parser.job_from_job_spec(&spec).is_none());
+
+        parser.job_add(Rc::clone(&root));
+        assert_eq!(
+            parser
+                .job_from_job_spec(&spec)
+                .map(|job| job.internal_job_id),
+            Some(root.internal_job_id)
+        );
     }
 
     #[test]
