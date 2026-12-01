@@ -35,7 +35,9 @@ use crate::{
     flog::flog,
     flogf, function,
     input::{DecodeState, InvalidPolicy, decode_utf8},
-    io::{FdOutputStream, IoBufferfill, IoChain, IoStreams, OutputStream, StringOutputStream},
+    io::{
+        FdOutputStream, IoBufferfill, IoChain, IoPipe, IoStreams, OutputStream, StringOutputStream,
+    },
     job_group::JobGroup,
     operation_context::OperationContext,
     parse_constants::{
@@ -405,13 +407,19 @@ impl ExecutionContext {
                             deferred_pipes,
                             false,
                         ) {
-                            Ok(Some(stage)) => {
+                            Ok(Some(mut stage)) => {
                                 frame.active_process_index = Some(index);
                                 frame.active_stage_is_deferred = false;
                                 // Run the job's task stages to their first blocking point before a
                                 // stage that the job frame evaluates in place reads their output.
                                 ctx.parser()
                                     .run_runnable_tasks_of_job(frame.job.internal_job_id);
+                                apply_stage_handoff(
+                                    ctx.parser(),
+                                    frame.job.internal_job_id,
+                                    index,
+                                    &mut stage,
+                                );
                                 frame.suspension_present =
                                     ctx.parser().job_has_suspension(frame.job.internal_job_id);
                                 return Self::push_stage_frame(frame, stage);
@@ -452,11 +460,17 @@ impl ExecutionContext {
                                     &PartialPipes::default(),
                                     true,
                                 ) {
-                                    Ok(Some(stage)) => {
+                                    Ok(Some(mut stage)) => {
                                         frame.active_process_index = Some(dp);
                                         frame.active_stage_is_deferred = true;
                                         ctx.parser()
                                             .run_runnable_tasks_of_job(frame.job.internal_job_id);
+                                        apply_stage_handoff(
+                                            ctx.parser(),
+                                            frame.job.internal_job_id,
+                                            dp,
+                                            &mut stage,
+                                        );
                                         frame.suspension_present = ctx
                                             .parser()
                                             .job_has_suspension(frame.job.internal_job_id);
@@ -3248,6 +3262,26 @@ fn write_operation_step(operation: &mut TaskWriteOperation) -> WriteOperationSte
         }
     }
     WriteOperationStep::Finished
+}
+
+/// Let the in-place stage `stage` read the recorded stream the job's previous stage handed it.
+///
+/// The hand-off is taken only after the job's task stages have run to their first blocking point:
+/// the resuming stage records it when it stops, and the consumer's chain is built before that stop.
+fn apply_stage_handoff(
+    parser: &mut Parser,
+    job: InternalJobId,
+    stage_index: usize,
+    stage: &mut PendingStage,
+) {
+    let Some(stdin) = parser.take_stage_handoff(job, stage_index) else {
+        return;
+    };
+    stage.chain.0.retain(|io| io.fd() != libc::STDIN_FILENO);
+    stage
+        .chain
+        .0
+        .push(Arc::new(IoPipe::new(libc::STDIN_FILENO, true, stdin)));
 }
 
 /// Read one `read` record from the descriptor without blocking.

@@ -7,7 +7,7 @@ use crate::exec::{
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
-use crate::io::SeparationType;
+use crate::io::{IoMode, SeparationType};
 use crate::parse_execution::OperationStep;
 use crate::proc::{
     InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle, SuspensionRecord,
@@ -100,7 +100,8 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     match suspension.form {
         SuspensionForm::Task => resume_task(parser, streams, &suspension),
         SuspensionForm::Stream | SuspensionForm::Command => {
-            let operation = descriptor_operation(streams, &suspension);
+            let handoff = pipeline_handoff(parser, streams, &suspension);
+            let operation = descriptor_operation(parser, streams, &suspension, handoff);
             parser.set_task_operation(
                 parser.current_task_id(),
                 StageOperation::Resume(Box::new(operation)),
@@ -208,8 +209,79 @@ fn finish_outputs(streams: &mut IoStreams) -> BuiltinResult {
     }
 }
 
+/// The pipeline input a resumed stream hands to the next stage of its job.
+///
+/// A shell-evaluated consumer stage runs only after the resuming task has stopped, so a relay from
+/// the resuming command into the consumer's pipe could fill the pipe and wait for a stage that
+/// cannot run yet. The recorded stream is handed to the consumer instead: the producer writes into
+/// the recorded descriptor and the consumer reads it directly.
+struct PipelineHandoff {
+    /// The job whose next stage reads the recorded stream.
+    job: InternalJobId,
+    /// The index of that stage among the job's processes.
+    stage: usize,
+    /// The resuming command's descriptor that carries the pipeline edge.
+    edge: RawFd,
+}
+
+/// Return the pipeline edge a resuming command hands to its next in-place stage, when there is one.
+fn pipeline_handoff(
+    parser: &Parser,
+    streams: &IoStreams,
+    suspension: &SuspensionRecord,
+) -> Option<PipelineHandoff> {
+    // A producing job whose stages are tasks needs the scheduler to run; the consumer's blocking
+    // read holds the evaluating task, so the producer cannot be handed to it.
+    let producer = suspension.job()?;
+    let producing_job = parser.job_with_internal_id(producer)?;
+    if parser.job_has_live_tasks(&producing_job) {
+        return None;
+    }
+    let job_id = parser.current_stage_job()?;
+    let job = parser.job_with_internal_id(job_id)?;
+    let task_id = parser.current_task_id();
+    let stage = job
+        .processes()
+        .iter()
+        .position(|process| process.task_id.get() == Some(&task_id))?;
+    let process = &job.processes()[stage];
+    if !process.is_task_stage() || process.is_last_in_job {
+        return None;
+    }
+    let next = job.processes().get(stage + 1)?;
+    // Only the stage the job frame evaluates in place waits for this task to stop; a task stage or
+    // a process stage consumes the pipe concurrently and needs no hand-off.
+    if !next.is_internal() || next.is_task_stage() {
+        return None;
+    }
+    // A consumer that redirects its standard input reads that redirection, not the pipeline edge.
+    if next
+        .redirection_specs()
+        .iter()
+        .any(|redirection| redirection.fd == STDIN_FILENO)
+    {
+        return None;
+    }
+    // The edge is the pipeline pipe the job frame created for this stage's standard output; a
+    // user redirection of it uses another descriptor kind and is not a pipeline edge.
+    let edge = streams.io_chain.io_for_fd(STDOUT_FILENO)?;
+    if edge.io_mode() != IoMode::Pipe {
+        return None;
+    }
+    Some(PipelineHandoff {
+        job: job_id,
+        stage: stage + 1,
+        edge: edge.source_fd(),
+    })
+}
+
 /// Return the operation that moves a descriptor-only suspension's recorded bytes.
-fn descriptor_operation(streams: &IoStreams, suspension: &SuspensionRecord) -> ResumeOperation {
+fn descriptor_operation(
+    parser: &mut Parser,
+    streams: &IoStreams,
+    suspension: &SuspensionRecord,
+    handoff: Option<PipelineHandoff>,
+) -> ResumeOperation {
     let descriptors = suspension.take_all_descriptors();
     let destinations = captured_destinations(streams.io_chain);
     let stdin_source = streams
@@ -219,9 +291,6 @@ fn descriptor_operation(streams: &IoStreams, suspension: &SuspensionRecord) -> R
     let mut endpoints = Vec::with_capacity(descriptors.len());
     let mut feeds_stdin = false;
     for (fd, (direction, shell_end)) in descriptors {
-        if make_fd_nonblocking(shell_end.as_raw_fd()).is_err() {
-            continue;
-        }
         let destination = match direction {
             SuspensionDirection::Out => resume_destination(streams, &destinations, fd),
             SuspensionDirection::In => ResumeDestination::Discard,
@@ -229,6 +298,22 @@ fn descriptor_operation(streams: &IoStreams, suspension: &SuspensionRecord) -> R
             // output; the recorded descriptor carries both directions of the suspended stream.
             SuspensionDirection::InOut => stream_destination(&destinations, false),
         };
+        // The recorded stream that would be written to the pipeline edge goes to the stage that
+        // reads the edge instead, so the stream is not relayed through this command.
+        if let Some(handoff) = &handoff
+            && direction != SuspensionDirection::In
+            && let ResumeDestination::Descriptor(edge) = &destination
+            && *edge == handoff.edge
+        {
+            let Ok(stdin) = nix::unistd::dup(shell_end.as_fd()) else {
+                continue;
+            };
+            parser.record_stage_handoff(handoff.job, handoff.stage, stdin);
+            continue;
+        }
+        if make_fd_nonblocking(shell_end.as_raw_fd()).is_err() {
+            continue;
+        }
         // The command's standard input feeds the recorded standard input and every duplex
         // endpoint; a recorded input above 2 is fed from the command's same descriptor.
         let (source, fed_from_stdin) = match direction {

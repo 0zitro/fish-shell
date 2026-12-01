@@ -54,7 +54,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::ops::DerefMut;
-use std::os::fd::RawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -414,6 +414,12 @@ pub struct Parser {
     /// The suspensions whose shell ends are open, for a later `resume`.
     suspensions: BTreeMap<SuspensionHandle, Arc<SuspensionRecord>>,
 
+    /// The recorded stream a resumed suspension hands to the next stage of its job.
+    ///
+    /// A shell-evaluated stage reads the recorded descriptor directly, so the stream is not
+    /// relayed through the resuming command and the consumer runs while the producer produces.
+    stage_handoffs: BTreeMap<(InternalJobId, usize), OwnedFd>,
+
     /// The tasks this shell records.
     tasks: TaskTable,
 
@@ -499,6 +505,7 @@ impl Parser {
             wait_handles: Default::default(),
             task_job_completions: Vec::new(),
             suspensions: Default::default(),
+            stage_handoffs: Default::default(),
             tasks,
             current_task: session_task,
             pending_stage_job: None,
@@ -1120,6 +1127,25 @@ impl Parser {
         let handle = SuspensionHandle::allocate();
         self.suspensions.insert(handle, suspension);
         handle
+    }
+
+    /// Record that the next stage `stage` of `job` reads `stdin` directly.
+    pub(crate) fn record_stage_handoff(
+        &mut self,
+        job: InternalJobId,
+        stage: usize,
+        stdin: OwnedFd,
+    ) {
+        self.stage_handoffs.insert((job, stage), stdin);
+    }
+
+    /// Take the recorded stream the stage `stage` of `job` reads instead of its pipeline input.
+    pub(crate) fn take_stage_handoff(
+        &mut self,
+        job: InternalJobId,
+        stage: usize,
+    ) -> Option<OwnedFd> {
+        self.stage_handoffs.remove(&(job, stage))
     }
 
     /// Return what `handle` denotes, without consuming the suspension.
