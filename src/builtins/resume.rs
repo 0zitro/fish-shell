@@ -21,7 +21,7 @@ use crate::wutil::perror_nix;
 use fish_widestring::bytes2wcstring;
 use libc::{SHUT_WR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use nix::unistd::{read, write};
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 /// Consume a suspension and continue it with the command's descriptors.
@@ -279,6 +279,25 @@ fn pipeline_handoff(
     })
 }
 
+/// One recorded descriptor of a suspension, before it becomes an operation transfer.
+struct RecordedEntry {
+    /// The side the suspended evaluation uses.
+    direction: SuspensionDirection,
+    /// The shell's end of the recorded descriptor.
+    shell_end: Arc<OwnedFd>,
+    /// Where the recorded output goes.
+    destination: ResumeDestination,
+    /// The resuming command's descriptor the recorded input comes from, when it is not the
+    /// command's standard input.
+    source: Option<RawFd>,
+    /// Whether the recorded input is fed from the command's standard input.
+    fed_from_stdin: bool,
+    /// Whether the recorded input accepts more bytes.
+    input_open: bool,
+    /// Whether the recorded output has more bytes to come.
+    output_open: bool,
+}
+
 /// Return the operation that moves a descriptor-only suspension's recorded bytes.
 fn descriptor_operation(
     parser: &mut Parser,
@@ -292,8 +311,7 @@ fn descriptor_operation(
         .stdin_file
         .as_ref()
         .map(|stdin| stdin.as_fd().as_raw_fd());
-    let mut endpoints = Vec::with_capacity(descriptors.len());
-    let mut feeds_stdin = false;
+    let mut entries = Vec::with_capacity(descriptors.len());
     for (fd, (direction, shell_end)) in descriptors {
         let destination = match direction {
             SuspensionDirection::Out => resume_destination(streams, &destinations, fd),
@@ -302,22 +320,6 @@ fn descriptor_operation(
             // output; the recorded descriptor carries both directions of the suspended stream.
             SuspensionDirection::InOut => stream_destination(&destinations, false),
         };
-        // The recorded stream that would be written to the pipeline edge goes to the stage that
-        // reads the edge instead, so the stream is not relayed through this command.
-        if let Some(handoff) = &handoff
-            && direction != SuspensionDirection::In
-            && let ResumeDestination::Descriptor(edge) = &destination
-            && *edge == handoff.edge
-        {
-            let Ok(stdin) = nix::unistd::dup(shell_end.as_fd()) else {
-                continue;
-            };
-            parser.record_stage_handoff(handoff.job, handoff.stage, stdin);
-            continue;
-        }
-        if make_fd_nonblocking(shell_end.as_raw_fd()).is_err() {
-            continue;
-        }
         // The command's standard input feeds the recorded standard input and every duplex
         // endpoint; a recorded input above 2 is fed from the command's same descriptor.
         let (source, fed_from_stdin) = match direction {
@@ -337,36 +339,81 @@ fn descriptor_operation(
             direction,
             SuspensionDirection::Out | SuspensionDirection::InOut
         );
+        entries.push(RecordedEntry {
+            direction,
+            shell_end,
+            destination,
+            source,
+            fed_from_stdin,
+            input_open,
+            output_open,
+        });
+    }
+
+    // A hand-off gives the next stage one recorded descriptor, so a pipeline edge that several
+    // recorded outputs feed keeps the relay: the edge carries every one of them. A duplex endpoint
+    // also feeds its recorded output to the edge, but its input direction still needs feeding, so
+    // only a recorded output is handed.
+    let handoff_position = handoff.as_ref().and_then(|handoff| {
+        let mut feeds_edge = entries.iter().enumerate().filter(|(_, entry)| {
+            entry.direction != SuspensionDirection::In
+                && matches!(&entry.destination, ResumeDestination::Descriptor(edge) if *edge == handoff.edge)
+        });
+        let first = feeds_edge.next();
+        if feeds_edge.next().is_some() {
+            return None;
+        }
+        let (position, entry) = first?;
+        (entry.direction == SuspensionDirection::Out).then_some(position)
+    });
+
+    let mut endpoints = Vec::with_capacity(entries.len());
+    let mut feeds_stdin = false;
+    for (position, entry) in entries.into_iter().enumerate() {
+        if Some(position) == handoff_position {
+            let handoff = handoff
+                .as_ref()
+                .expect("a hand-off position names a hand-off");
+            let Ok(stdin) = nix::unistd::dup(entry.shell_end.as_fd()) else {
+                continue;
+            };
+            parser.record_stage_handoff(handoff.job, handoff.stage, stdin);
+            continue;
+        }
+        if make_fd_nonblocking(entry.shell_end.as_raw_fd()).is_err() {
+            continue;
+        }
         // A duplex endpoint the command has no input for is half-closed at once: the suspended
         // evaluation reads its end of file.
-        if direction == SuspensionDirection::InOut && !input_open {
-            half_close(&shell_end);
+        if entry.direction == SuspensionDirection::InOut && !entry.input_open {
+            half_close(&entry.shell_end);
         }
-        let shell_end_fd = shell_end.as_raw_fd();
-        let input = match (input_open, fed_from_stdin) {
+        let shell_end_fd = entry.shell_end.as_raw_fd();
+        let input = match (entry.input_open, entry.fed_from_stdin) {
             (false, _) => None,
             // A fed input takes the chunk the command's standard input produces.
             (true, true) => None,
-            (true, false) => source.map(|source| {
+            (true, false) => entry.source.map(|source| {
                 ByteTransfer::descriptor(source, TransferSink::Descriptor(shell_end_fd))
             }),
         };
-        let output = output_open
-            .then(|| ByteTransfer::descriptor(shell_end_fd, transfer_sink(&destination)));
+        let output = entry
+            .output_open
+            .then(|| ByteTransfer::descriptor(shell_end_fd, transfer_sink(&entry.destination)));
         // An input the command has no source for is closed, so the suspended evaluation reads end
         // of file.
-        let shell_end = (input_open || output_open).then_some(shell_end);
-        if fed_from_stdin {
+        let shell_end = (entry.input_open || entry.output_open).then_some(entry.shell_end);
+        if entry.fed_from_stdin {
             feeds_stdin = true;
         }
         endpoints.push(ResumeEndpoint {
             shell_end,
-            direction,
+            direction: entry.direction,
             output,
             input,
-            stdin_fed: fed_from_stdin,
-            output_open,
-            input_open,
+            stdin_fed: entry.fed_from_stdin,
+            output_open: entry.output_open,
+            input_open: entry.input_open,
         });
     }
     let stdin = if feeds_stdin {
@@ -517,12 +564,20 @@ fn step_endpoint(endpoint: &mut ResumeEndpoint) -> (bool, bool, Option<TransferW
             TransferStep::Complete => {
                 endpoint.output = None;
                 endpoint.output_open = false;
+                if endpoint.direction == SuspensionDirection::Out {
+                    // The recorded stream has no reader left, so its shell end closes and the
+                    // producer observes the closed pipe.
+                    endpoint.shell_end = None;
+                }
                 progressed = true;
             }
             TransferStep::Wait(blocked) => wait = Some(blocked),
             TransferStep::Failed(failure) => {
                 endpoint.output = None;
                 endpoint.output_open = false;
+                if endpoint.direction == SuspensionDirection::Out {
+                    endpoint.shell_end = None;
+                }
                 refused |= matches!(failure, TransferFailure::Refused);
                 progressed = true;
             }
