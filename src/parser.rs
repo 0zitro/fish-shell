@@ -15,7 +15,7 @@ use crate::{
     fds::{BEST_O_SEARCH, open_dir},
     flog, flogf, function,
     io::IoChain,
-    job_group::{JobId, MaybeJobId},
+    job_group::MaybeJobId,
     operation_context::{EXPANSION_LIMIT_DEFAULT, OperationContext},
     parse_constants::{
         FISH_MAX_EVAL_DEPTH, FISH_MAX_STACK_DEPTH, ParseError, ParseErrorList, ParseTreeFlags,
@@ -38,7 +38,7 @@ use crate::{
     task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
     wait_handle::{TaskJobCompletion, WaitHandleStore},
-    wutil::{fish_wcstoi, perror_nix},
+    wutil::perror_nix,
 };
 use assert_matches::assert_matches;
 use fish_common::{
@@ -390,28 +390,6 @@ pub enum CancelBehavior {
     Return,
     /// Clear the signal
     Clear,
-}
-
-/// The object a job-control operand names: a job table entry or a suspension.
-pub(crate) enum JobControlTarget {
-    /// The job a `%N` spec names.
-    Job(Rc<Job>),
-    /// The suspension a `^H` handle denotes.
-    Suspension(Arc<SuspensionRecord>),
-}
-
-/// The result of resolving a word as a job-control operand.
-pub(crate) enum JobControlResolution {
-    /// The word names a job or a suspension.
-    Target(JobControlTarget),
-    /// The handle's suspension was already consumed.
-    Consumed,
-    /// No suspension in this shell has the handle.
-    UnknownHandle,
-    /// The job spec names no job.
-    UnknownJob,
-    /// The word is neither a suspension handle nor a job spec.
-    NotJobControl,
 }
 
 pub struct Parser {
@@ -1205,29 +1183,6 @@ impl Parser {
         }
     }
 
-    /// Resolve a word a job-control verb reads as a suspension handle or a job spec.
-    ///
-    /// The verbs share this lookup because a handle and a job spec name the same kind of target
-    /// for `fg`, `bg`, `kill` and `disown`, while only the kernel can resolve the handle.
-    pub(crate) fn resolve_job_control_operand(&self, word: &wstr) -> JobControlResolution {
-        if let Some(handle) = SuspensionHandle::parse(word) {
-            return match self.find_suspension(handle) {
-                SuspensionResolution::Available(record) => {
-                    JobControlResolution::Target(JobControlTarget::Suspension(record))
-                }
-                SuspensionResolution::Consumed => JobControlResolution::Consumed,
-                SuspensionResolution::Unknown => JobControlResolution::UnknownHandle,
-            };
-        }
-        if word.char_at(0) == '%' {
-            return match self.job_from_job_spec(word) {
-                Some(job) => JobControlResolution::Target(JobControlTarget::Job(job)),
-                None => JobControlResolution::UnknownJob,
-            };
-        }
-        JobControlResolution::NotJobControl
-    }
-
     /// Return the job entry a suspension names, whether or not the entry still has a live stage.
     pub(crate) fn job_of_suspension(&self, record: &SuspensionRecord) -> Option<Rc<Job>> {
         record.job().and_then(|job| self.job_with_internal_id(job))
@@ -1266,12 +1221,6 @@ impl Parser {
     pub(crate) fn forget_job_suspensions(&mut self, job: InternalJobId) {
         self.suspensions
             .retain(|_, record| record.job() != Some(job));
-    }
-
-    /// Return the job the job spec `%N` names, or `None` when the spec denotes no job.
-    pub(crate) fn job_from_job_spec(&self, spec: &wstr) -> Option<Rc<Job>> {
-        let job_id = job_id_from_spec(spec)?;
-        self.job_with_id(job_id)
     }
 
     /// Record that the current task suspends its evaluation once its current stage completes.
@@ -2551,20 +2500,6 @@ fn user_presentable_path(path: &wstr, vars: &dyn Environment) -> WString {
     replace_home_directory_with_tilde(path, vars)
 }
 
-/// Return the job identifier the job spec `%N` names.
-///
-/// `%0` names no job, which is the last job used, and a word that is not a job spec names none.
-pub(crate) fn job_id_from_spec(spec: &wstr) -> Option<MaybeJobId> {
-    let digits = spec.strip_prefix('%')?;
-    let job_id = fish_wcstoi(digits).ok()?;
-    if job_id == 0 {
-        return Some(JobId::NONE);
-    }
-    let job_id = u32::try_from(job_id).ok()?;
-    let job_id = NonZeroU32::try_from(job_id).ok()?;
-    Some(MaybeJobId(Some(JobId::new(job_id))))
-}
-
 /// Print profiling information to the specified stream.
 fn print_profile(items: &[ProfileItem], out: &mut File) {
     let col_width = 10;
@@ -2765,7 +2700,7 @@ mod tests {
         },
         parse_util::{detect_errors_in_argument, detect_parse_errors},
         prelude::*,
-        proc::InternalJobId,
+        proc::{InternalJobId, SuspensionHandle},
         reader::{fake_scoped_reader, reader_reset_interrupted},
         signal::{signal_clear_cancel, signal_reset_handlers, signal_set_handlers},
         task::{TaskLifecycle, WaitCondition, WaitReason},
@@ -2956,9 +2891,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_handle_resolution_reports_the_suspension_state() {
-        use fish_widestring::ToWString as _;
-
+    fn test_suspension_resolution_reports_the_suspension_state() {
         test_init();
         let mut parser = TestParser::new();
         let mut job = build_job(&mut parser, &[StageState::RunningProcess]);
@@ -2970,27 +2903,14 @@ mod tests {
         ));
         parser.job_add(Rc::clone(&job));
 
-        // A spec that names no job is resolved as an unknown job, not as a handle.
-        assert!(matches!(
-            parser.resolve_job_control_operand(L!("%999999")),
-            crate::parser::JobControlResolution::UnknownJob
-        ));
-        assert!(matches!(
-            parser.resolve_job_control_operand(L!("word")),
-            crate::parser::JobControlResolution::NotJobControl
-        ));
-
         let available = std::sync::Arc::new(crate::proc::SuspensionRecord::new(
             crate::proc::SuspensionForm::Task,
         ));
         available.record_job(job.internal_job_id);
         let handle = parser.add_suspension(std::sync::Arc::clone(&available));
-        let word = handle.to_wstring();
         assert!(matches!(
-            parser.resolve_job_control_operand(&word),
-            crate::parser::JobControlResolution::Target(
-                crate::parser::JobControlTarget::Suspension(_)
-            )
+            parser.find_suspension(handle),
+            crate::proc::SuspensionResolution::Available(_)
         ));
         assert!(parser.live_job_of_suspension(&available).is_some());
 
@@ -3000,10 +2920,8 @@ mod tests {
         ));
         let orphan_handle = parser.add_suspension(std::sync::Arc::clone(&orphan));
         assert!(matches!(
-            parser.resolve_job_control_operand(&orphan_handle.to_wstring()),
-            crate::parser::JobControlResolution::Target(
-                crate::parser::JobControlTarget::Suspension(_)
-            )
+            parser.find_suspension(orphan_handle),
+            crate::proc::SuspensionResolution::Available(_)
         ));
         assert!(parser.live_job_of_suspension(&orphan).is_none());
 
@@ -3014,27 +2932,28 @@ mod tests {
         ));
         drop(available);
         assert!(matches!(
-            parser.resolve_job_control_operand(&word),
-            crate::parser::JobControlResolution::Consumed
+            parser.find_suspension(handle),
+            crate::proc::SuspensionResolution::Consumed
         ));
 
         // A handle that was never allocated is unknown, even after a record was removed.
         let unknown = L!("^18446744073709551615");
+        let unknown = SuspensionHandle::parse(unknown).expect("the word is a handle");
         assert!(matches!(
-            parser.resolve_job_control_operand(unknown),
-            crate::parser::JobControlResolution::UnknownHandle
+            parser.find_suspension(unknown),
+            crate::proc::SuspensionResolution::Unknown
         ));
         assert!(parser.forget_suspension(handle).is_some());
         assert!(matches!(
-            parser.resolve_job_control_operand(&word),
-            crate::parser::JobControlResolution::UnknownHandle
+            parser.find_suspension(handle),
+            crate::proc::SuspensionResolution::Unknown
         ));
         assert!(parser.forget_suspension(orphan_handle).is_some());
     }
 
     #[test]
     #[serial]
-    fn test_job_spec_names_only_the_group_root() {
+    fn test_job_with_id_names_only_the_group_root() {
         test_init();
         let mut parser = TestParser::new();
 
@@ -3048,11 +2967,6 @@ mod tests {
             job.flags_mut().is_group_root = true;
             job.group.as_ref().expect("the root has a group").clone()
         };
-        let spec = {
-            let mut spec = WString::from(L!("%"));
-            spec.push_utfstr(&root.group().job_id.to_wstring());
-            spec
-        };
 
         // A nested job shares its group's user-visible id, but the id names the group root.
         let mut nested = build_job(&mut parser, &[StageState::RunningProcess]);
@@ -3060,12 +2974,12 @@ mod tests {
             .expect("the built job is unshared")
             .group = Some(group);
         parser.job_add(Rc::clone(&nested));
-        assert!(parser.job_from_job_spec(&spec).is_none());
+        assert!(parser.job_with_id(nested.job_id()).is_none());
 
         parser.job_add(Rc::clone(&root));
         assert_eq!(
             parser
-                .job_from_job_spec(&spec)
+                .job_with_id(nested.job_id())
                 .map(|job| job.internal_job_id),
             Some(root.internal_job_id)
         );

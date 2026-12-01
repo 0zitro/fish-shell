@@ -52,7 +52,7 @@ echo "second_emit=[$second_emit]"
 
 # Waiting on the calling task's own job is refused rather than blocked.
 begin
-    builtin wait %1
+    wait %1
     echo task-done
 end &
 /bin/sleep 0.2

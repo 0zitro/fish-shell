@@ -82,7 +82,7 @@ set -l kill_job (task_job_spec)
 set -l kill_handle (cat $handle_file)
 kill -TERM $kill_handle
 echo kill_status=$status
-builtin wait %$kill_job
+wait %$kill_job
 echo kill_wait=$status
 # CHECK: kill_first
 # CHECK: kill_status=0

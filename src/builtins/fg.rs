@@ -14,8 +14,7 @@ use nix::sys::termios::{self, tcsetattr};
 use std::rc::Rc;
 
 use super::prelude::*;
-use crate::parser::{JobControlResolution, JobControlTarget};
-use crate::proc::Job;
+use crate::proc::{Job, SuspensionHandle, SuspensionResolution};
 
 /// Return the job `operand` names when it can be brought to the foreground.
 fn foreground_job(
@@ -87,18 +86,18 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         // Specifying more than one job to put to the foreground is a syntax error, we still
         // try to locate the job $argv[1], since we need to determine which error message to
         // emit (ambiguous job specification vs malformed job ID).
-        let mut found_job = false;
-        match parser.resolve_job_control_operand(argv[optind]) {
-            JobControlResolution::Target(_) => found_job = true,
-            JobControlResolution::NotJobControl => {
-                if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
-                    found_job = parser.job_get_from_pid(pid).is_some();
+        let found_job = if let Some(handle) = SuspensionHandle::parse(argv[optind]) {
+            match parser.find_suspension(handle) {
+                SuspensionResolution::Available(record) => {
+                    parser.job_of_suspension(&record).is_some()
                 }
+                SuspensionResolution::Consumed | SuspensionResolution::Unknown => false,
             }
-            JobControlResolution::Consumed
-            | JobControlResolution::UnknownHandle
-            | JobControlResolution::UnknownJob => (),
-        }
+        } else if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
+            parser.job_get_from_pid(pid).is_some()
+        } else {
+            false
+        };
 
         let err = if found_job {
             err_str!("Ambiguous job")
@@ -111,52 +110,42 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         job = None;
     } else {
         let operand = argv[optind];
-        match parser.resolve_job_control_operand(operand) {
-            JobControlResolution::Target(JobControlTarget::Job(selected)) => {
-                let (selected_pos, selected_job) =
-                    foreground_job(parser, streams, cmd, operand, selected);
-                job_pos = selected_pos;
-                job = selected_job;
-            }
-            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
-                match parser.live_job_of_suspension(&record) {
-                    Some(selected) => {
-                        let (selected_pos, selected_job) =
-                            foreground_job(parser, streams, cmd, operand, selected);
-                        job_pos = selected_pos;
-                        job = selected_job;
-                    }
-                    None => {
-                        err_fmt!("No live target for %s", operand)
-                            .cmd(cmd)
-                            .finish(streams);
-                        job_pos = None;
-                        job = None;
+        if let Some(handle) = SuspensionHandle::parse(operand) {
+            match parser.find_suspension(handle) {
+                SuspensionResolution::Available(record) => {
+                    match parser.live_job_of_suspension(&record) {
+                        Some(selected) => {
+                            let (selected_pos, selected_job) =
+                                foreground_job(parser, streams, cmd, operand, selected);
+                            job_pos = selected_pos;
+                            job = selected_job;
+                        }
+                        None => {
+                            err_fmt!("No live target for %s", operand)
+                                .cmd(cmd)
+                                .finish(streams);
+                            job_pos = None;
+                            job = None;
+                        }
                     }
                 }
+                SuspensionResolution::Consumed => {
+                    err_fmt!("Suspension %s is consumed", operand)
+                        .cmd(cmd)
+                        .finish(streams);
+                    job_pos = None;
+                    job = None;
+                }
+                SuspensionResolution::Unknown => {
+                    err_fmt!("%s denotes no suspension", operand)
+                        .cmd(cmd)
+                        .finish(streams);
+                    job_pos = None;
+                    job = None;
+                }
             }
-            JobControlResolution::Consumed => {
-                err_fmt!("Suspension %s is consumed", operand)
-                    .cmd(cmd)
-                    .finish(streams);
-                job_pos = None;
-                job = None;
-            }
-            JobControlResolution::UnknownHandle => {
-                err_fmt!("%s denotes no suspension", operand)
-                    .cmd(cmd)
-                    .finish(streams);
-                job_pos = None;
-                job = None;
-            }
-            JobControlResolution::UnknownJob => {
-                err_fmt!("No suitable job: %s", operand)
-                    .cmd(cmd)
-                    .finish(streams);
-                job_pos = None;
-                job = None;
-            }
-            JobControlResolution::NotJobControl => match parse_pid(streams, cmd, argv[optind]) {
+        } else {
+            match parse_pid(streams, cmd, operand) {
                 Ok(pid) => {
                     let j = parser.job_get_with_index_from_pid(pid);
                     if j.as_ref()
@@ -188,7 +177,7 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
                     job = None;
                     builtin_print_error_trailer(parser, streams.err, cmd);
                 }
-            },
+            }
         }
     }
 

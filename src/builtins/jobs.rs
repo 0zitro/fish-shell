@@ -26,6 +26,20 @@ enum JobsPrintMode {
     PrintNothing, // print nothing (exit status only)
 }
 
+/// Return the job identifier the job spec `%N` names.
+///
+/// `%0` names no job, which is the last job used, and a word that is not a job spec names none.
+fn job_id_from_spec(spec: &wstr) -> Option<MaybeJobId> {
+    let digits = spec.strip_prefix('%')?;
+    let job_id = fish_wcstoi(digits).ok()?;
+    if job_id == 0 {
+        return Some(JobId::NONE);
+    }
+    let job_id = u32::try_from(job_id).ok()?;
+    let job_id = NonZeroU32::try_from(job_id).ok()?;
+    Some(MaybeJobId(Some(JobId::new(job_id))))
+}
+
 /// Calculates the cpu usage (as a fraction of 1) of the specified job.
 /// This may exceed 1 if there are multiple CPUs!
 fn cpu_use(j: &Job) -> f64 {
@@ -219,32 +233,20 @@ pub fn jobs(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
 
     if w.wopt_index < argc {
         for arg in &w.argv[w.wopt_index..] {
-            let j;
-            if arg.char_at(0) == '%' {
-                match fish_wcstoi(&arg[1..]).ok().filter(|&job_id| job_id >= 0) {
-                    None => {
-                        err_fmt!("'%s' is not a valid job ID", arg)
-                            .cmd(cmd)
-                            .finish(streams);
-                        return Err(STATUS_INVALID_ARGS);
-                    }
-                    Some(job_id) => {
-                        let job_id = if job_id == 0 {
-                            JobId::NONE
-                        } else {
-                            let job_id = u32::try_from(job_id).unwrap();
-                            let job_id = NonZeroU32::try_from(job_id).unwrap();
-                            MaybeJobId(Some(JobId::new(job_id)))
-                        };
-                        j = parser.job_with_id(job_id);
-                    }
-                }
+            let job = if arg.char_at(0) == '%' {
+                let Some(job_id) = job_id_from_spec(arg) else {
+                    err_fmt!("'%s' is not a valid job ID", arg)
+                        .cmd(cmd)
+                        .finish(streams);
+                    return Err(STATUS_INVALID_ARGS);
+                };
+                parser.job_with_id(job_id)
             } else {
                 let pid = parse_pid(streams, cmd, arg)?;
-                j = parser.job_get_from_pid(pid);
-            }
+                parser.job_get_from_pid(pid)
+            };
 
-            if let Some(j) = j.filter(|j| !j.is_completed() && j.is_constructed()) {
+            if let Some(j) = job.filter(|j| !j.is_completed() && j.is_constructed()) {
                 builtin_jobs_print(parser, &j, mode, false, streams);
                 found = true;
             } else {

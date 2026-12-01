@@ -9,8 +9,9 @@
 use super::prelude::*;
 use crate::err_fmt;
 use crate::exec::StageOperation;
-use crate::parser::{JobControlResolution, JobControlTarget, job_id_from_spec};
-use crate::proc::{InternalJobId, Job, Pid, SuspensionHandle, proc_clean_jobs};
+use crate::proc::{
+    InternalJobId, Job, Pid, SuspensionHandle, SuspensionResolution, proc_clean_jobs,
+};
 use crate::wait_handle::WaitHandleRef;
 use crate::wait_operation::{TaskWaitOperation, WaitEmit, WaitObservation};
 use std::rc::Rc;
@@ -100,62 +101,34 @@ fn operand_observation(
     cmd: &wstr,
     item: &wstr,
 ) -> Result<Option<WaitObservation>, ErrorCode> {
-    if let Some(handle) = SuspensionHandle::parse(item) {
-        return match parser.resolve_job_control_operand(item) {
-            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
-                if let Some(job) = parser.job_of_suspension(&record)
-                    && parser.job_contains_calling_task(&job)
-                {
-                    err_fmt!("%s: the calling task's own job", item)
-                        .cmd(cmd)
-                        .finish(streams);
-                    return Err(STATUS_INVALID_ARGS);
-                }
-                Ok(Some(WaitObservation::Suspension { handle, record }))
-            }
-            JobControlResolution::Consumed => {
-                err_fmt!("%s: the suspension is consumed", item)
-                    .cmd(cmd)
-                    .finish(streams);
-                Err(STATUS_CMD_ERROR)
-            }
-            JobControlResolution::UnknownHandle => {
-                err_fmt!("%s denotes no suspension", item)
-                    .cmd(cmd)
-                    .finish(streams);
-                Err(STATUS_INVALID_ARGS)
-            }
-            _ => unreachable!("a suspension handle is not a job spec"),
-        };
-    }
-    if item.char_at(0) == '%' {
-        if let Some(job) = parser.job_from_job_spec(item) {
-            if parser.job_contains_calling_task(&job) {
+    let Some(handle) = SuspensionHandle::parse(item) else {
+        return Ok(None);
+    };
+    match parser.find_suspension(handle) {
+        SuspensionResolution::Available(record) => {
+            if let Some(job) = parser.job_of_suspension(&record)
+                && parser.job_contains_calling_task(&job)
+            {
                 err_fmt!("%s: the calling task's own job", item)
                     .cmd(cmd)
                     .finish(streams);
                 return Err(STATUS_INVALID_ARGS);
             }
-            return Ok(Some(WaitObservation::Job(job)));
+            Ok(Some(WaitObservation::Suspension { handle, record }))
         }
-        let completion = job_id_from_spec(item).and_then(|job_id| {
-            parser
-                .task_job_completions()
-                .iter()
-                .find(|completion| completion.job_id == job_id)
-                .copied()
-        });
-        return match completion {
-            Some(completion) => Ok(Some(WaitObservation::JobCompletion(completion))),
-            None => {
-                err_fmt!("No suitable job: %s", item)
-                    .cmd(cmd)
-                    .finish(streams);
-                Err(STATUS_INVALID_ARGS)
-            }
-        };
+        SuspensionResolution::Consumed => {
+            err_fmt!("%s: the suspension is consumed", item)
+                .cmd(cmd)
+                .finish(streams);
+            Err(STATUS_CMD_ERROR)
+        }
+        SuspensionResolution::Unknown => {
+            err_fmt!("%s denotes no suspension", item)
+                .cmd(cmd)
+                .finish(streams);
+            Err(STATUS_INVALID_ARGS)
+        }
     }
-    Ok(None)
 }
 
 pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {

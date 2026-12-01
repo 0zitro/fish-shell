@@ -2,13 +2,12 @@
 //!
 //! The command form follows util-linux `kill(1)`: signals are named or numbered,
 //! `-l` and `-L` inspect the signal namespace, and every target is signalled
-//! independently. Fish job specifications are accepted in addition to the
-//! process identifiers the system `kill(2)` accepts.
+//! independently. Fish suspension handles are accepted in addition to the
+//! process identifiers and names the system `kill(2)` accepts.
 
 use super::prelude::*;
 use crate::err_fmt;
-use crate::parser::{JobControlResolution, JobControlTarget};
-use crate::proc::Job;
+use crate::proc::{Job, SuspensionHandle, SuspensionResolution};
 use crate::signal::RawSignal;
 use libc::c_int;
 use nix::sys::signal::Signal;
@@ -887,39 +886,35 @@ fn signal_argument_and_targets(
 
     let mut run = KillRun::default();
     for argument in &argv[index..] {
-        let operand = match parser.resolve_job_control_operand(argument) {
-            JobControlResolution::Target(JobControlTarget::Job(job)) => KillOperand::Job(job),
-            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
-                match parser.live_job_of_suspension(&record) {
-                    Some(job) => KillOperand::Job(job),
-                    None if do_pid => KillOperand::Skip,
-                    None => {
-                        err_fmt!("No live target for %s", argument).finish(streams);
-                        run.attempted += 1;
-                        run.failed += 1;
-                        KillOperand::Skip
+        let operand = if let Some(handle) = SuspensionHandle::parse(argument) {
+            match parser.find_suspension(handle) {
+                SuspensionResolution::Available(record) => {
+                    match parser.live_job_of_suspension(&record) {
+                        Some(job) => KillOperand::Job(job),
+                        None if do_pid => KillOperand::Skip,
+                        None => {
+                            err_fmt!("No live target for %s", argument).finish(streams);
+                            run.attempted += 1;
+                            run.failed += 1;
+                            KillOperand::Skip
+                        }
                     }
                 }
+                SuspensionResolution::Consumed => {
+                    err_fmt!("Suspension %s is consumed", argument).finish(streams);
+                    run.attempted += 1;
+                    run.failed += 1;
+                    KillOperand::Skip
+                }
+                SuspensionResolution::Unknown => {
+                    err_fmt!("%s denotes no suspension", argument).finish(streams);
+                    run.attempted += 1;
+                    run.failed += 1;
+                    KillOperand::Skip
+                }
             }
-            JobControlResolution::Consumed => {
-                err_fmt!("Suspension %s is consumed", argument).finish(streams);
-                run.attempted += 1;
-                run.failed += 1;
-                KillOperand::Skip
-            }
-            JobControlResolution::UnknownHandle => {
-                err_fmt!("%s denotes no suspension", argument).finish(streams);
-                run.attempted += 1;
-                run.failed += 1;
-                KillOperand::Skip
-            }
-            JobControlResolution::UnknownJob => {
-                err_fmt!("No suitable job: %s", argument).finish(streams);
-                run.attempted += 1;
-                run.failed += 1;
-                KillOperand::Skip
-            }
-            JobControlResolution::NotJobControl => KillOperand::Pid(argument),
+        } else {
+            KillOperand::Pid(argument)
         };
         let argument = match operand {
             KillOperand::Skip => continue,

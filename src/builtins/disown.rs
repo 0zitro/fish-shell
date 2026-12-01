@@ -4,8 +4,7 @@ use super::prelude::*;
 use crate::builtins::Error;
 use crate::builtins::HelpOnlyCmdOpts;
 use crate::io::IoStreams;
-use crate::parser::{JobControlResolution, JobControlTarget, Parser};
-use crate::proc::{Job, SuspensionHandle, add_disowned_job};
+use crate::proc::{Job, SuspensionHandle, SuspensionResolution, add_disowned_job};
 use crate::{err_fmt, err_str};
 use fish_widestring::wstr;
 use nix::sys::signal::{Signal, killpg};
@@ -85,50 +84,41 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         let mut jobs: Vec<Rc<Job>> = Vec::new();
         let mut handles: Vec<SuspensionHandle> = Vec::new();
         for arg in &args[opts.optind..] {
-            match parser.resolve_job_control_operand(arg) {
-                JobControlResolution::Target(JobControlTarget::Job(job)) => jobs.push(job),
-                JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
-                    if let Some(job) = parser.job_of_suspension(&record) {
-                        jobs.push(job);
+            if let Some(handle) = SuspensionHandle::parse(arg) {
+                match parser.find_suspension(handle) {
+                    SuspensionResolution::Available(record) => {
+                        if let Some(job) = parser.job_of_suspension(&record) {
+                            jobs.push(job);
+                        }
+                        handles.push(handle);
                     }
-                    handles.push(
-                        SuspensionHandle::parse(arg)
-                            .expect("a suspension operand parses as a handle"),
-                    );
+                    SuspensionResolution::Consumed => {
+                        err_fmt!("Suspension %s is consumed", arg)
+                            .cmd(cmd)
+                            .finish(streams);
+                        retval = Err(STATUS_CMD_ERROR);
+                    }
+                    SuspensionResolution::Unknown => {
+                        err_fmt!("%s denotes no suspension", arg)
+                            .cmd(cmd)
+                            .finish(streams);
+                        retval = Err(STATUS_CMD_ERROR);
+                    }
                 }
-                JobControlResolution::Consumed => {
-                    err_fmt!("Suspension %s is consumed", arg)
-                        .cmd(cmd)
-                        .finish(streams);
-                    retval = Err(STATUS_CMD_ERROR);
-                }
-                JobControlResolution::UnknownHandle => {
-                    err_fmt!("%s denotes no suspension", arg)
-                        .cmd(cmd)
-                        .finish(streams);
-                    retval = Err(STATUS_CMD_ERROR);
-                }
-                JobControlResolution::UnknownJob => {
-                    err_fmt!("No suitable job: %s", arg)
-                        .cmd(cmd)
-                        .finish(streams);
-                    retval = Err(STATUS_CMD_ERROR);
-                }
-                JobControlResolution::NotJobControl => {
-                    let pid = match parse_pid(streams, cmd, arg) {
-                        Ok(pid) => pid,
-                        Err(code) => {
-                            retval = Err(code);
-                            continue;
-                        }
-                    };
-                    match parser.job_get_from_pid(pid) {
-                        Some(job) => jobs.push(job),
-                        None => {
-                            err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
-                                .cmd(cmd)
-                                .finish(streams);
-                        }
+            } else {
+                let pid = match parse_pid(streams, cmd, arg) {
+                    Ok(pid) => pid,
+                    Err(code) => {
+                        retval = Err(code);
+                        continue;
+                    }
+                };
+                match parser.job_get_from_pid(pid) {
+                    Some(job) => jobs.push(job),
+                    None => {
+                        err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
+                            .cmd(cmd)
+                            .finish(streams);
                     }
                 }
             }

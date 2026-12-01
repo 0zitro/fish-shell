@@ -131,7 +131,7 @@ begin
 end &
 sleep 0.3
 set -l status_job (task_job_spec)
-builtin wait %$status_job
+wait %$status_job
 echo wait_point=$status
 set -l status_handle (cat $handle_file)
 resume $status_handle
@@ -285,7 +285,7 @@ end &
 sleep 0.1
 set -l term_job (task_job_spec)
 kill -TERM %$term_job
-builtin wait %$term_job
+wait %$term_job
 echo terminated=$status
 # CHECK: terminated=143
 

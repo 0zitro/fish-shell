@@ -52,9 +52,9 @@ string match -q '*suspended*' -- $mixed_listing
 echo mixed_suspended=$status
 wait %$mixed_spec
 echo mixed_wait=$status
-builtin kill -CONT %$mixed_spec 2>/dev/null
-builtin kill -TERM %$mixed_spec 2>/dev/null
-builtin wait %$mixed_spec 2>/dev/null
+kill -CONT %$mixed_spec 2>/dev/null
+kill -TERM %$mixed_spec 2>/dev/null
+wait %$mixed_spec 2>/dev/null
 # CHECK: mixed_suspended=0
 # CHECK: mixed_wait=2
 
@@ -69,8 +69,8 @@ set -l partial_spec (race_job_spec)
 set -l partial_listing (builtin jobs)
 string match -q '*suspended*' -- $partial_listing
 echo partial_suspended=$status
-builtin kill -TERM %$partial_spec 2>/dev/null
-builtin wait %$partial_spec 2>/dev/null
+kill -TERM %$partial_spec 2>/dev/null
+wait %$partial_spec 2>/dev/null
 # CHECK: partial_suspended=1
 
 # A task job that is only blocked, not suspended, is not reported as suspended; wait -n returns
@@ -98,7 +98,7 @@ for i in (seq 5)
     end &
     set -l spec (race_job_spec)
     kill -TERM %$spec
-    builtin wait %$spec
+    wait %$spec
     set -l waited $status
     jobs -q
     set -l present $status

@@ -42,7 +42,7 @@ wait
 echo stop_bare_wait=$status
 kill -CONT $stop_handle
 echo cont_status=$status
-builtin wait %$stop_job
+wait %$stop_job
 echo stop_waited=$status
 # CHECK: stop_first
 # CHECK: stop_status=0
@@ -69,7 +69,7 @@ for n in 1 2 3
     echo cycle_bg$n=$status
     sleep 0.2
 end
-builtin wait %$cycle_job
+wait %$cycle_job
 echo cycle_wait=$status
 # CHECK: cycle1
 # CHECK: cycle_bg1=0
@@ -116,9 +116,9 @@ set -l child_pids (builtin jobs -p)
 set -l child $child_pids[1]
 string match -qr '^[0-9]+$' -- $child
 echo term_child_found=$status
-builtin kill -TERM %$term_job
+kill -TERM %$term_job
 echo term_signal=$status
-builtin wait %$term_job
+wait %$term_job
 echo term_wait=$status
 command kill -0 $child 2>/dev/null
 echo term_child_reaped=$status
@@ -139,8 +139,8 @@ begin
 end &
 command sh -c 'read ready < '$child_ready
 set -l outer_job (job_spec_of 'command sleep 5')
-builtin kill -TERM %$outer_job
-builtin wait %$outer_job
+kill -TERM %$outer_job
+wait %$outer_job
 echo closure_parent=$status
 wait
 echo closure_wait=$status
@@ -164,8 +164,8 @@ begin
 end &
 command sh -c 'read ready < '$finished_ready
 set -l finished_outer (job_spec_of 'command sleep 5')
-builtin kill -TERM %$finished_outer
-builtin wait %$finished_outer
+kill -TERM %$finished_outer
+wait %$finished_outer
 echo closure_finished_parent=$status
 wait
 echo closure_finished_wait=$status
@@ -185,9 +185,9 @@ begin
 end &
 set -l stubborn_root (job_spec_of 'end &')
 command sh -c 'read ready < '$stubborn_ready
-builtin kill -TERM %$stubborn_root
+kill -TERM %$stubborn_root
 echo root_terminated=$status
-builtin wait %$stubborn_root
+wait %$stubborn_root
 echo root_completion=$status
 set -l stubborn_pids (builtin jobs -p)
 command kill -0 $stubborn_pids[1]
@@ -215,13 +215,13 @@ begin
 end &
 command sh -c 'read ready < '$stop_ready
 set -l stop_outer_job (job_spec_of 'command sleep 5')
-builtin kill -STOP %$stop_outer_job
+kill -STOP %$stop_outer_job
 sleep 0.2
 test -e $stop_child_marker
 echo stop_child_running=$status
-builtin kill -CONT %$stop_outer_job
-builtin kill -TERM %$stop_outer_job
-builtin wait %$stop_outer_job
+kill -CONT %$stop_outer_job
+kill -TERM %$stop_outer_job
+wait %$stop_outer_job
 echo stop_child_parent=$status
 wait
 echo stop_child_wait=$status
@@ -272,8 +272,8 @@ string match -q '*suspended*' -- $mixed_listing
 echo mixed_stopped=$status
 wait -n
 echo mixed_wait=$status
-builtin kill -CONT %$mixed_job
-builtin kill -TERM %$mixed_job
+kill -CONT %$mixed_job
+kill -TERM %$mixed_job
 sleep 0.1
 builtin jobs -q
 echo mixed_gone=$status

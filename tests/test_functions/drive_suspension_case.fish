@@ -17,7 +17,7 @@ function drive_suspension_case -a name case_function expected_points
     set -l points 0
     set -l status_of_job 0
     while test -n "$spec"; and builtin jobs -q %$spec 2>/dev/null
-        builtin wait %$spec 2>/dev/null
+        wait %$spec 2>/dev/null
         set status_of_job $status
         builtin jobs -q %$spec 2>/dev/null
         or break

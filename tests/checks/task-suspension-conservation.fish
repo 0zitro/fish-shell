@@ -47,7 +47,7 @@ function form_task_resume
     set -l spec (job_spec)
     settle_file $form_handle
     resume (cat $form_handle) >/dev/null
-    builtin wait %$spec 2>/dev/null
+    wait %$spec 2>/dev/null
     set -l waited $status
     test $waited = 0; and string match -q resumed (cat $form_trace)
 end
@@ -63,8 +63,8 @@ function form_task_killed
     settle_file $form_handle
     settle_suspended
     or return 1
-    builtin kill -TERM %$spec
-    builtin wait %$spec 2>/dev/null
+    kill -TERM %$spec
+    wait %$spec 2>/dev/null
     set -l waited $status
     test $waited = 143
 end
@@ -89,8 +89,8 @@ function form_task_child_killed
         test (builtin jobs -p %$candidate 2>/dev/null | count) -gt 0
         and set child_spec $candidate
     end
-    builtin kill -TERM %$spec
-    builtin wait %$spec 2>/dev/null
+    kill -TERM %$spec
+    wait %$spec 2>/dev/null
     set -l parent_status $status
     # The child survives as a tracked job; its wait handle is the process identifier, whose recorded
     # status outlives the entry, while a job spec is waitable only while the entry exists, so the
