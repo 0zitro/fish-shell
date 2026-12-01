@@ -16,7 +16,7 @@ use crate::proc::{
     InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle, SuspensionRecord,
     SuspensionResolution,
 };
-use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitReason};
+use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::wutil::perror_nix;
 use fish_widestring::bytes2wcstring;
 use libc::{SHUT_WR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
@@ -104,7 +104,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     match suspension.form {
         SuspensionForm::Task => resume_task(parser, streams, &suspension),
         SuspensionForm::Stream | SuspensionForm::Command => {
-            let handoff = pipeline_handoff(parser, streams, &suspension);
+            let handoff = pipeline_handoff(parser, streams);
             let operation = descriptor_operation(parser, streams, &suspension, handoff);
             parser.set_task_operation(
                 parser.current_task_id(),
@@ -229,18 +229,7 @@ struct PipelineHandoff {
 }
 
 /// Return the pipeline edge a resuming command hands to its next in-place stage, when there is one.
-fn pipeline_handoff(
-    parser: &Parser,
-    streams: &IoStreams,
-    suspension: &SuspensionRecord,
-) -> Option<PipelineHandoff> {
-    // A producing job whose stages are tasks needs the scheduler to run; the consumer's blocking
-    // read holds the evaluating task, so the producer cannot be handed to it.
-    let producer = suspension.job()?;
-    let producing_job = parser.job_with_internal_id(producer)?;
-    if parser.job_has_live_tasks(&producing_job) {
-        return None;
-    }
+fn pipeline_handoff(parser: &Parser, streams: &IoStreams) -> Option<PipelineHandoff> {
     let job_id = parser.current_stage_job()?;
     let job = parser.job_with_internal_id(job_id)?;
     let task_id = parser.current_task_id();
@@ -516,20 +505,28 @@ pub(crate) fn step_resume_operation(
                     .as_ref()
                     .is_some_and(ByteTransfer::has_pending_bytes)
         });
-        let transfers_done = operation
+        let outputs_closed = !operation
             .endpoints
             .iter()
-            .all(|endpoint| !endpoint.output_open && !endpoint.input_open);
+            .any(|endpoint| endpoint.output_open);
+        // A transfer with bytes for a full sink waits for the sink to drain; those bytes are in
+        // flight, not finished, so the operation cannot complete while such a wait stands. A
+        // transfer waiting for its source is dry for now, and a stopped producer makes that the end.
+        let sink_blocked = waits
+            .iter()
+            .any(|wait| wait.readiness == Readiness::Writable);
         let producer_stopped = producer_stopped(parser, operation.job);
         // A stopped producer is one condition for completion, not the completion itself: a stream
-        // suspension's producing job is suspended for as long as its record is being relayed, and a
-        // transfer waiting for a full sink to drain has no pending bytes. The operation completes
-        // when every transfer has reached its end and the producer cannot produce more.
-        let done = transfers_done
-            && !pending
+        // suspension's producing job is suspended for as long as its record is being relayed. A
+        // transfer waiting for a full sink has no pending bytes, so the sink's readiness decides
+        // whether those bytes are still moving. The input direction of a duplex endpoint may still be
+        // open when its producer is gone — nothing reads it any more — so it does not gate
+        // completion.
+        let done = !pending
+            && !sink_blocked
             && match operation.job {
                 Some(_) => producer_stopped,
-                None => true,
+                None => outputs_closed,
             };
         if done {
             return OperationStep::Done(Some(producer_status(parser, operation.job)));
@@ -537,26 +534,44 @@ pub(crate) fn step_resume_operation(
         if progressed {
             continue;
         }
-        return match wait_reason(&waits, operation.job) {
+        // A suspended producer is a condition of the shape, not an event: it makes a job wake
+        // immediate and constant, so it is not part of the wait. A producer that can still end wakes
+        // the operation when it does, even when no descriptor changes.
+        let job_wake = operation.job.filter(|id| {
+            parser
+                .job_with_internal_id(*id)
+                .is_some_and(|job| !parser.job_is_suspended(&job))
+        });
+        return match wait_reason(&waits, job_wake) {
             Some(reason) => OperationStep::Blocked(reason),
             None => OperationStep::Done(Some(producer_status(parser, operation.job))),
         };
     }
 }
 
-/// Return the wait the operation blocks on: the descriptors' readiness and the producing job.
+/// Return the wait the operation blocks on: the descriptors' readiness and, when it can still end,
+/// the producing job.
+///
+/// The job condition makes the wait immediate and constant while that job is suspended, which is a
+/// shape of a stream record rather than an event, so it is only a condition for a producer that can
+/// still complete. The job alone is the wait when no descriptor can change.
 fn wait_reason(waits: &[TransferWait], job: Option<InternalJobId>) -> Option<WaitReason> {
     if waits.is_empty() {
         return job.map(WaitReason::job);
     }
-    let waits = waits
+    let mut conditions: Vec<WaitCondition> = waits
         .iter()
-        .map(|wait| DescriptorWait {
-            fd: wait.fd,
-            readiness: wait.readiness,
+        .map(|wait| {
+            WaitCondition::Descriptor(DescriptorWait {
+                fd: wait.fd,
+                readiness: wait.readiness,
+            })
         })
         .collect();
-    Some(WaitReason::descriptors(waits).with_job(job))
+    if let Some(job) = job {
+        conditions.push(WaitCondition::Job(job));
+    }
+    Some(WaitReason::composed(conditions))
 }
 
 /// Advance one endpoint; return whether it moved bytes, whether a capture refused the output, and

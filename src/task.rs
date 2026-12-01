@@ -549,17 +549,9 @@ impl WaitReason {
         &self.0
     }
 
-    /// Return the wait for the descriptor conditions `waits`.
-    pub(crate) fn descriptors(waits: Vec<DescriptorWait>) -> WaitReason {
-        WaitReason(waits.into_iter().map(WaitCondition::Descriptor).collect())
-    }
-
-    /// Add the job `job` as a condition when it is recorded.
-    pub(crate) fn with_job(mut self, job: Option<InternalJobId>) -> WaitReason {
-        if let Some(job) = job {
-            self.0.push(WaitCondition::Job(job));
-        }
-        self
+    /// Return the wait for the conditions `conditions`.
+    pub(crate) fn composed(conditions: Vec<WaitCondition>) -> WaitReason {
+        WaitReason(conditions)
     }
 }
 
@@ -766,12 +758,12 @@ mod tests {
             fd: 3,
             readiness: Readiness::Readable,
         };
-        let reason = WaitReason::descriptors(vec![
-            descriptor,
-            DescriptorWait {
+        let reason = WaitReason::composed(vec![
+            WaitCondition::Descriptor(descriptor),
+            WaitCondition::Descriptor(DescriptorWait {
                 fd: 5,
                 readiness: Readiness::Writable,
-            },
+            }),
         ]);
         assert_eq!(
             reason.conditions(),
@@ -785,11 +777,6 @@ mod tests {
         );
 
         let job = InternalJobId::default();
-        let with_job = reason.clone().with_job(Some(job));
-        assert_eq!(with_job.conditions().len(), 3);
-        assert_eq!(with_job.conditions()[2], WaitCondition::Job(job));
-        assert_eq!(reason.with_job(None).conditions().len(), 2);
-
         assert_eq!(
             WaitReason::readable(7).conditions(),
             &[WaitCondition::Descriptor(DescriptorWait {
@@ -822,10 +809,7 @@ mod tests {
         assert!(!scheduler.has_runnable());
         assert!(scheduler.reason(first).is_none());
 
-        let reason = WaitReason::descriptors(vec![DescriptorWait {
-            fd: 3,
-            readiness: Readiness::Readable,
-        }]);
+        let reason = WaitReason::readable(3);
         scheduler.block(first, reason.clone());
         assert_eq!(scheduler.reason(first), Some(&reason));
         assert_eq!(scheduler.blocked().count(), 1);
