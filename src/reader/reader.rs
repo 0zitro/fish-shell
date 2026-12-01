@@ -708,6 +708,9 @@ pub struct ReaderData {
     history_search: ReaderHistorySearch,
     /// In-pager history search.
     history_pager: Option<Range<usize>>,
+    /// The generation of the pager contents; a background search answers the generation it was
+    /// started for, and a result for an older generation is discarded.
+    history_pager_generation: u64,
 
     /// The cursor selection mode.
     cursor_selection_mode: CursorSelectionMode,
@@ -1417,6 +1420,7 @@ impl ReaderData {
             history,
             history_search: Default::default(),
             history_pager: None,
+            history_pager_generation: 0,
             cursor_selection_mode: CursorSelectionMode::Exclusive,
             cursor_end_mode: CursorEndMode::Exclusive,
             selection: Default::default(),
@@ -3519,6 +3523,7 @@ impl<'a> Reader<'a> {
                 self.cycle_cursor_pos = self.command_line.position();
 
                 self.history_pager = Some(0..1);
+                self.history_pager_generation = self.history_pager_generation.wrapping_add(1);
                 // Update the pager data.
                 self.pager.set_search_field_shown(true);
                 self.pager.set_prefix(Cow::Borrowed(L!("► ")), false);
@@ -3578,11 +3583,9 @@ impl<'a> Reader<'a> {
                 {
                     self.history.remove(&completion.completion);
                     self.history.save();
-                    self.fill_history_pager(
-                        HistoryPagerInvocation::Refresh,
-                        None,
-                        SearchDirection::Backward,
-                    );
+                    // The next deletion reads the pager's contents; rebuild them before the key
+                    // returns, so a burst of deletes does not depend on a background answer.
+                    self.refresh_history_pager_now();
                 }
             }
             rl::BackwardChar => {
@@ -5973,12 +5976,16 @@ impl ReaderData {
             }
         }
         let search_term = self.pager.search_field_line.text().to_owned();
-        // Get a performer that produces the history pager result.
+        // The answer belongs to the generation it is started for; a deletion's synchronous refresh
+        // advances the generation, so a background answer computed before it cannot overwrite it.
+        let generation = self.history_pager_generation;
         let history = self.history.clone();
         let performer = move || -> iothreads::Callback {
             let result = history_pager_search(&history, direction, motion, index, &search_term);
             Box::new(move |r: &mut Reader| {
-                r.fill_history_pager_complete(result, why, old_pager_index);
+                if r.history_pager_generation == generation {
+                    r.fill_history_pager_complete(result, why, old_pager_index);
+                }
             })
         };
         self.debouncers.history_pager.perform(performer);
@@ -5986,6 +5993,29 @@ impl ReaderData {
 }
 
 impl<'a> Reader<'a> {
+    /// Recompute the history pager's contents from the current search and show them.
+    ///
+    /// A deletion makes the pager's contents a dependency of the next deletion, so this is not
+    /// debounced: the list is rebuilt before the key returns, and background answers started before
+    /// it answer an older generation and are discarded.
+    fn refresh_history_pager_now(&mut self) {
+        let Some(history_pager) = self.history_pager.as_ref() else {
+            return;
+        };
+        let index = history_pager.start;
+        let old_pager_index = self.pager.selected_completion_index();
+        let search_term = self.pager.search_field_line.text().to_owned();
+        self.history_pager_generation = self.history_pager_generation.wrapping_add(1);
+        let result = history_pager_search(
+            &self.history,
+            SearchDirection::Backward,
+            None,
+            index,
+            &search_term,
+        );
+        self.fill_history_pager_complete(result, HistoryPagerInvocation::Refresh, old_pager_index);
+    }
+
     fn fill_history_pager_complete(
         &mut self,
         result: HistoryPagerResult,
