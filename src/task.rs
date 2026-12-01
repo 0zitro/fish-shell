@@ -818,6 +818,47 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn test_task_records_operations_as_a_stack() {
+        test_init();
+        let mut parser = TestParser::new();
+        let task_id = parser.create_task();
+        let task = parser.task_mut(task_id).expect("the started task");
+
+        fn write_operation(status: libc::c_int) -> crate::exec::StageOperation {
+            crate::exec::StageOperation::Write(crate::exec::TaskWriteOperation {
+                transfers: Vec::new(),
+                current: 0,
+                status: Some(status),
+            })
+        }
+
+        assert!(!task.has_operation());
+        assert_eq!(task.operation_count(), 0);
+        task.set_operation(write_operation(1));
+        task.set_operation(write_operation(2));
+        assert!(task.has_operation());
+        assert_eq!(task.operation_count(), 2);
+
+        // The innermost operation is the one that completes first.
+        match task.take_operation() {
+            Some(crate::exec::StageOperation::Write(write)) => {
+                assert_eq!(write.status, Some(2), "the innermost operation");
+            }
+            _ => panic!("the innermost operation is the second write"),
+        }
+        assert_eq!(task.operation_count(), 1);
+        match task.take_operation() {
+            Some(crate::exec::StageOperation::Write(write)) => {
+                assert_eq!(write.status, Some(1), "the enclosing operation");
+            }
+            _ => panic!("the enclosing operation is the first write"),
+        }
+        assert!(!task.has_operation());
+        assert!(task.take_operation().is_none());
+    }
+
+    #[test]
     fn test_scheduler_blocks_wakes_and_forgets_one_task() {
         let first = task_id(1);
         let second = task_id(2);

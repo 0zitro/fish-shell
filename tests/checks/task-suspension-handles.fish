@@ -124,6 +124,31 @@ echo stream_resume=$status
 # CHECK: stream_gone=1
 # CHECK: stream_resume=1
 
+# wait observes a stream suspension's producing job without consuming the suspension; the recorded
+# bytes remain for a later resume.
+set -l waited_stream (printf abc | suspend)
+builtin wait --emit $waited_stream
+echo stream_wait=$status
+set -l stream_bytes (resume $waited_stream)
+echo stream_bytes=$stream_bytes
+# CHECK: {{^\^[0-9]+$}}
+# CHECK: 0
+# CHECK: stream_wait=0
+# CHECK: stream_bytes=abc
+
+# disown closes the recorded stream; the producer observes a closed consumer.
+set -l closed_marker (mktemp)
+command rm -f $closed_marker
+set -l closed_stream (begin
+    command sh -c 'trap "" PIPE; sleep 0.2; echo x; echo closed > '$closed_marker 2>/dev/null
+end | suspend)
+disown $closed_stream
+sleep 0.5
+test -e $closed_marker
+echo stream_consumer_closed=$status
+command rm -f $closed_marker
+# CHECK: stream_consumer_closed=0
+
 # A suspension whose producing job is gone still resolves: the event reports 0, a process-directed
 # verb fails for lack of a target, and disown removes the record.
 set -l finished_handle (begin; echo finished; end | suspend)
@@ -140,7 +165,8 @@ echo no_live_disown=$status
 # CHECK: no_live_wait=0
 # CHECK: no_live_disown=0
 
-# A consumed handle reports the consumed state, distinct from a handle that denotes no suspension.
+# A consumed handle reports the consumed state, distinct from a handle that denotes no suspension,
+# whichever job-control verb reads it.
 begin
     suspend > $handle_file
     echo consumed_second
@@ -150,21 +176,72 @@ set -l consumed_handle (cat $handle_file)
 resume $consumed_handle >/dev/null 2>&1
 bg $consumed_handle 2>/dev/null
 echo consumed_bg=$status
+fg $consumed_handle 2>/dev/null
+echo consumed_fg=$status
+kill $consumed_handle 2>/dev/null
+echo consumed_kill=$status
+builtin wait $consumed_handle 2>/dev/null
+echo consumed_wait=$status
 disown $consumed_handle 2>/dev/null
 echo consumed_disown=$status
-set -l consumed_message (bg $consumed_handle 2>&1 >/dev/null)
-set -l unknown_message (bg '^999999' 2>&1 >/dev/null)
-string match -q -- $consumed_message $unknown_message
-echo consumed_distinct=$status
-string length -q -- $consumed_message
-echo consumed_reported=$status
+for verb in fg kill wait bg disown
+    set -l consumed_message
+    set -l unknown_message
+    switch $verb
+        case fg
+            set consumed_message (fg $consumed_handle 2>&1 >/dev/null)
+            set unknown_message (fg '^999999' 2>&1 >/dev/null)
+        case kill
+            set consumed_message (kill $consumed_handle 2>&1 >/dev/null)
+            set unknown_message (kill '^999999' 2>&1 >/dev/null)
+        case wait
+            set consumed_message (builtin wait $consumed_handle 2>&1 >/dev/null)
+            set unknown_message (builtin wait '^999999' 2>&1 >/dev/null)
+        case bg
+            set consumed_message (bg $consumed_handle 2>&1 >/dev/null)
+            set unknown_message (bg '^999999' 2>&1 >/dev/null)
+        case disown
+            set consumed_message (disown $consumed_handle 2>&1 >/dev/null)
+            set unknown_message (disown '^999999' 2>&1 >/dev/null)
+    end
+    string match -q -- $consumed_message $unknown_message
+    echo consumed_{$verb}_distinct=$status
+    string length -q -- $consumed_message
+    echo consumed_{$verb}_reported=$status
+end
 # CHECK: consumed_bg=1
+# CHECK: consumed_fg=2
+# CHECK: consumed_kill=1
+# CHECK: consumed_wait=1
 # CHECK: consumed_disown=1
-# CHECK: consumed_distinct=1
-# CHECK: consumed_reported=0
+# CHECK: consumed_fg_distinct=1
+# CHECK: consumed_fg_reported=0
+# CHECK: consumed_kill_distinct=1
+# CHECK: consumed_kill_reported=0
+# CHECK: consumed_wait_distinct=1
+# CHECK: consumed_wait_reported=0
+# CHECK: consumed_bg_distinct=1
+# CHECK: consumed_bg_reported=0
+# CHECK: consumed_disown_distinct=1
+# CHECK: consumed_disown_reported=0
 
-# wait -n --emit over two suspension handles writes one identity/status pair and returns; neither
-# observation consumes its suspension.
+# `suspend SOURCE` publishes a command-form record and runs the source as a detached task; wait
+# observes the source's first point and reports the source's status there.
+set -l source_handle (suspend 'begin; false; suspend; echo source_after; end')
+string match -qr '^\^[0-9]+$' -- $source_handle
+echo source_handle_shape=$status
+builtin wait --emit $source_handle
+echo source_point=$status
+disown $source_handle
+echo source_disown=$status
+# CHECK: source_handle_shape=0
+# CHECK: {{^\^[0-9]+$}}
+# CHECK: 1
+# CHECK: source_point=1
+# CHECK: source_disown=0
+
+# wait -n --emit over two suspension handles writes one identity/status pair and returns; the
+# emitted suspension is the one that resumes, and the other stays suspended and waitable.
 function suspended_one
     begin
         suspend > $handle_file
@@ -191,14 +268,30 @@ string match -qr '^\^[0-9]+$' -- $race_lines[1]
 echo race_identity=$status
 string match -qr '^[0-9]+$' -- $race_lines[2]
 echo race_status_line=$status
-resume $race_one >/dev/null 2>&1
-echo race_resume_one=$status
-resume $race_two >/dev/null 2>&1
-echo race_resume_two=$status
+set -l race_emitted $race_lines[1]
+test $race_emitted = $race_one
+set -l race_is_one $status
+test $race_emitted = $race_two
+set -l race_is_two $status
+echo race_emitted_operand=(math $race_is_one + $race_is_two)
+set -l race_other
+if test $race_emitted = $race_one
+    set race_other $race_two
+else
+    set race_other $race_one
+end
+resume $race_emitted >/dev/null 2>&1
+echo race_resume_emitted=$status
+builtin wait --emit $race_other >/dev/null
+echo race_other_wait=$status
+resume $race_other >/dev/null 2>&1
+echo race_resume_other=$status
 command rm -f $handle_file
 # CHECK: race_status=0
 # CHECK: race_line_count=2
 # CHECK: race_identity=0
 # CHECK: race_status_line=0
-# CHECK: race_resume_one=0
-# CHECK: race_resume_two=0
+# CHECK: race_emitted_operand=1
+# CHECK: race_resume_emitted=0
+# CHECK: race_other_wait=0
+# CHECK: race_resume_other=0

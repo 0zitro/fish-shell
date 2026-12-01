@@ -2764,9 +2764,10 @@ mod tests {
         },
         parse_util::{detect_errors_in_argument, detect_parse_errors},
         prelude::*,
+        proc::InternalJobId,
         reader::{fake_scoped_reader, reader_reset_interrupted},
         signal::{signal_clear_cancel, signal_reset_handlers, signal_set_handlers},
-        task::{TaskLifecycle, WaitReason},
+        task::{TaskLifecycle, WaitCondition, WaitReason},
         tests::prelude::*,
     };
     use fish_wcstringutil::join_strings;
@@ -2920,6 +2921,215 @@ mod tests {
                 "the stopped status of {states:?}"
             );
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_job_has_live_stage_is_the_finished_stage_complement() {
+        test_init();
+        let mut parser = TestParser::new();
+        for length in 1..=3 {
+            let cases = STAGE_STATES.len().pow(length as u32);
+            for case in 0..cases {
+                let mut digits = case;
+                let mut states = Vec::with_capacity(length);
+                for _ in 0..length {
+                    states.push(STAGE_STATES[digits % STAGE_STATES.len()]);
+                    digits /= STAGE_STATES.len();
+                }
+                let job = build_job(&mut parser, &states);
+                let expected = states.iter().any(|state| {
+                    !matches!(
+                        state,
+                        StageState::FinishedTask | StageState::CompletedProcess
+                    )
+                });
+                assert_eq!(
+                    parser.job_has_live_stage(&job),
+                    expected,
+                    "the live stages of {states:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn test_handle_resolution_reports_the_suspension_state() {
+        use fish_widestring::ToWString as _;
+
+        test_init();
+        let mut parser = TestParser::new();
+        let mut job = build_job(&mut parser, &[StageState::RunningProcess]);
+        Rc::get_mut(&mut job)
+            .expect("the built job is unshared")
+            .group = Some(crate::job_group::JobGroup::create(
+            L!("job").to_owned(),
+            true,
+        ));
+        parser.job_add(Rc::clone(&job));
+
+        // A spec that names no job is resolved as an unknown job, not as a handle.
+        assert!(matches!(
+            parser.resolve_job_control_operand(L!("%999999")),
+            crate::parser::JobControlResolution::UnknownJob
+        ));
+        assert!(matches!(
+            parser.resolve_job_control_operand(L!("word")),
+            crate::parser::JobControlResolution::NotJobControl
+        ));
+
+        let available = std::sync::Arc::new(crate::proc::SuspensionRecord::new(
+            crate::proc::SuspensionForm::Task,
+        ));
+        available.record_job(job.internal_job_id);
+        let handle = parser.add_suspension(std::sync::Arc::clone(&available));
+        let word = handle.to_wstring();
+        assert!(matches!(
+            parser.resolve_job_control_operand(&word),
+            crate::parser::JobControlResolution::Target(
+                crate::parser::JobControlTarget::Suspension(_)
+            )
+        ));
+        assert!(parser.live_job_of_suspension(&available).is_some());
+
+        // A record with no live job still resolves; only a process-directed verb lacks a target.
+        let orphan = std::sync::Arc::new(crate::proc::SuspensionRecord::new(
+            crate::proc::SuspensionForm::Stream,
+        ));
+        let orphan_handle = parser.add_suspension(std::sync::Arc::clone(&orphan));
+        assert!(matches!(
+            parser.resolve_job_control_operand(&orphan_handle.to_wstring()),
+            crate::parser::JobControlResolution::Target(
+                crate::parser::JobControlTarget::Suspension(_)
+            )
+        ));
+        assert!(parser.live_job_of_suspension(&orphan).is_none());
+
+        // Consuming the record makes the handle report the consumed state, not the unknown one.
+        assert!(matches!(
+            parser.consume_suspension(handle),
+            crate::proc::SuspensionResolution::Available(_)
+        ));
+        drop(available);
+        assert!(matches!(
+            parser.resolve_job_control_operand(&word),
+            crate::parser::JobControlResolution::Consumed
+        ));
+
+        // A handle that was never allocated is unknown, even after a record was removed.
+        let unknown = L!("^18446744073709551615");
+        assert!(matches!(
+            parser.resolve_job_control_operand(unknown),
+            crate::parser::JobControlResolution::UnknownHandle
+        ));
+        assert!(parser.forget_suspension(handle).is_some());
+        assert!(matches!(
+            parser.resolve_job_control_operand(&word),
+            crate::parser::JobControlResolution::UnknownHandle
+        ));
+        assert!(parser.forget_suspension(orphan_handle).is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn test_wait_conditions_wake_on_their_events() {
+        test_init();
+        let mut parser = TestParser::new();
+
+        // A task point wakes a wait only once the observed task reaches one of its stops.
+        let blocked = parser.create_task();
+        let observed = parser.create_task();
+        parser.block_task_for_test(
+            blocked,
+            WaitReason::composed(vec![WaitCondition::TaskPoint(observed)]),
+        );
+        parser.wake_ready_tasks();
+        assert!(
+            parser.blocked_tasks().iter().any(|(id, _)| *id == blocked),
+            "a running task point is not an event"
+        );
+        let _ = parser
+            .task_mut(observed)
+            .expect("the observed task")
+            .transition_lifecycle_to(TaskLifecycle::Suspended);
+        parser.wake_ready_tasks();
+        assert!(
+            !parser.blocked_tasks().iter().any(|(id, _)| *id == blocked),
+            "a suspended task reaches a point"
+        );
+
+        // A job point wakes on completion and on a task suspension, not on plain running.
+        let mut running = build_job(&mut parser, &[StageState::RunningProcess]);
+        Rc::get_mut(&mut running)
+            .expect("the built job is unshared")
+            .group = Some(crate::job_group::JobGroup::create(
+            L!("job").to_owned(),
+            true,
+        ));
+        parser.job_add(Rc::clone(&running));
+        let waiting_on_running = parser.create_task();
+        parser.block_task_for_test(
+            waiting_on_running,
+            WaitReason::composed(vec![WaitCondition::JobPoint(running.internal_job_id)]),
+        );
+        parser.wake_ready_tasks();
+        assert!(
+            parser
+                .blocked_tasks()
+                .iter()
+                .any(|(id, _)| *id == waiting_on_running)
+        );
+        let mut stopped = build_job(&mut parser, &[StageState::StoppedProcess]);
+        Rc::get_mut(&mut stopped)
+            .expect("the built job is unshared")
+            .group = Some(crate::job_group::JobGroup::create(
+            L!("job").to_owned(),
+            true,
+        ));
+        parser.job_add(Rc::clone(&stopped));
+        let waiting_on_stopped = parser.create_task();
+        parser.block_task_for_test(
+            waiting_on_stopped,
+            WaitReason::composed(vec![WaitCondition::JobPoint(stopped.internal_job_id)]),
+        );
+        parser.wake_ready_tasks();
+        assert!(
+            !parser
+                .blocked_tasks()
+                .iter()
+                .any(|(id, _)| *id == waiting_on_stopped)
+        );
+
+        // A child condition wakes when its wait handle records a status, looked up through the
+        // running job's process handle as well as the completed-handle store.
+        let child_pid = crate::proc::Pid::new(4242);
+        let handle = crate::wait_handle::WaitHandle::new(
+            child_pid,
+            InternalJobId::test_job(99),
+            L!("child").to_owned(),
+        );
+        parser.mut_wait_handles().add(handle.clone());
+        let waiting_on_child = parser.create_task();
+        parser.block_task_for_test(
+            waiting_on_child,
+            WaitReason::composed(vec![WaitCondition::Child(child_pid)]),
+        );
+        parser.wake_ready_tasks();
+        assert!(
+            parser
+                .blocked_tasks()
+                .iter()
+                .any(|(id, _)| *id == waiting_on_child)
+        );
+        handle.set_status_and_complete(7);
+        parser.wake_ready_tasks();
+        assert!(
+            !parser
+                .blocked_tasks()
+                .iter()
+                .any(|(id, _)| *id == waiting_on_child)
+        );
     }
 
     #[test]
