@@ -1,12 +1,21 @@
+//! Implementation of the `wait` builtin.
+//!
+//! `wait` records the events it observes in the task's evaluation state and lets the evaluator step
+//! the observation, so only the waiting task blocks: a job completing or reaching a suspension
+//! point, a child process completing, or the task a suspension retains reaching its next point.
+//! The observation writes the identity/status pairs `--emit` produces and ends with the last
+//! event's status.
+
 use super::prelude::*;
 use crate::err_fmt;
-use crate::parser::job_id_from_spec;
-use crate::proc::{InternalJobId, Job, Pid, proc_clean_jobs, proc_wait_any};
-use crate::signal::SigChecker;
-use crate::wait_handle::{TaskJobCompletion, WaitHandleRef, WaitHandleStore};
+use crate::exec::StageOperation;
+use crate::parser::{JobControlResolution, JobControlTarget, job_id_from_spec};
+use crate::proc::{InternalJobId, Job, Pid, SuspensionHandle, proc_clean_jobs};
+use crate::wait_handle::WaitHandleRef;
+use crate::wait_operation::{TaskWaitOperation, WaitEmit, WaitObservation};
 use std::rc::Rc;
 
-/// Return true if we can wait on a job.
+/// Return true if `wait` observes a job without operands.
 ///
 /// A stopped job and a job whose tasks are all suspended wait for a job-control operation rather
 /// than for completion, so neither is awaited.
@@ -43,7 +52,7 @@ fn find_wait_handles(
 ) -> bool {
     // Has a job already completed?
     let mut matched = false;
-    let wait_handles: &mut WaitHandleStore = parser.mut_wait_handles();
+    let wait_handles: &mut crate::wait_handle::WaitHandleStore = parser.mut_wait_handles();
     match query {
         WaitHandleQuery::Pid(pid) => {
             if let Some(wh) = wait_handles.get_by_pid(pid) {
@@ -84,141 +93,75 @@ fn find_wait_handles(
     matched
 }
 
-/// One thing a wait observes.
-enum WaitTarget {
-    /// A job completes.
-    Job(Rc<Job>),
-    /// A child process completes.
-    Handle(WaitHandleRef),
-    /// A background job whose stages are all tasks has already completed.
-    Completion(TaskJobCompletion),
-}
-
-impl WaitTarget {
-    /// Return the identity the target writes with `--emit`.
-    fn identity(&self) -> WString {
-        match self {
-            WaitTarget::Job(job) => {
-                let mut identity = WString::from(L!("%"));
-                identity.push_utfstr(&job.job_id().as_num().to_wstring());
-                identity
-            }
-            WaitTarget::Handle(handle) => handle.pid.to_wstring(),
-            WaitTarget::Completion(completion) => {
-                let mut identity = WString::from(L!("%"));
-                identity.push_utfstr(&completion.job_id.to_wstring());
-                identity
-            }
-        }
-    }
-
-    /// Return the target's status when it has completed or reached a suspension point.
-    fn status(&self, parser: &Parser) -> Option<i32> {
-        match self {
-            WaitTarget::Job(job) => {
-                if parser.job_is_suspended(job) {
-                    return parser.job_suspended_status(job);
-                }
-                job.is_completed()
-                    .then(|| job.statuses().map_or(0, |statuses| statuses.status))
-            }
-            WaitTarget::Handle(handle) => handle.status(),
-            WaitTarget::Completion(completion) => Some(completion.status),
-        }
-    }
-
-    /// Return whether the target is a wait handle that a wait consumes.
-    fn is_handle(&self) -> bool {
-        matches!(self, WaitTarget::Handle(_))
-    }
-}
-
-/// Wait for the targets, writing an identity/status pair for each observed event when `emit` is
-/// set. Return the status of the last observed event.
-fn wait_for_targets(
-    parser: &mut Parser,
+/// Resolve one operand that names a single event, or diagnose why it names none.
+fn operand_observation(
+    parser: &Parser,
     streams: &mut IoStreams,
-    targets: &[WaitTarget],
-    any_flag: bool,
-    emit: bool,
-) -> BuiltinResult {
-    if targets.is_empty() {
-        return Ok(SUCCESS);
-    }
-
-    let mut observed = vec![false; targets.len()];
-    let mut last_status = 0;
-    let mut sigint = SigChecker::new_sighupintterm();
-
-    loop {
-        // Run tasks that can run and collect the jobs that completed before waiting for an event.
-        let _ = parser.run_scheduler(None);
-        proc_clean_jobs(parser);
-        // A reaped child can satisfy a blocked stage task; that task must run before the wait
-        // sleeps, or the pipe it owns stays open and the waited job never completes.
-        parser.wake_ready_tasks();
-        let _ = parser.run_scheduler(None);
-
-        let mut any_observed = false;
-        for (index, target) in targets.iter().enumerate() {
-            if observed[index] {
-                continue;
-            }
-            let Some(status) = target.status(parser) else {
-                continue;
-            };
-            observed[index] = true;
-            any_observed = true;
-            last_status = status;
-            if emit {
-                let mut record = target.identity();
-                record.push('\n');
-                record.push_utfstr(&status.to_wstring());
-                record.push('\n');
-                streams.out.append(&record);
-            }
-            if target.is_handle() {
-                if let WaitTarget::Handle(handle) = target {
-                    parser.mut_wait_handles().remove(handle);
+    cmd: &wstr,
+    item: &wstr,
+) -> Result<Option<WaitObservation>, ErrorCode> {
+    if let Some(handle) = SuspensionHandle::parse(item) {
+        return match parser.resolve_job_control_operand(item) {
+            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
+                if let Some(job) = parser.job_of_suspension(&record)
+                    && parser.job_contains_calling_task(&job)
+                {
+                    err_fmt!("%s: the calling task's own job", item)
+                        .cmd(cmd)
+                        .finish(streams);
+                    return Err(STATUS_INVALID_ARGS);
                 }
-            } else if let WaitTarget::Job(job) = target {
-                for process in job.external_procs() {
-                    parser
-                        .mut_wait_handles()
-                        .remove_by_pid(process.pid().unwrap());
-                }
-                // A task-only job that completed during this wait has already been recorded for a
-                // later wait; observing the job entry consumes that record too.
-                parser.remove_task_job_completion(job.internal_job_id);
-            } else if let WaitTarget::Completion(completion) = target {
-                parser.remove_task_job_completion(completion.internal_job_id);
+                Ok(Some(WaitObservation::Suspension { handle, record }))
             }
-            if any_flag {
-                return BuiltinResult::from_dynamic(last_status);
+            JobControlResolution::Consumed => {
+                err_fmt!("%s: the suspension is consumed", item)
+                    .cmd(cmd)
+                    .finish(streams);
+                Err(STATUS_CMD_ERROR)
             }
-        }
-
-        if observed.iter().all(|&done| done) {
-            return BuiltinResult::from_dynamic(last_status);
-        }
-
-        if any_observed {
-            continue;
-        }
-        if sigint.check() {
-            return Err(128 + libc::SIGINT);
-        }
-
-        // No target has completed. Wait for the next event, then run any task that became
-        // runnable.
-        proc_wait_any(parser);
+            JobControlResolution::UnknownHandle => {
+                err_fmt!("%s denotes no suspension", item)
+                    .cmd(cmd)
+                    .finish(streams);
+                Err(STATUS_INVALID_ARGS)
+            }
+            _ => unreachable!("a suspension handle is not a job spec"),
+        };
     }
+    if item.char_at(0) == '%' {
+        if let Some(job) = parser.job_from_job_spec(item) {
+            if parser.job_contains_calling_task(&job) {
+                err_fmt!("%s: the calling task's own job", item)
+                    .cmd(cmd)
+                    .finish(streams);
+                return Err(STATUS_INVALID_ARGS);
+            }
+            return Ok(Some(WaitObservation::Job(job)));
+        }
+        let completion = job_id_from_spec(item).and_then(|job_id| {
+            parser
+                .task_job_completions()
+                .iter()
+                .find(|completion| completion.job_id == job_id)
+                .copied()
+        });
+        return match completion {
+            Some(completion) => Ok(Some(WaitObservation::JobCompletion(completion))),
+            None => {
+                err_fmt!("No suitable job: %s", item)
+                    .cmd(cmd)
+                    .finish(streams);
+                Err(STATUS_INVALID_ARGS)
+            }
+        };
+    }
+    Ok(None)
 }
 
 pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
     let cmd = argv[0];
     let argc = argv.len();
-    let mut any_flag = false; // flag for -n option
+    let mut any_flag = false;
     let mut emit = false;
     let mut print_help = false;
     let print_hints = false;
@@ -290,16 +233,17 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
         return Ok(SUCCESS);
     }
 
-    let mut targets: Vec<WaitTarget> = Vec::new();
+    let mut observations: Vec<WaitObservation> = Vec::new();
 
-    // Collect the jobs that already completed, so they are not observed as waitable.
+    // Collect the jobs and processes that already completed, so their events are recorded before
+    // the operation begins observing.
     proc_clean_jobs(parser);
 
     if w.wopt_index == argc {
         // Completed task-only jobs were recorded before their entries were removed; a wait
         // observes them in completion order, then the still-running jobs.
         for completion in parser.task_job_completions() {
-            targets.push(WaitTarget::Completion(*completion));
+            observations.push(WaitObservation::JobCompletion(*completion));
         }
         // No operands: observe every waitable background job other than the job of the calling
         // task. A job whose task stage is the calling task cannot complete while that task waits.
@@ -310,15 +254,17 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             {
                 continue;
             }
-            targets.push(WaitTarget::Job(Rc::clone(job)));
+            observations.push(WaitObservation::Job(Rc::clone(job)));
         }
         // A child whose job entry is already collected is not observed again by a wait without
         // operands; its status was collected with the job.
-        let target_jobs: Vec<InternalJobId> = targets
+        let target_jobs: Vec<InternalJobId> = observations
             .iter()
-            .filter_map(|target| match target {
-                WaitTarget::Job(job) => Some(job.internal_job_id),
-                WaitTarget::Handle(_) | WaitTarget::Completion(_) => None,
+            .filter_map(|observation| match observation {
+                WaitObservation::Job(job) => Some(job.internal_job_id),
+                WaitObservation::Process(_)
+                | WaitObservation::JobCompletion(_)
+                | WaitObservation::Suspension { .. } => None,
             })
             .collect();
         for handle in parser.wait_handles().get_list() {
@@ -326,60 +272,69 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
                 parser.mut_wait_handles().remove(&handle);
             }
         }
-        return wait_for_targets(parser, streams, &targets, any_flag, emit);
+        if observations.is_empty() {
+            return Ok(SUCCESS);
+        }
+        return start_wait(parser, streams, observations, any_flag, emit);
     }
 
     let optind = w.wopt_index;
     for item in &argv[optind..argc] {
-        if item.char_at(0) == '%' {
-            let Some(job) = parser.job_from_job_spec(item) else {
-                let completion = job_id_from_spec(item).and_then(|job_id| {
-                    parser
-                        .task_job_completions()
-                        .iter()
-                        .find(|completion| completion.job_id == job_id)
-                        .copied()
-                });
-                let Some(completion) = completion else {
-                    err_fmt!("No suitable job: %s", item)
-                        .cmd(cmd)
-                        .finish(streams);
-                    return Err(STATUS_INVALID_ARGS);
-                };
-                targets.push(WaitTarget::Completion(completion));
+        match operand_observation(parser, streams, cmd, item) {
+            Ok(Some(observation)) => {
+                observations.push(observation);
                 continue;
-            };
-            if parser.job_contains_calling_task(&job) {
-                err_fmt!("%s: the calling task's own job", item)
-                    .cmd(cmd)
-                    .finish(streams);
-                return Err(STATUS_INVALID_ARGS);
             }
-            targets.push(WaitTarget::Job(job));
-        } else if iswnumeric(item) {
+            Ok(None) => (),
+            Err(code) => return Err(code),
+        }
+        if iswnumeric(item) {
             let Ok(pid) = parse_pid(streams, cmd, item) else {
                 continue;
             };
             let mut handles = Vec::new();
             if !find_wait_handles(WaitHandleQuery::Pid(pid), parser, &mut handles) {
-                err_fmt!("Could not find a job with process ID '%d'", pid,)
+                err_fmt!("Could not find a job with process ID '%d'", pid)
                     .cmd(cmd)
                     .finish(streams);
+                return Err(STATUS_INVALID_ARGS);
             }
-            targets.extend(handles.into_iter().map(WaitTarget::Handle));
+            observations.extend(handles.into_iter().map(WaitObservation::Process));
         } else {
             // Argument is a process name.
             let mut handles = Vec::new();
             if !find_wait_handles(WaitHandleQuery::ProcName(item), parser, &mut handles) {
-                err_fmt!("Could not find child processes with the name '%s'", item,)
+                err_fmt!("Could not find child processes with the name '%s'", item)
                     .cmd(cmd)
                     .finish(streams);
+                return Err(STATUS_INVALID_ARGS);
             }
-            targets.extend(handles.into_iter().map(WaitTarget::Handle));
+            observations.extend(handles.into_iter().map(WaitObservation::Process));
         }
     }
-    if targets.is_empty() {
+    if observations.is_empty() {
         return Err(STATUS_INVALID_ARGS);
     }
-    wait_for_targets(parser, streams, &targets, any_flag, emit)
+    start_wait(parser, streams, observations, any_flag, emit)
+}
+
+/// Record the observation in the task and let the evaluator step it.
+fn start_wait(
+    parser: &mut Parser,
+    streams: &mut IoStreams,
+    observations: Vec<WaitObservation>,
+    any_flag: bool,
+    emit: bool,
+) -> BuiltinResult {
+    let emit = if emit {
+        WaitEmit::new(streams.io_chain)
+    } else {
+        WaitEmit::Discard
+    };
+    let operation = TaskWaitOperation::new(observations, any_flag, emit);
+    parser.set_task_operation(
+        parser.current_task_id(),
+        StageOperation::Wait(Box::new(operation)),
+    );
+    Ok(SUCCESS)
 }

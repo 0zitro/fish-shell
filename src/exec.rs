@@ -45,6 +45,7 @@ use crate::task::StageTask;
 use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
 use crate::threads::{ThreadPool, is_forked_child};
 use crate::trace::trace_if_enabled_with_args;
+use crate::wait_operation::TaskWaitOperation;
 use crate::wutil::{fish_wcstol, perror_nix};
 use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul, write_loop};
 use fish_widestring::{ToWString as _, bytes2wcstring, wcs2bytes, wcs2zstring};
@@ -1081,6 +1082,8 @@ pub(crate) enum StageOperation {
     Read(Box<TaskReadOperation>),
     /// The recorded descriptors the stage's resume builtin moves.
     Resume(Box<ResumeOperation>),
+    /// The events the stage's wait builtin observes.
+    Wait(Box<TaskWaitOperation>),
     /// A terminal read the stage's read builtin waits to consume while its job is background.
     TerminalRead(Box<TerminalReadOperation>),
 }

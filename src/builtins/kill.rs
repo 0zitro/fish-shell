@@ -7,6 +7,7 @@
 
 use super::prelude::*;
 use crate::err_fmt;
+use crate::parser::{JobControlResolution, JobControlTarget};
 use crate::proc::Job;
 use crate::signal::RawSignal;
 use libc::c_int;
@@ -15,6 +16,7 @@ use nix::sys::signal::Signal;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt as _;
+use std::rc::Rc;
 
 /// The status util-linux returns when some targets were signalled and some failed.
 const KILL_EXIT_SOMEOK: c_int = 64;
@@ -105,6 +107,16 @@ impl KillTarget {
             KillTarget::Pid(pid) | KillTarget::PidFd { pid, .. } => pid,
         }
     }
+}
+
+/// One target a `kill` operand names.
+enum KillOperand<'a> {
+    /// A job the operand names directly, or the live job a suspension names.
+    Job(Rc<Job>),
+    /// A process identifier or a process name.
+    Pid(&'a wstr),
+    /// The operand named no target, or it was diagnosed.
+    Skip,
 }
 
 struct TimeoutFollowUp {
@@ -875,34 +887,66 @@ fn signal_argument_and_targets(
 
     let mut run = KillRun::default();
     for argument in &argv[index..] {
-        if argument.char_at(0) == '%' {
-            let Some(job) = parser.job_from_job_spec(argument) else {
+        let operand = match parser.resolve_job_control_operand(argument) {
+            JobControlResolution::Target(JobControlTarget::Job(job)) => KillOperand::Job(job),
+            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
+                match parser.live_job_of_suspension(&record) {
+                    Some(job) => KillOperand::Job(job),
+                    None if do_pid => KillOperand::Skip,
+                    None => {
+                        err_fmt!("No live target for %s", argument).finish(streams);
+                        run.attempted += 1;
+                        run.failed += 1;
+                        KillOperand::Skip
+                    }
+                }
+            }
+            JobControlResolution::Consumed => {
+                err_fmt!("Suspension %s is consumed", argument).finish(streams);
+                run.attempted += 1;
+                run.failed += 1;
+                KillOperand::Skip
+            }
+            JobControlResolution::UnknownHandle => {
+                err_fmt!("%s denotes no suspension", argument).finish(streams);
+                run.attempted += 1;
+                run.failed += 1;
+                KillOperand::Skip
+            }
+            JobControlResolution::UnknownJob => {
                 err_fmt!("No suitable job: %s", argument).finish(streams);
                 run.attempted += 1;
                 run.failed += 1;
-                continue;
-            };
-            if do_pid {
-                for process in job.external_procs() {
-                    if let Some(pid) = process.pid() {
-                        streams.out.appendln(&sprintf!("%d", pid));
+                KillOperand::Skip
+            }
+            JobControlResolution::NotJobControl => KillOperand::Pid(argument),
+        };
+        let argument = match operand {
+            KillOperand::Skip => continue,
+            KillOperand::Job(job) => {
+                if do_pid {
+                    for process in job.external_procs() {
+                        if let Some(pid) = process.pid() {
+                            streams.out.appendln(&sprintf!("%d", pid));
+                        }
                     }
+                    continue;
+                }
+                run.attempted += 1;
+                if verbose {
+                    streams.out.appendln(&wgettext_fmt!(
+                        "sending signal %d to job %s",
+                        signal.code(),
+                        job.job_id().to_wstring()
+                    ));
+                }
+                if !send_signal_to_job(parser, &job, signal) {
+                    run.failed += 1;
                 }
                 continue;
             }
-            run.attempted += 1;
-            if verbose {
-                streams.out.appendln(&wgettext_fmt!(
-                    "sending signal %d to job %s",
-                    signal.code(),
-                    job.job_id().to_wstring()
-                ));
-            }
-            if !send_signal_to_job(parser, &job, signal) {
-                run.failed += 1;
-            }
-            continue;
-        }
+            KillOperand::Pid(argument) => argument,
+        };
         let targets = match parse_target(argument) {
             Some(target) => vec![target],
             None => matching_process_ids(argument, all_users)

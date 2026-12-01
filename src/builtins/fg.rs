@@ -14,6 +14,39 @@ use nix::sys::termios::{self, tcsetattr};
 use std::rc::Rc;
 
 use super::prelude::*;
+use crate::parser::{JobControlResolution, JobControlTarget};
+use crate::proc::Job;
+
+/// Return the job `operand` names when it can be brought to the foreground.
+fn foreground_job(
+    parser: &Parser,
+    streams: &mut IoStreams,
+    cmd: &wstr,
+    operand: &wstr,
+    job: Rc<Job>,
+) -> (Option<usize>, Option<Rc<Job>>) {
+    if !job.is_constructed() || job.is_completed() {
+        err_fmt!("No suitable job: %s", operand)
+            .cmd(cmd)
+            .finish(streams);
+        return (None, None);
+    }
+    let job_pos = parser
+        .jobs()
+        .iter()
+        .position(|candidate| Rc::ptr_eq(candidate, &job));
+    if !job.wants_job_control() {
+        err_fmt!(
+            "Can't put job %s, '%s' to foreground because it is not under job control",
+            operand,
+            job.command()
+        )
+        .cmd(cmd)
+        .finish(streams);
+        return (job_pos, None);
+    }
+    (job_pos, Some(job))
+}
 
 /// Builtin for putting a job in the foreground.
 pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
@@ -55,10 +88,16 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
         // try to locate the job $argv[1], since we need to determine which error message to
         // emit (ambiguous job specification vs malformed job ID).
         let mut found_job = false;
-        if argv[optind].char_at(0) == '%' {
-            found_job = parser.job_from_job_spec(argv[optind]).is_some();
-        } else if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
-            found_job = parser.job_get_from_pid(pid).is_some();
+        match parser.resolve_job_control_operand(argv[optind]) {
+            JobControlResolution::Target(_) => found_job = true,
+            JobControlResolution::NotJobControl => {
+                if let Ok(pid) = parse_pid(streams, cmd, argv[optind]) {
+                    found_job = parser.job_get_from_pid(pid).is_some();
+                }
+            }
+            JobControlResolution::Consumed
+            | JobControlResolution::UnknownHandle
+            | JobControlResolution::UnknownJob => (),
         }
 
         let err = if found_job {
@@ -70,68 +109,86 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
 
         job_pos = None;
         job = None;
-    } else if argv[optind].char_at(0) == '%' {
+    } else {
         let operand = argv[optind];
-        match parser.job_from_job_spec(operand) {
-            Some(j) if j.is_constructed() && !j.is_completed() => {
-                job_pos = parser
-                    .jobs()
-                    .iter()
-                    .position(|candidate| Rc::ptr_eq(candidate, &j));
-                job = if !j.wants_job_control() {
-                    err_fmt!(
-                        "Can't put job %s, '%s' to foreground because it is not under job control",
-                        operand,
-                        j.command()
-                    )
+        match parser.resolve_job_control_operand(operand) {
+            JobControlResolution::Target(JobControlTarget::Job(selected)) => {
+                let (selected_pos, selected_job) =
+                    foreground_job(parser, streams, cmd, operand, selected);
+                job_pos = selected_pos;
+                job = selected_job;
+            }
+            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
+                match parser.live_job_of_suspension(&record) {
+                    Some(selected) => {
+                        let (selected_pos, selected_job) =
+                            foreground_job(parser, streams, cmd, operand, selected);
+                        job_pos = selected_pos;
+                        job = selected_job;
+                    }
+                    None => {
+                        err_fmt!("No live target for %s", operand)
+                            .cmd(cmd)
+                            .finish(streams);
+                        job_pos = None;
+                        job = None;
+                    }
+                }
+            }
+            JobControlResolution::Consumed => {
+                err_fmt!("Suspension %s is consumed", operand)
                     .cmd(cmd)
                     .finish(streams);
-                    None
-                } else {
-                    Some(j)
-                };
+                job_pos = None;
+                job = None;
             }
-            _ => {
+            JobControlResolution::UnknownHandle => {
+                err_fmt!("%s denotes no suspension", operand)
+                    .cmd(cmd)
+                    .finish(streams);
+                job_pos = None;
+                job = None;
+            }
+            JobControlResolution::UnknownJob => {
                 err_fmt!("No suitable job: %s", operand)
                     .cmd(cmd)
                     .finish(streams);
                 job_pos = None;
                 job = None;
             }
-        }
-    } else {
-        match parse_pid(streams, cmd, argv[optind]) {
-            Ok(pid) => {
-                let j = parser.job_get_with_index_from_pid(pid);
-                if j.as_ref()
-                    .is_none_or(|(_pos, j)| !j.is_constructed() || j.is_completed())
-                {
-                    err_fmt!("No suitable job: %d", pid)
-                        .cmd(cmd)
-                        .finish(streams);
+            JobControlResolution::NotJobControl => match parse_pid(streams, cmd, argv[optind]) {
+                Ok(pid) => {
+                    let j = parser.job_get_with_index_from_pid(pid);
+                    if j.as_ref()
+                        .is_none_or(|(_pos, j)| !j.is_constructed() || j.is_completed())
+                    {
+                        err_fmt!("No suitable job: %d", pid)
+                            .cmd(cmd)
+                            .finish(streams);
+                        job_pos = None;
+                        job = None;
+                    } else {
+                        let (pos, j) = j.unwrap();
+                        job_pos = Some(pos);
+                        job = if !j.wants_job_control() {
+                            err_fmt!("Can't put job %d, '%s' to foreground because it is not under job control",
+                                            pid,
+                                            j.command()
+                                        )
+                            .cmd(cmd)
+                            .finish(streams);
+                            None
+                        } else {
+                            Some(j)
+                        };
+                    }
+                }
+                Err(_err) => {
                     job_pos = None;
                     job = None;
-                } else {
-                    let (pos, j) = j.unwrap();
-                    job_pos = Some(pos);
-                    job = if !j.wants_job_control() {
-                        err_fmt!("Can't put job %d, '%s' to foreground because it is not under job control",
-                                        pid,
-                                        j.command()
-                                    )
-                    .cmd(cmd)
-                    .finish(streams);
-                        None
-                    } else {
-                        Some(j)
-                    };
+                    builtin_print_error_trailer(parser, streams.err, cmd);
                 }
-            }
-            Err(_err) => {
-                job_pos = None;
-                job = None;
-                builtin_print_error_trailer(parser, streams.err, cmd);
-            }
+            },
         }
     }
 

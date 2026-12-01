@@ -15,7 +15,7 @@ use crate::io::{IoBufferfill, IoChain, IoFd};
 use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId};
 use crate::prelude::*;
-use crate::proc::{InternalJobId, JobGroupRef};
+use crate::proc::{InternalJobId, JobGroupRef, Pid};
 use crate::task_frame::FrameStack;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -252,7 +252,12 @@ pub(crate) struct Task {
     blocks: Vec<Block>,
     assignment_block: Option<BlockId>,
     event_handlers: Vec<Arc<EventHandler>>,
-    operation: Option<StageOperation>,
+    /// The blocking operations the task's stages are completing, innermost last.
+    ///
+    /// A nested evaluation may begin its own stage operations while an enclosing stage is blocked:
+    /// an event handler started from the process cleanup runs as a nested evaluation and writes
+    /// through its own operation. The enclosing operation resumes when the nested one completes.
+    operations: Vec<StageOperation>,
     completion_status: Option<c_int>,
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
     resume_chain_restore: Option<usize>,
@@ -276,7 +281,7 @@ impl Task {
             blocks: Vec::new(),
             assignment_block: None,
             event_handlers: Vec::new(),
-            operation: None,
+            operations: Vec::new(),
             completion_status: None,
             suspension_request: None,
             resume_chain_restore: None,
@@ -294,7 +299,7 @@ impl Task {
             blocks: self.blocks.clone(),
             assignment_block: None,
             event_handlers: Vec::new(),
-            operation: None,
+            operations: Vec::new(),
             completion_status: None,
             suspension_request: None,
             resume_chain_restore: None,
@@ -313,17 +318,22 @@ impl Task {
 
     /// Return whether the task's stage has a blocking operation left to complete.
     pub fn has_operation(&self) -> bool {
-        self.operation.is_some()
+        !self.operations.is_empty()
+    }
+
+    /// Return how many blocking operations the task's stages record.
+    pub fn operation_count(&self) -> usize {
+        self.operations.len()
     }
 
     /// Record the blocking operation the task's stage is completing.
     pub fn set_operation(&mut self, operation: StageOperation) {
-        self.operation = Some(operation);
+        self.operations.push(operation);
     }
 
     /// Take the blocking operation the task's stage is completing.
     pub fn take_operation(&mut self) -> Option<StageOperation> {
-        self.operation.take()
+        self.operations.pop()
     }
 
     /// Return this task's block stack.
@@ -393,7 +403,7 @@ impl Task {
             blocks: self.blocks.clone(),
             assignment_block: None,
             event_handlers: Vec::new(),
-            operation: None,
+            operations: Vec::new(),
             completion_status: None,
             suspension_request: None,
             resume_chain_restore: None,
@@ -498,6 +508,12 @@ pub(crate) struct DescriptorWait {
 pub(crate) enum WaitCondition {
     /// The job `InternalJobId` completes or is stopped.
     Job(InternalJobId),
+    /// The job `InternalJobId` completes or reaches a task suspension point.
+    JobPoint(InternalJobId),
+    /// The task `TaskId` reaches a suspension point or finishes.
+    TaskPoint(TaskId),
+    /// The child process `Pid` completes and records its status.
+    Child(Pid),
     /// The job `InternalJobId` is foregrounded, so a terminal read can consume its input.
     TerminalRead(InternalJobId),
     /// The descriptor has the readiness.

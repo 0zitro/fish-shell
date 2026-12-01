@@ -78,6 +78,7 @@ pub mod trace;
 pub mod tty_handoff;
 pub mod universal_notifier;
 pub mod wait_handle;
+pub mod wait_operation;
 pub mod wildcard;
 
 #[cfg(feature = "gettext-extract")]

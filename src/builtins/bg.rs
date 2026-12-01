@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use crate::parser::{JobControlResolution, JobControlTarget};
 use crate::{builtins::Error, err_fmt, err_str};
 
 use super::prelude::*;
@@ -85,30 +86,57 @@ pub fn bg(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
     let mut job_positions: Vec<usize> = Vec::new();
     let mut seen = HashSet::new();
     for arg in &args[opts.optind..] {
-        let job = if arg.char_at(0) == '%' {
-            let Some(job) = parser.job_from_job_spec(arg) else {
+        let job = match parser.resolve_job_control_operand(arg) {
+            JobControlResolution::Target(JobControlTarget::Job(job)) => job,
+            JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
+                match parser.live_job_of_suspension(&record) {
+                    Some(job) => job,
+                    None => {
+                        err_fmt!("No live target for %s", arg)
+                            .cmd(cmd)
+                            .finish(streams);
+                        retval = Err(STATUS_CMD_ERROR);
+                        continue;
+                    }
+                }
+            }
+            JobControlResolution::Consumed => {
+                err_fmt!("Suspension %s is consumed", arg)
+                    .cmd(cmd)
+                    .finish(streams);
+                retval = Err(STATUS_CMD_ERROR);
+                continue;
+            }
+            JobControlResolution::UnknownHandle => {
+                err_fmt!("%s denotes no suspension", arg)
+                    .cmd(cmd)
+                    .finish(streams);
+                retval = Err(STATUS_CMD_ERROR);
+                continue;
+            }
+            JobControlResolution::UnknownJob => {
                 err_fmt!("No suitable job: %s", arg)
                     .cmd(cmd)
                     .finish(streams);
                 retval = Err(STATUS_CMD_ERROR);
                 continue;
-            };
-            job
-        } else {
-            let pid = match parse_pid(streams, cmd, arg) {
-                Ok(pid) => pid,
-                Err(code) => {
-                    retval = Err(code);
-                    continue;
-                }
-            };
-            match parser.job_get_with_index_from_pid(pid) {
-                Some((_pos, job)) => job,
-                None => {
-                    err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
-                        .cmd(cmd)
-                        .finish(streams);
-                    continue;
+            }
+            JobControlResolution::NotJobControl => {
+                let pid = match parse_pid(streams, cmd, arg) {
+                    Ok(pid) => pid,
+                    Err(code) => {
+                        retval = Err(code);
+                        continue;
+                    }
+                };
+                match parser.job_get_with_index_from_pid(pid) {
+                    Some((_pos, job)) => job,
+                    None => {
+                        err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
+                            .cmd(cmd)
+                            .finish(streams);
+                        continue;
+                    }
                 }
             }
         };

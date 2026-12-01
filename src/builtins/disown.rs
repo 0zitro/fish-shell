@@ -4,14 +4,15 @@ use super::prelude::*;
 use crate::builtins::Error;
 use crate::builtins::HelpOnlyCmdOpts;
 use crate::io::IoStreams;
-use crate::parser::Parser;
-use crate::proc::{Job, add_disowned_job};
+use crate::parser::{JobControlResolution, JobControlTarget, Parser};
+use crate::proc::{Job, SuspensionHandle, add_disowned_job};
 use crate::{err_fmt, err_str};
 use fish_widestring::wstr;
 use nix::sys::signal::{Signal, killpg};
+use std::rc::Rc;
 
 /// Helper for builtin_disown.
-fn disown_job(cmd: &wstr, streams: &mut IoStreams, j: &Job) {
+fn disown_job(cmd: &wstr, streams: &mut IoStreams, parser: &mut Parser, j: &Job) {
     // Nothing to do if already disowned.
     if j.flags().disown_requested {
         return;
@@ -37,7 +38,12 @@ fn disown_job(cmd: &wstr, streams: &mut IoStreams, j: &Job) {
     // Instead, we set a flag and the parser removes the job from the jobs list later.
     j.flags_mut().disown_requested = true;
     add_disowned_job(j);
+
+    // Disowning the entry discards the suspensions that name it; their handles then denote no
+    // suspension.
+    parser.forget_job_suspensions(j.internal_job_id);
 }
+
 /// Builtin for removing jobs from the job list.
 pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> BuiltinResult {
     let opts = HelpOnlyCmdOpts::parse(args, parser, streams)?;
@@ -64,7 +70,7 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
 
         if let Some(job) = job {
             parser.discard_job_tasks(&job);
-            disown_job(cmd, streams, &job);
+            disown_job(cmd, streams, parser, &job);
             retval = Ok(SUCCESS);
         } else {
             err_str!(Error::NO_SUITABLE_JOBS).cmd(cmd).finish(streams);
@@ -76,37 +82,57 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         // If one argument is not a valid pid (i.e. integer >= 0), fail without disowning anything,
         // but still print errors for all of them.
         // Non-existent jobs aren't an error, but information about them is useful.
-        let mut jobs: Vec<_> = args[opts.optind..]
-            .iter()
-            .filter_map(|arg| {
-                if arg.char_at(0) == '%' {
-                    return match parser.job_from_job_spec(arg) {
-                        Some(job) => Some(job),
-                        None => {
-                            err_fmt!("No suitable job: %s", arg)
-                                .cmd(cmd)
-                                .finish(streams);
-                            retval = Err(STATUS_CMD_ERROR);
-                            None
-                        }
-                    };
-                }
-                let pid = match parse_pid(streams, cmd, arg) {
-                    Ok(pid) => pid,
-                    Err(code) => {
-                        retval = Err(code);
-                        return None;
+        let mut jobs: Vec<Rc<Job>> = Vec::new();
+        let mut handles: Vec<SuspensionHandle> = Vec::new();
+        for arg in &args[opts.optind..] {
+            match parser.resolve_job_control_operand(arg) {
+                JobControlResolution::Target(JobControlTarget::Job(job)) => jobs.push(job),
+                JobControlResolution::Target(JobControlTarget::Suspension(record)) => {
+                    if let Some(job) = parser.job_of_suspension(&record) {
+                        jobs.push(job);
                     }
-                };
-                parser.job_get_from_pid(pid).or_else(|| {
-                    // Valid identifier but no such job
-                    err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
+                    handles.push(
+                        SuspensionHandle::parse(arg)
+                            .expect("a suspension operand parses as a handle"),
+                    );
+                }
+                JobControlResolution::Consumed => {
+                    err_fmt!("Suspension %s is consumed", arg)
                         .cmd(cmd)
                         .finish(streams);
-                    None
-                })
-            })
-            .collect();
+                    retval = Err(STATUS_CMD_ERROR);
+                }
+                JobControlResolution::UnknownHandle => {
+                    err_fmt!("%s denotes no suspension", arg)
+                        .cmd(cmd)
+                        .finish(streams);
+                    retval = Err(STATUS_CMD_ERROR);
+                }
+                JobControlResolution::UnknownJob => {
+                    err_fmt!("No suitable job: %s", arg)
+                        .cmd(cmd)
+                        .finish(streams);
+                    retval = Err(STATUS_CMD_ERROR);
+                }
+                JobControlResolution::NotJobControl => {
+                    let pid = match parse_pid(streams, cmd, arg) {
+                        Ok(pid) => pid,
+                        Err(code) => {
+                            retval = Err(code);
+                            continue;
+                        }
+                    };
+                    match parser.job_get_from_pid(pid) {
+                        Some(job) => jobs.push(job),
+                        None => {
+                            err_fmt!(Error::COULD_NOT_FIND_JOB, pid)
+                                .cmd(cmd)
+                                .finish(streams);
+                        }
+                    }
+                }
+            }
+        }
 
         retval?;
 
@@ -115,10 +141,13 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         jobs.sort_unstable_by_key(|job| job.job_id());
         jobs.dedup_by_key(|job| job.job_id());
 
-        // Disown all target jobs.
+        // Disown all target jobs, then discard the suspensions whose handle names no entry.
         for j in jobs {
             parser.discard_job_tasks(&j);
-            disown_job(cmd, streams, &j);
+            disown_job(cmd, streams, parser, &j);
+        }
+        for handle in handles {
+            parser.forget_suspension(handle);
         }
     }
 

@@ -332,6 +332,12 @@ pub(crate) struct StageFrame {
 
     /// The parsed source the stage was built from.
     pub(crate) parsed_source: ParsedSourceRef,
+
+    /// How many blocking operations the task recorded when the stage began.
+    ///
+    /// A stage's own operation is the one at this depth; an operation an enclosing stage records
+    /// stays beneath it.
+    pub(crate) operation_depth: usize,
 }
 
 /// One function call, awaiting the function body.

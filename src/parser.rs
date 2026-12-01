@@ -48,7 +48,7 @@ use fish_common::{
 use fish_util::get_time;
 use fish_widestring::{WExt as _, wcs2bytes};
 use libc::c_int;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write as _;
@@ -392,6 +392,28 @@ pub enum CancelBehavior {
     Clear,
 }
 
+/// The object a job-control operand names: a job table entry or a suspension.
+pub(crate) enum JobControlTarget {
+    /// The job a `%N` spec names.
+    Job(Rc<Job>),
+    /// The suspension a `^H` handle denotes.
+    Suspension(Arc<SuspensionRecord>),
+}
+
+/// The result of resolving a word as a job-control operand.
+pub(crate) enum JobControlResolution {
+    /// The word names a job or a suspension.
+    Target(JobControlTarget),
+    /// The handle's suspension was already consumed.
+    Consumed,
+    /// No suspension in this shell has the handle.
+    UnknownHandle,
+    /// The job spec names no job.
+    UnknownJob,
+    /// The word is neither a suspension handle nor a job spec.
+    NotJobControl,
+}
+
 pub struct Parser {
     pub interactive_initialized: bool,
 
@@ -410,6 +432,13 @@ pub struct Parser {
 
     /// The completed background jobs whose stages are all tasks, in completion order.
     task_job_completions: Vec<TaskJobCompletion>,
+
+    /// The task-only jobs whose status a wait collected while the job entry was still live.
+    ///
+    /// A wait observes a job that completed during the same scheduler pass, before the cleanup
+    /// records its completion; the marker says the status is already collected, so the cleanup
+    /// records no completion a later wait would observe a second time.
+    collected_job_statuses: BTreeSet<InternalJobId>,
 
     /// The suspensions whose shell ends are open, for a later `resume`.
     suspensions: BTreeMap<SuspensionHandle, Arc<SuspensionRecord>>,
@@ -504,6 +533,7 @@ impl Parser {
             job_list: Default::default(),
             wait_handles: Default::default(),
             task_job_completions: Vec::new(),
+            collected_job_statuses: BTreeSet::new(),
             suspensions: Default::default(),
             stage_handoffs: Default::default(),
             tasks,
@@ -1175,6 +1205,69 @@ impl Parser {
         }
     }
 
+    /// Resolve a word a job-control verb reads as a suspension handle or a job spec.
+    ///
+    /// The verbs share this lookup because a handle and a job spec name the same kind of target
+    /// for `fg`, `bg`, `kill` and `disown`, while only the kernel can resolve the handle.
+    pub(crate) fn resolve_job_control_operand(&self, word: &wstr) -> JobControlResolution {
+        if let Some(handle) = SuspensionHandle::parse(word) {
+            return match self.find_suspension(handle) {
+                SuspensionResolution::Available(record) => {
+                    JobControlResolution::Target(JobControlTarget::Suspension(record))
+                }
+                SuspensionResolution::Consumed => JobControlResolution::Consumed,
+                SuspensionResolution::Unknown => JobControlResolution::UnknownHandle,
+            };
+        }
+        if word.char_at(0) == '%' {
+            return match self.job_from_job_spec(word) {
+                Some(job) => JobControlResolution::Target(JobControlTarget::Job(job)),
+                None => JobControlResolution::UnknownJob,
+            };
+        }
+        JobControlResolution::NotJobControl
+    }
+
+    /// Return the job entry a suspension names, whether or not the entry still has a live stage.
+    pub(crate) fn job_of_suspension(&self, record: &SuspensionRecord) -> Option<Rc<Job>> {
+        record.job().and_then(|job| self.job_with_internal_id(job))
+    }
+
+    /// Return the job a suspension names while a stage of it is live.
+    ///
+    /// A process-directed verb needs a target; a suspension whose job entry has no live task or
+    /// process still resolves for its descriptors but has no process to act on.
+    pub(crate) fn live_job_of_suspension(&self, record: &SuspensionRecord) -> Option<Rc<Job>> {
+        self.job_of_suspension(record)
+            .filter(|job| self.job_has_live_stage(job))
+    }
+
+    /// Return whether a stage of `job` is live, in the sense of §4.5.
+    pub(crate) fn job_has_live_stage(&self, job: &Job) -> bool {
+        job.processes()
+            .iter()
+            .any(|process| match process.task_id.get() {
+                Some(task_id) => self
+                    .task_lifecycle_of(*task_id)
+                    .is_some_and(|lifecycle| lifecycle != TaskLifecycle::Finished),
+                None => !process.is_completed(),
+            })
+    }
+
+    /// Remove the suspension `handle` denotes and return it.
+    pub(crate) fn forget_suspension(
+        &mut self,
+        handle: SuspensionHandle,
+    ) -> Option<Arc<SuspensionRecord>> {
+        self.suspensions.remove(&handle)
+    }
+
+    /// Remove every suspension that names the job `job`.
+    pub(crate) fn forget_job_suspensions(&mut self, job: InternalJobId) {
+        self.suspensions
+            .retain(|_, record| record.job() != Some(job));
+    }
+
     /// Return the job the job spec `%N` names, or `None` when the spec denotes no job.
     pub(crate) fn job_from_job_spec(&self, spec: &wstr) -> Option<Rc<Job>> {
         let job_id = job_id_from_spec(spec)?;
@@ -1747,6 +1840,18 @@ impl Parser {
             WaitCondition::Job(job_id) => self.job_with_internal_id(*job_id).is_none_or(|job| {
                 job.is_completed() || job.is_stopped() || self.job_is_suspended(&job)
             }),
+            WaitCondition::JobPoint(job_id) => self
+                .job_with_internal_id(*job_id)
+                .is_none_or(|job| job.is_completed() || self.job_is_suspended(&job)),
+            WaitCondition::TaskPoint(task_id) => {
+                self.task_lifecycle_of(*task_id).is_none_or(|lifecycle| {
+                    matches!(
+                        lifecycle,
+                        TaskLifecycle::Blocked | TaskLifecycle::Suspended | TaskLifecycle::Finished
+                    )
+                })
+            }
+            WaitCondition::Child(pid) => self.wait_handle_status(*pid).is_some(),
             WaitCondition::TerminalRead(job_id) => self
                 .job_with_internal_id(*job_id)
                 .is_none_or(|job| job.is_foreground()),
@@ -1955,10 +2060,13 @@ impl Parser {
         self.task_mut(id).and_then(Task::take_operation)
     }
 
-    /// Return whether the current task's stage has a blocking operation left.
-    pub(crate) fn current_task_has_operation(&self) -> bool {
+    /// Return how many blocking operations the current task's stages record.
+    ///
+    /// A stage compares this before and after a builtin runs: a builtin that starts an operation
+    /// adds one, while the operations an enclosing stage already records stay beneath it.
+    pub(crate) fn current_task_operation_count(&self) -> usize {
         self.task(self.current_task_id())
-            .is_some_and(Task::has_operation)
+            .map_or(0, Task::operation_count)
     }
 
     /// Start a task from the current task's store and return its identity.
@@ -1999,9 +2107,48 @@ impl Parser {
         &mut self.wait_handles
     }
 
+    /// Return the recorded status of the child process `pid`.
+    ///
+    /// A completed child's handle is in the store; a running child's handle is recorded by its
+    /// process, so the wait condition sees the same handle the observation will.
+    pub(crate) fn wait_handle_status(&self, pid: Pid) -> Option<c_int> {
+        if let Some(handle) = self.wait_handles.get_by_pid(pid)
+            && let Some(status) = handle.status()
+        {
+            return Some(status);
+        }
+        for job in &self.job_list {
+            for process in job.processes() {
+                if process.pid() == Some(pid)
+                    && let Some(handle) = process.wait_handle()
+                    && let Some(status) = handle.status()
+                {
+                    return Some(status);
+                }
+            }
+        }
+        None
+    }
+
     /// Record the completion of a background job whose stages are all tasks.
     pub(crate) fn record_task_job_completion(&mut self, completion: TaskJobCompletion) {
+        if self
+            .collected_job_statuses
+            .remove(&completion.internal_job_id)
+        {
+            return;
+        }
         self.task_job_completions.push(completion);
+    }
+
+    /// Record that a wait collected the status of the task-only job `internal_job_id`.
+    pub(crate) fn mark_job_status_collected(&mut self, internal_job_id: InternalJobId) {
+        self.collected_job_statuses.insert(internal_job_id);
+    }
+
+    /// Forget the collected-status marker of the job `internal_job_id` once its entry is gone.
+    pub(crate) fn forget_collected_job_status(&mut self, internal_job_id: InternalJobId) {
+        self.collected_job_statuses.remove(&internal_job_id);
     }
 
     /// Return the recorded task-only job completions in completion order.

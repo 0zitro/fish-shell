@@ -423,7 +423,11 @@ impl ExecutionContext {
                                 );
                                 frame.suspension_present =
                                     ctx.parser().job_has_suspension(frame.job.internal_job_id);
-                                return Self::push_stage_frame(frame, stage);
+                                return Self::push_stage_frame(
+                                    ctx.parser().current_task_operation_count(),
+                                    frame,
+                                    stage,
+                                );
                             }
                             Ok(None) => {
                                 frame.processes_launched += 1;
@@ -475,7 +479,11 @@ impl ExecutionContext {
                                         frame.suspension_present = ctx
                                             .parser()
                                             .job_has_suspension(frame.job.internal_job_id);
-                                        return Self::push_stage_frame(frame, stage);
+                                        return Self::push_stage_frame(
+                                            ctx.parser().current_task_operation_count(),
+                                            frame,
+                                            stage,
+                                        );
                                     }
                                     Ok(None) => {
                                         frame.processes_launched += 1;
@@ -602,7 +610,11 @@ impl ExecutionContext {
         }
     }
 
-    fn push_stage_frame(frame: &JobFrame, stage: PendingStage) -> FrameAction {
+    fn push_stage_frame(
+        operation_depth: usize,
+        frame: &JobFrame,
+        stage: PendingStage,
+    ) -> FrameAction {
         let process = &frame.job.processes()[stage.process_index];
         let parsed_source = match &process.typ {
             ProcessType::Builtin => frame.parsed_source.clone(),
@@ -624,6 +636,7 @@ impl ExecutionContext {
             job_group_before: None,
             output_bufferfill: None,
             parsed_source,
+            operation_depth,
         })))
     }
 
@@ -750,7 +763,7 @@ impl ExecutionContext {
         if frame.stage_completed {
             return FrameAction::Done(EndExecutionReason::Ok);
         }
-        if ctx.parser().current_task_has_operation() {
+        if ctx.parser().current_task_operation_count() > frame.operation_depth {
             return self.step_stage_frame_operation(ctx, frame);
         }
         if let Some(reason) = child_result {
@@ -842,6 +855,7 @@ impl ExecutionContext {
             ProcessType::Builtin => {
                 let chain = frame.stage.chain.clone();
                 let previous_pending_job = ctx.parser().current_stage_job();
+                let operation_depth = ctx.parser().current_task_operation_count();
                 ctx.parser()
                     .set_pending_stage_job(Some(frame.job.internal_job_id));
                 let (status, segments) =
@@ -853,7 +867,7 @@ impl ExecutionContext {
                     Some(status.status_value())
                 };
                 self.restore_builtin_stage_scope(ctx, frame);
-                if ctx.parser().current_task_has_operation() {
+                if ctx.parser().current_task_operation_count() > operation_depth {
                     debug_assert!(
                         segments.is_empty(),
                         "a builtin that starts an operation writes no captured output"
@@ -3419,6 +3433,14 @@ fn step_stage_operation(parser: &mut Parser) -> OperationStep {
             StageOperation::Resume(resume) => {
                 crate::builtins::resume::step_resume_operation(parser, resume)
             }
+            StageOperation::Wait(wait) => match wait.step(parser) {
+                crate::wait_operation::WaitOperationStep::Done(status) => {
+                    OperationStep::Done(Some(status))
+                }
+                crate::wait_operation::WaitOperationStep::Blocked(reason) => {
+                    OperationStep::Blocked(reason)
+                }
+            },
             StageOperation::TerminalRead(terminal) => {
                 step_terminal_read_operation(parser, terminal)
             }

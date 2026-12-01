@@ -1937,6 +1937,7 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
     });
     for j in completed_jobs {
         save_wait_handle_for_completed_job(&j, parser.mut_wait_handles());
+        parser.forget_collected_job_status(j.internal_job_id);
     }
 
     // Emit calls to fish_job_summary.
