@@ -57,8 +57,8 @@ echo resumed_to_completion=$status
 # CHECK: second_segment=three
 # CHECK: resumed_to_completion=0
 
-# The pull iterator of §13.8 yields each element through a fresh suspension, and resume continues
-# the loop and function frames.
+# The pull iterator yields each element through a fresh suspension, and resume continues the loop
+# and function frames.
 function task_suspension_counter
     set -l n 0
     while true

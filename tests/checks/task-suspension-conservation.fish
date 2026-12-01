@@ -93,7 +93,8 @@ function form_task_child_killed
     builtin wait %$spec 2>/dev/null
     set -l parent_status $status
     # The child survives as a tracked job; its wait handle is the process identifier, whose recorded
-    # status outlives the entry (§8.1), so the collection does not race the entry's removal.
+    # status outlives the entry, while a job spec is waitable only while the entry exists, so the
+    # collection does not race the entry's removal.
     set -l tracked 1
     builtin jobs -q %$child_spec 2>/dev/null
     or set tracked 0

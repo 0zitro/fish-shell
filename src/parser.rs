@@ -2661,7 +2661,8 @@ mod tests {
         )
     }
 
-    /// Return whether the live-stage aggregate of decision 21 reports `states` as stopped.
+    /// Return whether the live stages of `states` are stopped: every live stage stopped and at least
+    /// one stopped.
     fn reference_job_is_stopped(states: &[StageState]) -> bool {
         states.iter().any(|state| stage_is_stopped(*state))
             && states.iter().all(|state| {
