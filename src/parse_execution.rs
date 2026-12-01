@@ -3559,6 +3559,7 @@ impl Parser {
         let frames_empty = frames.is_empty();
 
         let previous_task = self.current_task_id();
+        let operation_depth = self.task(task_id).map_or(0, |task| task.operation_count());
         self.set_current_task(task_id);
         if let Some(task) = self.task_mut(task_id) {
             let _ = task.transition_lifecycle_to(TaskLifecycle::Running);
@@ -3596,7 +3597,10 @@ impl Parser {
             } else {
                 Some(status.status_value())
             };
-            if self.task(task_id).is_some_and(|task| task.has_operation()) {
+            if self
+                .task(task_id)
+                .is_some_and(|task| task.operation_count() > operation_depth)
+            {
                 debug_assert!(
                     transfers.is_empty(),
                     "a builtin that starts an operation writes no captured output"

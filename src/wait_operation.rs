@@ -382,9 +382,7 @@ impl TaskWaitOperation {
             }
         }
         if conditions.is_empty() {
-            // Every unobserved event reports an unconditional status; a step that saw none cannot
-            // wait for one, so the wait ends rather than blocks on nothing.
-            return self.finish();
+            unreachable!("an unobserved event records a condition or reports its status");
         }
         WaitOperationStep::Blocked(WaitReason::composed(conditions))
     }
