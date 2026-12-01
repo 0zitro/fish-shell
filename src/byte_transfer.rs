@@ -160,6 +160,9 @@ impl ByteTransfer {
                 None
             }
             (TransferSource::Memory { bytes, offset }, TransferSink::Discard) => {
+                if *offset == bytes.len() {
+                    return Some(TransferStep::Complete);
+                }
                 *offset = bytes.len();
                 None
             }
@@ -326,4 +329,141 @@ fn read_descriptor(fd: RawFd, buffer: &mut [u8]) -> Result<usize, nix::Error> {
     // SAFETY: the descriptor belongs to the operation and outlives this call.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     read(fd, buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fds::make_fd_nonblocking;
+    use nix::unistd::pipe;
+    use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+
+    /// Create a pipe with `capacity` bytes of capacity, when given, and nonblocking ends.
+    fn pipe_with(capacity: Option<libc::c_int>) -> (OwnedFd, OwnedFd) {
+        let (read, write) = pipe().expect("a pipe");
+        for fd in [&read, &write] {
+            make_fd_nonblocking(fd.as_raw_fd()).expect("a nonblocking end");
+        }
+        if let Some(capacity) = capacity {
+            // SAFETY: the descriptor is an open pipe; F_SETPIPE_SZ only sets its capacity.
+            let result = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETPIPE_SZ, capacity) };
+            assert!(result >= 0, "the pipe capacity is set");
+        }
+        (read, write)
+    }
+
+    /// Read the bytes the pipe holds now, without waiting.
+    fn drain(read: &OwnedFd) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            match nix::unistd::read(read.as_fd(), &mut buffer) {
+                Ok(0) | Err(nix::Error::EAGAIN) => return bytes,
+                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                Err(error) => panic!("a pipe read failed: {error}"),
+            }
+        }
+    }
+
+    /// A run of bytes with a non-repeating content pattern.
+    fn bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    #[test]
+    fn test_memory_transfer_moves_every_byte_over_a_small_pipe() {
+        const DATA_LEN: usize = 10_000;
+        let (read, write) = pipe_with(Some(4096));
+        let data = bytes(DATA_LEN);
+        let mut transfer = ByteTransfer::memory(
+            Arc::new(data.clone()),
+            TransferSink::Descriptor(write.as_raw_fd()),
+        );
+        assert!(transfer.has_pending_bytes());
+
+        let mut moved = Vec::new();
+        for _ in 0..64 {
+            match transfer.step() {
+                TransferStep::Complete => break,
+                TransferStep::Wait(wait) => {
+                    assert_eq!(wait.readiness, Readiness::Writable);
+                    moved.extend(drain(&read));
+                }
+                other => panic!("a memory transfer failed: {other:?}"),
+            }
+        }
+        moved.extend(drain(&read));
+        assert_eq!(moved, data, "the transfer moves every byte once");
+        assert!(!transfer.has_pending_bytes());
+    }
+
+    #[test]
+    fn test_memory_transfer_reports_a_closed_sink() {
+        // The shell ignores SIGPIPE; the test process would otherwise be terminated by the write.
+        // SAFETY: setting the disposition of SIGPIPE is process-wide and idempotent.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+        let (read, write) = pipe_with(None);
+        drop(read);
+        let mut transfer = ByteTransfer::memory(
+            Arc::new(bytes(2 * TRANSFER_CHUNK)),
+            TransferSink::Descriptor(write.as_raw_fd()),
+        );
+        assert_eq!(
+            transfer.step(),
+            TransferStep::Failed(TransferFailure::Descriptor(libc::EPIPE))
+        );
+    }
+
+    #[test]
+    fn test_descriptor_transfer_splices_every_byte_into_a_small_pipe() {
+        let data = bytes(10_000);
+        let (source_read, source_write) = pipe_with(None);
+        nix::unistd::write(source_write.as_fd(), &data).expect("the source pipe takes the data");
+        drop(source_write);
+        let (sink_read, sink_write) = pipe_with(Some(4096));
+        let mut transfer = ByteTransfer::descriptor(
+            source_read.as_raw_fd(),
+            TransferSink::Descriptor(sink_write.as_raw_fd()),
+        );
+
+        let mut moved = Vec::new();
+        for _ in 0..64 {
+            match transfer.step() {
+                TransferStep::Complete => break,
+                TransferStep::Wait(wait) => {
+                    assert_eq!(wait.readiness, Readiness::Writable);
+                    moved.extend(drain(&sink_read));
+                }
+                other => panic!("a descriptor transfer failed: {other:?}"),
+            }
+        }
+        moved.extend(drain(&sink_read));
+        assert_eq!(moved, data, "the transfer moves every byte once");
+    }
+
+    #[test]
+    fn test_descriptor_transfer_discards_every_byte() {
+        let data = bytes(10_000);
+        let (read, write) = pipe_with(None);
+        nix::unistd::write(write.as_fd(), &data).expect("the pipe takes the data");
+        drop(write);
+        let mut transfer = ByteTransfer::descriptor(read.as_raw_fd(), TransferSink::Discard);
+        for _ in 0..64 {
+            match transfer.step() {
+                TransferStep::Complete => break,
+                TransferStep::Wait(_) => continue,
+                other => panic!("a discard transfer failed: {other:?}"),
+            }
+        }
+        assert!(drain(&read).is_empty(), "the transfer drains the source");
+    }
+
+    #[test]
+    fn test_memory_transfer_discards_every_byte() {
+        let mut discard = ByteTransfer::memory(Arc::new(bytes(10_000)), TransferSink::Discard);
+        assert_eq!(discard.step(), TransferStep::Complete);
+        assert!(!discard.has_pending_bytes());
+    }
 }
