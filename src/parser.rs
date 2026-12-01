@@ -1680,6 +1680,17 @@ impl Parser {
         }
     }
 
+    /// Block the task `id` on `reason`, as the evaluator does when its operation waits.
+    ///
+    /// A test records a reachable blocked state without evaluating an operation.
+    #[cfg(test)]
+    pub(crate) fn block_task_for_test(&mut self, id: TaskId, reason: WaitReason) {
+        if let Some(task) = self.task_mut(id) {
+            let _ = task.transition_lifecycle_to(TaskLifecycle::Blocked);
+        }
+        self.scheduler.block(id, reason);
+    }
+
     /// Return whether the evaluator runs the session task.
     pub(crate) fn current_task_is_session(&self) -> bool {
         self.current_task == self.session_task
@@ -2608,12 +2619,161 @@ mod tests {
         prelude::*,
         reader::{fake_scoped_reader, reader_reset_interrupted},
         signal::{signal_clear_cancel, signal_reset_handlers, signal_set_handlers},
+        task::{TaskLifecycle, WaitReason},
         tests::prelude::*,
     };
     use fish_wcstringutil::join_strings;
     use fish_widestring::str2wcstring;
     use libc::SIGINT;
+    use std::rc::Rc;
     use std::time::Duration;
+
+    /// One live stage state a job can be in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum StageState {
+        FinishedTask,
+        RunningTask,
+        SuspendedTask,
+        TerminalReadTask,
+        CompletedProcess,
+        StoppedProcess,
+        RunningProcess,
+    }
+
+    const STAGE_STATES: [StageState; 7] = [
+        StageState::FinishedTask,
+        StageState::RunningTask,
+        StageState::SuspendedTask,
+        StageState::TerminalReadTask,
+        StageState::CompletedProcess,
+        StageState::StoppedProcess,
+        StageState::RunningProcess,
+    ];
+
+    /// The status every process stage records.
+    const PROCESS_STATUS: libc::c_int = 7;
+
+    /// Return whether `state` is a stopped stage.
+    fn stage_is_stopped(state: StageState) -> bool {
+        matches!(
+            state,
+            StageState::SuspendedTask | StageState::TerminalReadTask | StageState::StoppedProcess
+        )
+    }
+
+    /// Return whether the live-stage aggregate of decision 21 reports `states` as stopped.
+    fn reference_job_is_stopped(states: &[StageState]) -> bool {
+        states.iter().any(|state| stage_is_stopped(*state))
+            && states.iter().all(|state| {
+                *state == StageState::FinishedTask
+                    || *state == StageState::CompletedProcess
+                    || stage_is_stopped(*state)
+            })
+    }
+
+    /// Build a job whose stages are in `states`, with point and process statuses fixed.
+    fn build_job(parser: &mut Parser, states: &[StageState]) -> Rc<crate::proc::Job> {
+        let mut processes = Vec::with_capacity(states.len());
+        for &state in states {
+            let mut process = crate::proc::Process::new();
+            process
+                .status
+                .set(crate::proc::ProcStatus::from_exit_code(PROCESS_STATUS));
+            match state {
+                StageState::FinishedTask
+                | StageState::RunningTask
+                | StageState::SuspendedTask
+                | StageState::TerminalReadTask => {
+                    process.is_task_stage = true;
+                    let task_id = parser.create_task();
+                    let lifecycle = match state {
+                        StageState::FinishedTask => TaskLifecycle::Finished,
+                        StageState::SuspendedTask => TaskLifecycle::Suspended,
+                        StageState::RunningTask | StageState::TerminalReadTask => {
+                            TaskLifecycle::Runnable
+                        }
+                        _ => unreachable!(),
+                    };
+                    let task = parser.task_mut(task_id).expect("the created task");
+                    let _ = task.transition_lifecycle_to(lifecycle);
+                    let _ = process.task_id.set(task_id);
+                }
+                StageState::CompletedProcess => process.completed.store(true),
+                StageState::StoppedProcess => process.stopped.store(true),
+                StageState::RunningProcess => {}
+            }
+            processes.push(process);
+        }
+        let last = processes.len() - 1;
+        processes[0].is_first_in_job = true;
+        processes[last].is_last_in_job = true;
+        let mut job =
+            crate::proc::Job::new(crate::proc::JobProperties::default(), L!("job").to_owned());
+        *job.processes_mut() = processes.into_boxed_slice();
+        let job = Rc::new(job);
+
+        let previous = parser.current_task_id();
+        for (index, &state) in states.iter().enumerate() {
+            let Some(task_id) = job.processes()[index].task_id.get().copied() else {
+                continue;
+            };
+            if state == StageState::TerminalReadTask {
+                parser.block_task_for_test(task_id, WaitReason::terminal_read(job.internal_job_id));
+            }
+            parser.set_current_task(task_id);
+            parser.set_last_statuses(crate::env::Statuses::just(10 + index as libc::c_int));
+        }
+        parser.set_current_task(previous);
+        job
+    }
+
+    #[test]
+    #[serial]
+    fn test_job_stopped_state_is_the_live_stage_aggregate() {
+        test_init();
+        let mut parser = TestParser::new();
+        let mut products: Vec<Vec<StageState>> = Vec::new();
+        for length in 1..=3 {
+            let cases = STAGE_STATES.len().pow(length as u32);
+            for case in 0..cases {
+                let mut digits = case;
+                let mut states = Vec::with_capacity(length);
+                for _ in 0..length {
+                    states.push(STAGE_STATES[digits % STAGE_STATES.len()]);
+                    digits /= STAGE_STATES.len();
+                }
+                products.push(states);
+            }
+        }
+        assert_eq!(products.len(), 7 + 7 * 7 + 7 * 7 * 7);
+
+        for states in &products {
+            let job = build_job(&mut parser, states);
+            assert_eq!(
+                parser.job_is_suspended(&job),
+                reference_job_is_stopped(states),
+                "the stopped aggregate of {states:?}"
+            );
+            let expected_status = states
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, state)| {
+                    matches!(
+                        state,
+                        StageState::SuspendedTask | StageState::TerminalReadTask
+                    )
+                    .then_some(10 + index as libc::c_int)
+                })
+                .unwrap_or(PROCESS_STATUS);
+            assert_eq!(
+                parser.job_suspended_status(&job),
+                Some(expected_status),
+                "the stopped status of {states:?}"
+            );
+        }
+    }
+
     #[test]
     #[serial]
     fn test_parser() {

@@ -365,36 +365,160 @@ mod tests {
         }
     }
 
+    /// Read at most `limit` bytes the pipe holds now, without waiting.
+    fn drain_at_most(read: &OwnedFd, limit: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 8192];
+        while bytes.len() < limit {
+            let want = (limit - bytes.len()).min(buffer.len());
+            match nix::unistd::read(read.as_fd(), &mut buffer[..want]) {
+                Ok(0) | Err(nix::Error::EAGAIN) => return bytes,
+                Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+                Err(error) => panic!("a pipe read failed: {error}"),
+            }
+        }
+        bytes
+    }
+
+    /// The deterministic drain schedule of one transfer: the next amount the sink is allowed to
+    /// take when the transfer waits.
+    struct DrainSchedule(u64);
+
+    impl DrainSchedule {
+        /// Return the first schedule at `seed`.
+        fn new(seed: u64) -> DrainSchedule {
+            DrainSchedule(seed)
+        }
+
+        /// Return the next drain amount for a sink of `capacity` bytes.
+        fn next(&mut self, capacity: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let choices = [
+                1,
+                TRANSFER_CHUNK - 1,
+                TRANSFER_CHUNK,
+                TRANSFER_CHUNK + 1,
+                capacity,
+            ];
+            choices[(self.0 >> 33) as usize % choices.len()]
+        }
+    }
+
+    /// Move every byte of `transfer` into the pipe whose read end is `read`, draining on `seed`'s
+    /// schedule, and return the byte sequence the sink received.
+    fn move_all(mut transfer: ByteTransfer, read: &OwnedFd, capacity: usize, seed: u64) -> Vec<u8> {
+        let mut schedule = DrainSchedule::new(seed);
+        let mut moved = Vec::new();
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(steps <= 100_000, "the transfer terminates");
+            match transfer.step() {
+                TransferStep::Complete => {
+                    moved.extend(drain(read));
+                    assert!(!transfer.has_pending_bytes());
+                    return moved;
+                }
+                TransferStep::Wait(wait) => {
+                    assert_eq!(
+                        wait.readiness,
+                        Readiness::Writable,
+                        "a full sink is the wait"
+                    );
+                    let limit = schedule.next(capacity);
+                    moved.extend(drain_at_most(read, limit));
+                }
+                TransferStep::Failed(failure) => panic!("the transfer failed: {failure:?}"),
+            }
+        }
+    }
+
     /// A run of bytes with a non-repeating content pattern.
     fn bytes(len: usize) -> Vec<u8> {
         (0..len).map(|index| (index % 251) as u8).collect()
     }
 
     #[test]
-    fn test_memory_transfer_moves_every_byte_over_a_small_pipe() {
-        const DATA_LEN: usize = 10_000;
-        let (read, write) = pipe_with(Some(4096));
-        let data = bytes(DATA_LEN);
-        let mut transfer = ByteTransfer::memory(
-            Arc::new(data.clone()),
-            TransferSink::Descriptor(write.as_raw_fd()),
-        );
-        assert!(transfer.has_pending_bytes());
+    fn test_transfer_is_chunking_invariant() {
+        // The sink's byte sequence is the source's for every run length, pipe capacity and drain
+        // schedule: the kernel's chunking and the caller's drain granularity are not observable.
+        let capacities = [TRANSFER_CHUNK, 2 * TRANSFER_CHUNK];
+        let lengths = [
+            0,
+            1,
+            TRANSFER_CHUNK - 1,
+            TRANSFER_CHUNK,
+            TRANSFER_CHUNK + 1,
+            2 * TRANSFER_CHUNK,
+            10 * TRANSFER_CHUNK,
+        ];
+        let seeds = [1_u64, 2, 3];
 
-        let mut moved = Vec::new();
-        for _ in 0..64 {
-            match transfer.step() {
-                TransferStep::Complete => break,
-                TransferStep::Wait(wait) => {
-                    assert_eq!(wait.readiness, Readiness::Writable);
-                    moved.extend(drain(&read));
+        for capacity in capacities {
+            let capacity_fd = capacity as libc::c_int;
+            for seed in seeds {
+                for &length in &lengths {
+                    let data = bytes(length);
+
+                    let (read, write) = pipe_with(Some(capacity_fd));
+                    let moved = move_all(
+                        ByteTransfer::memory(
+                            Arc::new(data.clone()),
+                            TransferSink::Descriptor(write.as_raw_fd()),
+                        ),
+                        &read,
+                        capacity,
+                        seed,
+                    );
+                    assert_eq!(moved, data, "a memory source keeps every byte in order");
+
+                    let (source_read, source_write) = pipe_with(None);
+                    if length > 0 {
+                        nix::unistd::write(source_write.as_fd(), &data)
+                            .expect("the source pipe takes the data");
+                    }
+                    drop(source_write);
+                    let (read, write) = pipe_with(Some(capacity_fd));
+                    let moved = move_all(
+                        ByteTransfer::descriptor(
+                            source_read.as_raw_fd(),
+                            TransferSink::Descriptor(write.as_raw_fd()),
+                        ),
+                        &read,
+                        capacity,
+                        seed,
+                    );
+                    assert_eq!(moved, data, "a descriptor source keeps every byte in order");
                 }
-                other => panic!("a memory transfer failed: {other:?}"),
             }
         }
-        moved.extend(drain(&read));
-        assert_eq!(moved, data, "the transfer moves every byte once");
-        assert!(!transfer.has_pending_bytes());
+
+        // The prefix at every boundary is the source's prefix: a cut does not change the bytes
+        // that precede it.
+        let long = bytes(4 * TRANSFER_CHUNK);
+        for cut in [
+            0,
+            1,
+            TRANSFER_CHUNK - 1,
+            TRANSFER_CHUNK,
+            TRANSFER_CHUNK + 1,
+            2 * TRANSFER_CHUNK,
+        ] {
+            let (read, write) = pipe_with(Some(TRANSFER_CHUNK as libc::c_int));
+            let moved = move_all(
+                ByteTransfer::memory(
+                    Arc::new(long[..cut].to_vec()),
+                    TransferSink::Descriptor(write.as_raw_fd()),
+                ),
+                &read,
+                TRANSFER_CHUNK,
+                7,
+            );
+            assert_eq!(moved, long[..cut], "the transfer's prefix at cut {cut}");
+        }
     }
 
     #[test]
@@ -414,33 +538,6 @@ mod tests {
             transfer.step(),
             TransferStep::Failed(TransferFailure::Descriptor(libc::EPIPE))
         );
-    }
-
-    #[test]
-    fn test_descriptor_transfer_splices_every_byte_into_a_small_pipe() {
-        let data = bytes(10_000);
-        let (source_read, source_write) = pipe_with(None);
-        nix::unistd::write(source_write.as_fd(), &data).expect("the source pipe takes the data");
-        drop(source_write);
-        let (sink_read, sink_write) = pipe_with(Some(4096));
-        let mut transfer = ByteTransfer::descriptor(
-            source_read.as_raw_fd(),
-            TransferSink::Descriptor(sink_write.as_raw_fd()),
-        );
-
-        let mut moved = Vec::new();
-        for _ in 0..64 {
-            match transfer.step() {
-                TransferStep::Complete => break,
-                TransferStep::Wait(wait) => {
-                    assert_eq!(wait.readiness, Readiness::Writable);
-                    moved.extend(drain(&sink_read));
-                }
-                other => panic!("a descriptor transfer failed: {other:?}"),
-            }
-        }
-        moved.extend(drain(&sink_read));
-        assert_eq!(moved, data, "the transfer moves every byte once");
     }
 
     #[test]

@@ -630,6 +630,16 @@ pub struct JobFlags {
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct InternalJobId(u64);
 
+#[cfg(test)]
+impl InternalJobId {
+    /// Return the identity of a job a test records without a job table.
+    ///
+    /// The table issues the same shape starting at one, so a test states a reachable identity.
+    pub(crate) fn test_job(id: u64) -> InternalJobId {
+        InternalJobId(id)
+    }
+}
+
 /// A shell-local identifier for one suspension, written as `^N`. A value is never reused.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SuspensionHandle(u64);
@@ -1953,9 +1963,13 @@ const CRASHSIGNALS: [libc::c_int; 6] = [SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV
 
 #[cfg(test)]
 mod tests {
-    use super::{SuspensionDirection, SuspensionForm, SuspensionHandle, SuspensionRecord};
+    use super::{
+        InternalJobId, SuspensionAvailability, SuspensionDirection, SuspensionForm,
+        SuspensionHandle, SuspensionRecord,
+    };
+    use crate::task::TaskId;
     use fish_widestring::{L, ToWString as _};
-    use std::os::fd::AsRawFd as _;
+    use std::sync::Arc;
 
     #[test]
     fn test_suspension_handle_parse_and_render() {
@@ -1966,26 +1980,125 @@ mod tests {
         assert_eq!(SuspensionHandle::parse(L!("^1x")), None);
     }
 
-    #[test]
-    fn test_suspension_consumption_happens_once() {
-        let record = SuspensionRecord::new(SuspensionForm::Stream);
+    /// One operation a suspension consumer can apply; two aliases apply it to one record.
+    #[derive(Clone, Copy, Debug)]
+    enum ConsumerOp {
+        Consume,
+        Find,
+        TakeDescriptor,
+        TakeAllDescriptors,
+        TakeContinuation,
+    }
 
-        assert!(record.consume());
-        assert!(!record.consume());
+    const CONSUMER_OPS: [ConsumerOp; 5] = [
+        ConsumerOp::Consume,
+        ConsumerOp::Find,
+        ConsumerOp::TakeDescriptor,
+        ConsumerOp::TakeAllDescriptors,
+        ConsumerOp::TakeContinuation,
+    ];
+
+    /// The affine-cell reference: one availability flip, one take per datum.
+    #[derive(Clone, Copy, Debug)]
+    struct AffineCell {
+        available: bool,
+        descriptor: bool,
+        continuation: bool,
+    }
+
+    /// Return a record with one descriptor, one continuation and one job link, shared by two aliases.
+    fn shared_record() -> [Arc<SuspensionRecord>; 2] {
+        let (_read_end, write_end) = nix::unistd::pipe().expect("a pipe");
+        let record = SuspensionRecord::new(SuspensionForm::Task);
+        record.record_descriptor(0, SuspensionDirection::In, write_end);
+        record.record_continuation(TaskId::test_identity(1, 1));
+        record.record_job(InternalJobId::test_job(1));
+        let shared = Arc::new(record);
+        [Arc::clone(&shared), shared]
+    }
+
+    /// Apply `operation` through `alias` and compare the result with the model.
+    fn apply(
+        aliases: &[Arc<SuspensionRecord>; 2],
+        alias: usize,
+        operation: ConsumerOp,
+        cell: &mut AffineCell,
+    ) {
+        let record = &aliases[alias];
+        match operation {
+            ConsumerOp::Consume => {
+                assert_eq!(record.consume(), cell.available);
+                cell.available = false;
+            }
+            ConsumerOp::Find => {
+                assert_eq!(
+                    record.availability() == SuspensionAvailability::Available,
+                    cell.available
+                );
+            }
+            ConsumerOp::TakeDescriptor => {
+                assert_eq!(record.take_descriptor(0).is_some(), cell.descriptor);
+                cell.descriptor = false;
+            }
+            ConsumerOp::TakeAllDescriptors => {
+                assert_eq!(!record.take_all_descriptors().is_empty(), cell.descriptor);
+                cell.descriptor = false;
+            }
+            ConsumerOp::TakeContinuation => {
+                assert_eq!(record.take_continuation().is_some(), cell.continuation);
+                cell.continuation = false;
+            }
+        }
+        assert!(
+            record.job().is_some(),
+            "the job link is recorded for the record's life"
+        );
+        assert_eq!(
+            record.continuation_task().is_some(),
+            cell.continuation,
+            "the continuation is recorded until it is taken"
+        );
     }
 
     #[test]
-    fn test_suspension_record_takes_each_descriptor_once() {
-        let (_read_end, write_end) = nix::unistd::pipe().expect("a pipe");
-        let write_descriptor = write_end.as_raw_fd();
-        let record = SuspensionRecord::new(SuspensionForm::Command);
-        record.record_descriptor(libc::STDIN_FILENO, SuspensionDirection::In, write_end);
-
-        let (direction, recorded) = record
-            .take_descriptor(libc::STDIN_FILENO)
-            .expect("the recorded descriptor");
-        assert_eq!(direction, SuspensionDirection::In);
-        assert_eq!(recorded.as_raw_fd(), write_descriptor);
-        assert!(record.take_descriptor(libc::STDIN_FILENO).is_none());
+    fn test_suspension_record_is_affine_over_every_consumer_order() {
+        // Every operation through either alias, in every order up to length three.
+        let symbols: Vec<(ConsumerOp, usize)> = CONSUMER_OPS
+            .iter()
+            .flat_map(|operation| [(*operation, 0), (*operation, 1)])
+            .collect();
+        for length in 0..=3 {
+            let cases = symbols.len().pow(length as u32);
+            for case in 0..cases {
+                let aliases = shared_record();
+                assert!(Arc::ptr_eq(&aliases[0], &aliases[1]));
+                let mut cell = AffineCell {
+                    available: true,
+                    descriptor: true,
+                    continuation: true,
+                };
+                let mut digits = case;
+                for _ in 0..length {
+                    let (operation, alias) = symbols[digits % symbols.len()];
+                    digits /= symbols.len();
+                    apply(&aliases, alias, operation, &mut cell);
+                }
+                assert_eq!(
+                    aliases[0].availability() == SuspensionAvailability::Available,
+                    cell.available,
+                    "the record's availability follows the model"
+                );
+                assert_eq!(
+                    aliases[0].take_descriptor(0).is_some(),
+                    cell.descriptor,
+                    "the descriptor is taken at most once"
+                );
+                assert_eq!(
+                    aliases[0].take_continuation().is_some(),
+                    cell.continuation,
+                    "the continuation is taken at most once"
+                );
+            }
+        }
     }
 }

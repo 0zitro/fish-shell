@@ -633,6 +633,17 @@ pub(crate) struct TaskId {
     generation: u32,
 }
 
+#[cfg(test)]
+impl TaskId {
+    /// Return an identity for a task a test records without a task table.
+    ///
+    /// A table issues the same shape (`index` and `generation`), so a test states a reachable
+    /// identity, not an impossible one.
+    pub(crate) fn test_identity(index: u32, generation: u32) -> TaskId {
+        TaskId { index, generation }
+    }
+}
+
 /// One slot of the task table, with the generation of the task recorded in it.
 struct TaskSlot {
     generation: u32,
