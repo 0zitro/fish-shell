@@ -21,9 +21,9 @@ isolated-tmux capture-pane -p
 # CHECK: prompt 1>
 
 isolated-tmux send-keys C-l 'SHELL_WELCOME=hello $fish -ic "read --prompt-str=R"' Enter
-tmux-sleep
+tmux-capture-until-line '(?m)^\s*R\s*$'
 isolated-tmux send-keys C-c
-tmux-sleep
+tmux-capture-until-line '(?m)^prompt 2>'
 isolated-tmux capture-pane -p
 # CHECK: prompt 1> SHELL_WELCOME=hello $fish -ic "read --prompt-str=R"
 # CHECK: R
