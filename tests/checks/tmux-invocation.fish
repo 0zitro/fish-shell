@@ -20,6 +20,7 @@ string escape
 
 isolated-tmux send-keys \
     '$fish -c "read; cat"' Enter
+tmux-capture-until-line '(?m)^read>'
 tmux-sleep
 isolated-tmux send-keys \
     'read-value ' Enter
