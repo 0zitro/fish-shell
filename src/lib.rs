@@ -16,6 +16,7 @@ pub mod abbrs;
 pub mod ast;
 pub mod autoload;
 pub mod builtins;
+pub mod byte_transfer;
 pub mod complete;
 pub mod editable_line;
 pub mod env;

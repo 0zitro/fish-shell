@@ -11,6 +11,7 @@ use crate::{
         STATUS_READ_TOO_MUCH, STATUS_UNMATCHED_WILDCARD, builtin_exists,
         read::{ReadRecordBoundary, ReadSessionStep},
     },
+    byte_transfer::{ByteTransfer, TransferFailure, TransferStep},
     common::{get_program_name, valid_func_name, valid_var_name},
     complete::CompletionList,
     env::{
@@ -21,7 +22,7 @@ use crate::{
     event::{self, Event},
     exec::{
         PartialPipes, PendingStage, StageOperation, TaskBuiltinOutput, TaskReadOperation,
-        TaskWriteOperation, TerminalReadOperation, WriteSegment, abort_pipeline_from,
+        TaskWriteOperation, TerminalReadOperation, abort_pipeline_from,
         allow_exec_with_background_jobs, exec_builtin_process_for_task, exec_external_command,
         function_prepare_environment, function_restore_environment, get_deferred_process,
         internal_exec, launch_stage, pop_assignment_block, push_assignment_block,
@@ -716,9 +717,9 @@ impl ExecutionContext {
         ctx: &mut OperationContext<'_>,
         frame: &mut StageFrame,
         status: Option<c_int>,
-        segments: Vec<WriteSegment>,
+        transfers: Vec<ByteTransfer>,
     ) -> FrameAction {
-        if segments.is_empty() {
+        if transfers.is_empty() {
             let process_index = frame.stage.process_index;
             let chain = frame.stage.chain.clone();
             complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
@@ -732,9 +733,8 @@ impl ExecutionContext {
         ctx.parser().set_task_operation(
             current,
             StageOperation::Write(TaskWriteOperation {
-                segments,
-                segment: 0,
-                offset: 0,
+                transfers,
+                current: 0,
                 status,
             }),
         );
@@ -3212,52 +3212,23 @@ enum WriteOperationStep {
 
 /// Write as much of `operation` as the descriptors accept.
 fn write_operation_step(operation: &mut TaskWriteOperation) -> WriteOperationStep {
-    while operation.segment < operation.segments.len() {
-        let fd = operation.segments[operation.segment].fd;
-        let offset = operation.offset;
-        if !poll_fd_ready_or_hangup(fd, Readiness::Writable) {
-            return WriteOperationStep::Blocked(fd);
-        }
-        let remaining = &operation.segments[operation.segment].bytes[offset..];
-        // A writable pipe guarantees room for a chunk no larger than its buffer, so the write
-        // cannot block the task.
-        let chunk = remaining.len().min(libc::PIPE_BUF);
-        let bytes = &remaining[..chunk];
-        let written =
-            unsafe { libc::write(fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len()) };
-        if written > 0 {
-            operation.offset += written as usize;
-            if operation.offset == operation.segments[operation.segment].bytes.len() {
-                operation.segment += 1;
-                operation.offset = 0;
-            }
-            continue;
-        }
-        if written == 0 {
-            operation.segment += 1;
-            operation.offset = 0;
-            continue;
-        }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EAGAIN) => return WriteOperationStep::Blocked(fd),
-            Some(libc::EPIPE) => {
-                if operation.status.is_none_or(|status| status == 0) {
-                    operation.status = Some(128 + libc::SIGPIPE);
-                }
-                operation.segment = operation.segments.len();
-                operation.offset = 0;
-            }
-            _ => {
-                if let Some(errno) = err.raw_os_error() {
+    while operation.current < operation.transfers.len() {
+        match operation.transfers[operation.current].step() {
+            TransferStep::Complete => operation.current += 1,
+            TransferStep::Wait(wait) => return WriteOperationStep::Blocked(wait.fd),
+            TransferStep::Failed(TransferFailure::Refused) => operation.current += 1,
+            TransferStep::Failed(TransferFailure::Descriptor(errno)) => {
+                if errno == libc::EPIPE {
+                    if operation.status.is_none_or(|status| status == 0) {
+                        operation.status = Some(128 + libc::SIGPIPE);
+                    }
+                } else {
                     crate::wutil::perror_nix("write", nix::errno::Errno::from_raw(errno));
+                    if operation.status.is_none_or(|status| status == 0) {
+                        operation.status = Some(1);
+                    }
                 }
-                if operation.status.is_none_or(|status| status == 0) {
-                    operation.status = Some(1);
-                }
-                operation.segment = operation.segments.len();
-                operation.offset = 0;
+                operation.current = operation.transfers.len();
             }
         }
     }
@@ -3375,7 +3346,7 @@ fn step_read_operation(parser: &mut Parser, read: &mut TaskReadOperation) -> Ope
             crate::builtins::read::record_status(status),
         )
     };
-    let segments = output.into_segments();
+    let transfers = output.into_transfers();
     match step {
         ReadSessionStep::ReadAnother => {
             read.buffer = WString::new();
@@ -3385,13 +3356,12 @@ fn step_read_operation(parser: &mut Parser, read: &mut TaskReadOperation) -> Ope
         }
         ReadSessionStep::Done(result) => {
             let status = result.builtin_status_code();
-            if segments.is_empty() {
+            if transfers.is_empty() {
                 OperationStep::Done(Some(status))
             } else {
                 OperationStep::Next(StageOperation::Write(TaskWriteOperation {
-                    segments,
-                    segment: 0,
-                    offset: 0,
+                    transfers,
+                    current: 0,
                     status: Some(status),
                 }))
             }
@@ -3418,14 +3388,13 @@ fn step_terminal_read_operation(
         crate::builtins::read::run_session(parser, &mut streams, &mut terminal.session)
     };
     let status = status.builtin_status_code();
-    let segments = output.into_segments();
-    if segments.is_empty() {
+    let transfers = output.into_transfers();
+    if transfers.is_empty() {
         OperationStep::Done(Some(status))
     } else {
         OperationStep::Next(StageOperation::Write(TaskWriteOperation {
-            segments,
-            segment: 0,
-            offset: 0,
+            transfers,
+            current: 0,
             status: Some(status),
         }))
     }
@@ -3599,7 +3568,7 @@ impl Parser {
                 .iter()
                 .find(|process| process.task_id.get() == Some(&task_id))
                 .expect("the builtin stage records its process");
-            let (status, segments) = exec_builtin_process_for_task(self, &job, process, &io_chain);
+            let (status, transfers) = exec_builtin_process_for_task(self, &job, process, &io_chain);
             let status = if status.is_empty() {
                 None
             } else {
@@ -3607,12 +3576,12 @@ impl Parser {
             };
             if self.task(task_id).is_some_and(|task| task.has_operation()) {
                 debug_assert!(
-                    segments.is_empty(),
+                    transfers.is_empty(),
                     "a builtin that starts an operation writes no captured output"
                 );
                 return self.step_task_operation(task_id, previous_task);
             }
-            if segments.is_empty() {
+            if transfers.is_empty() {
                 if self
                     .task(task_id)
                     .is_some_and(|task| task.has_suspension_request())
@@ -3624,9 +3593,8 @@ impl Parser {
             }
             if let Some(task) = self.task_mut(task_id) {
                 task.set_operation(StageOperation::Write(TaskWriteOperation {
-                    segments,
-                    segment: 0,
-                    offset: 0,
+                    transfers,
+                    current: 0,
                     status,
                 }));
             }

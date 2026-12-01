@@ -1,13 +1,16 @@
 //! Implementation of the `resume` builtin.
 
 use super::prelude::*;
+use crate::byte_transfer::{
+    ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
+};
 use crate::exec::{
     CaptureDestination, HandoffRelay, ResumeDestination, ResumeEndpoint, ResumeOperation,
     StageOperation, StdinFeed, captured_destinations, handoff_chain,
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
-use crate::io::{IoMode, SeparationType};
+use crate::io::IoMode;
 use crate::parse_execution::OperationStep;
 use crate::proc::{
     InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle, SuspensionRecord,
@@ -19,6 +22,7 @@ use fish_widestring::bytes2wcstring;
 use libc::{SHUT_WR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use nix::unistd::{read, write};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, RawFd};
+use std::sync::Arc;
 
 /// Consume a suspension and continue it with the command's descriptors.
 ///
@@ -338,6 +342,17 @@ fn descriptor_operation(
         if direction == SuspensionDirection::InOut && !input_open {
             half_close(&shell_end);
         }
+        let shell_end_fd = shell_end.as_raw_fd();
+        let input = match (input_open, fed_from_stdin) {
+            (false, _) => None,
+            // A fed input takes the chunk the command's standard input produces.
+            (true, true) => None,
+            (true, false) => source.map(|source| {
+                ByteTransfer::descriptor(source, TransferSink::Descriptor(shell_end_fd))
+            }),
+        };
+        let output = output_open
+            .then(|| ByteTransfer::descriptor(shell_end_fd, transfer_sink(&destination)));
         // An input the command has no source for is closed, so the suspended evaluation reads end
         // of file.
         let shell_end = (input_open || output_open).then_some(shell_end);
@@ -347,17 +362,19 @@ fn descriptor_operation(
         endpoints.push(ResumeEndpoint {
             shell_end,
             direction,
-            destination,
-            source,
+            output,
+            input,
             stdin_fed: fed_from_stdin,
-            pending_input: Vec::new(),
-            pending_output: Vec::new(),
             output_open,
             input_open,
         });
     }
     let stdin = if feeds_stdin {
-        stdin_source.map(|source| StdinFeed { source, open: true })
+        stdin_source.map(|source| StdinFeed {
+            source,
+            chunk: None,
+            open: true,
+        })
     } else {
         None
     };
@@ -366,6 +383,15 @@ fn descriptor_operation(
         stdin,
         job: suspension.job(),
         failed: false,
+    }
+}
+
+/// Return the machine sink the recorded output of an endpoint goes to.
+fn transfer_sink(destination: &ResumeDestination) -> TransferSink {
+    match destination {
+        ResumeDestination::Descriptor(fd) => TransferSink::Descriptor(*fd),
+        ResumeDestination::Buffer(buffer) => TransferSink::Capture(buffer.clone()),
+        ResumeDestination::Discard => TransferSink::Discard,
     }
 }
 
@@ -418,24 +444,30 @@ pub(crate) fn step_resume_operation(
 ) -> OperationStep {
     loop {
         let mut progressed = false;
-        let mut failed = false;
-        if let Some(mut feed) = operation.stdin.take() {
-            progressed |= feed_stdin(&mut operation.endpoints, &mut feed);
-            operation.stdin = Some(feed);
-        }
-        let stdin_open = operation.stdin.as_ref().is_some_and(|feed| feed.open);
-        for endpoint in &mut operation.endpoints {
-            progressed |= feed_endpoint(endpoint, stdin_open);
-            let (moved, endpoint_failed) = drain_endpoint(endpoint);
+        let mut waits: Vec<TransferWait> = Vec::new();
+        if let Some(feed) = &mut operation.stdin {
+            let (moved, wait) = feed.command_stdin(&mut operation.endpoints);
             progressed |= moved;
-            failed |= endpoint_failed;
+            waits.extend(wait);
         }
-        operation.failed |= failed;
+        for endpoint in &mut operation.endpoints {
+            let (moved, refused, wait) = step_endpoint(endpoint);
+            progressed |= moved;
+            operation.failed |= refused;
+            waits.extend(wait);
+        }
         if operation.failed {
             return OperationStep::Done(Some(STATUS_CMD_ERROR));
         }
         let pending = operation.endpoints.iter().any(|endpoint| {
-            !endpoint.pending_input.is_empty() || !endpoint.pending_output.is_empty()
+            endpoint
+                .output
+                .as_ref()
+                .is_some_and(ByteTransfer::has_pending_bytes)
+                || endpoint
+                    .input
+                    .as_ref()
+                    .is_some_and(ByteTransfer::has_pending_bytes)
         });
         let producer_stopped = producer_stopped(parser, operation.job);
         let outputs_closed = !operation
@@ -452,11 +484,68 @@ pub(crate) fn step_resume_operation(
         if progressed {
             continue;
         }
-        let Some(reason) = operation_wait_reason(operation) else {
-            return OperationStep::Done(Some(producer_status(parser, operation.job)));
+        return match wait_reason(&waits, operation.job) {
+            Some(reason) => OperationStep::Blocked(reason),
+            None => OperationStep::Done(Some(producer_status(parser, operation.job))),
         };
-        return OperationStep::Blocked(reason);
     }
+}
+
+/// Return the wait the operation blocks on: the descriptors' readiness and the producing job.
+fn wait_reason(waits: &[TransferWait], job: Option<InternalJobId>) -> Option<WaitReason> {
+    if waits.is_empty() {
+        return job.map(WaitReason::job);
+    }
+    let waits = waits
+        .iter()
+        .map(|wait| DescriptorWait {
+            fd: wait.fd,
+            readiness: wait.readiness,
+        })
+        .collect();
+    Some(WaitReason::descriptors(waits).with_job(job))
+}
+
+/// Advance one endpoint; return whether it moved bytes, whether a capture refused the output, and
+/// the readiness it waits for.
+fn step_endpoint(endpoint: &mut ResumeEndpoint) -> (bool, bool, Option<TransferWait>) {
+    let mut progressed = false;
+    let mut refused = false;
+    let mut wait = None;
+    if let Some(output) = &mut endpoint.output {
+        match output.step() {
+            TransferStep::Complete => {
+                endpoint.output = None;
+                endpoint.output_open = false;
+                progressed = true;
+            }
+            TransferStep::Wait(blocked) => wait = Some(blocked),
+            TransferStep::Failed(failure) => {
+                endpoint.output = None;
+                endpoint.output_open = false;
+                refused |= matches!(failure, TransferFailure::Refused);
+                progressed = true;
+            }
+        }
+    }
+    if let Some(input) = &mut endpoint.input {
+        match input.step() {
+            TransferStep::Complete => {
+                endpoint.input = None;
+                progressed = true;
+                if !endpoint.stdin_fed {
+                    close_input(endpoint);
+                }
+            }
+            TransferStep::Wait(blocked) => wait = Some(blocked),
+            TransferStep::Failed(_) => {
+                endpoint.input = None;
+                progressed = true;
+                close_input(endpoint);
+            }
+        }
+    }
+    (progressed, refused, wait)
 }
 
 /// Return whether the producing job has stopped or completed.
@@ -477,154 +566,6 @@ fn producer_status(parser: &Parser, job: Option<InternalJobId>) -> libc::c_int {
         job.statuses().map_or(0, |statuses| statuses.status)
     } else {
         parser.job_suspended_status(&job).unwrap_or(0)
-    }
-}
-
-/// Return the events that can make the operation progress.
-fn operation_wait_reason(operation: &ResumeOperation) -> Option<WaitReason> {
-    let mut waits: Vec<DescriptorWait> = Vec::new();
-    let mut push = |fd: RawFd, readiness: Readiness| {
-        waits.push(DescriptorWait { fd, readiness });
-    };
-    if let Some(feed) = &operation.stdin
-        && feed.open
-    {
-        push(feed.source, Readiness::Readable);
-    }
-    for endpoint in &operation.endpoints {
-        if endpoint.output_open && endpoint.pending_output.is_empty() {
-            if let Some(shell_end) = &endpoint.shell_end {
-                push(shell_end.as_raw_fd(), Readiness::Readable);
-            }
-        }
-        if !endpoint.pending_output.is_empty() {
-            if let ResumeDestination::Descriptor(fd) = endpoint.destination {
-                push(fd, Readiness::Writable);
-            }
-        }
-        if endpoint.input_open && endpoint.pending_input.is_empty() && !endpoint.stdin_fed {
-            if let Some(source) = endpoint.source {
-                push(source, Readiness::Readable);
-            }
-        }
-        if !endpoint.pending_input.is_empty() {
-            if let Some(shell_end) = &endpoint.shell_end {
-                push(shell_end.as_raw_fd(), Readiness::Writable);
-            }
-        }
-    }
-    if waits.is_empty() {
-        return operation.job.map(WaitReason::job);
-    }
-    Some(WaitReason::descriptors(waits).with_job(operation.job))
-}
-
-/// Feed the recorded inputs that take the command's standard input.
-fn feed_stdin(endpoints: &mut [ResumeEndpoint], feed: &mut StdinFeed) -> bool {
-    if !feed.open {
-        return false;
-    }
-    let mut progressed = false;
-    loop {
-        if !poll_fd_ready_or_hangup(feed.source, Readiness::Readable) {
-            return progressed;
-        }
-        let mut buffer = [0u8; 4096];
-        // The command's standard input outlives the operation.
-        let source = unsafe { BorrowedFd::borrow_raw(feed.source) };
-        match read(source, &mut buffer) {
-            Ok(0) => {
-                feed.open = false;
-                return true;
-            }
-            Ok(count) => {
-                for endpoint in endpoints.iter_mut().filter(|endpoint| endpoint.stdin_fed) {
-                    if endpoint.input_open {
-                        endpoint.pending_input.extend_from_slice(&buffer[..count]);
-                    }
-                }
-                progressed = true;
-            }
-            Err(nix::Error::EINTR) => continue,
-            Err(nix::Error::EAGAIN) => return progressed,
-            Err(_) => {
-                feed.open = false;
-                return true;
-            }
-        }
-    }
-}
-
-/// Feed the recorded input from the resuming command's descriptor.
-fn feed_endpoint(endpoint: &mut ResumeEndpoint, stdin_open: bool) -> bool {
-    if !endpoint.input_open {
-        return false;
-    }
-    let mut progressed = false;
-    loop {
-        if !endpoint.pending_input.is_empty() {
-            let Some(shell_end) = endpoint.shell_end.clone() else {
-                endpoint.input_open = false;
-                return progressed;
-            };
-            if !poll_fd_ready_or_hangup(shell_end.as_raw_fd(), Readiness::Writable) {
-                return progressed;
-            }
-            match write(shell_end.as_fd(), &endpoint.pending_input) {
-                Ok(0) => {
-                    endpoint.input_open = false;
-                    return progressed;
-                }
-                Ok(count) => {
-                    endpoint.pending_input.drain(..count);
-                    progressed = true;
-                    if !endpoint.pending_input.is_empty() {
-                        return progressed;
-                    }
-                    continue;
-                }
-                Err(nix::Error::EINTR) => continue,
-                Err(nix::Error::EAGAIN) => return progressed,
-                Err(_) => {
-                    endpoint.input_open = false;
-                    return progressed;
-                }
-            }
-        }
-        if endpoint.stdin_fed {
-            // The command's standard input feeds this input; it closes once that stream ends and
-            // the bytes it gave have been written.
-            if !stdin_open {
-                close_input(endpoint);
-            }
-            return progressed;
-        }
-        let Some(source) = endpoint.source else {
-            endpoint.input_open = false;
-            return progressed;
-        };
-        if !poll_fd_ready_or_hangup(source, Readiness::Readable) {
-            return progressed;
-        }
-        let mut buffer = [0u8; 4096];
-        // The source descriptor belongs to the resuming command and outlives the operation.
-        let source = unsafe { BorrowedFd::borrow_raw(source) };
-        match read(source, &mut buffer) {
-            Ok(0) => {
-                close_input(endpoint);
-                return progressed;
-            }
-            Ok(count) => {
-                endpoint.pending_input.extend_from_slice(&buffer[..count]);
-                progressed = true;
-            }
-            Err(nix::Error::EINTR) => continue,
-            Err(nix::Error::EAGAIN) => return progressed,
-            Err(_) => {
-                close_input(endpoint);
-                return progressed;
-            }
-        }
     }
 }
 
@@ -656,83 +597,87 @@ fn half_close(shell_end: &std::os::fd::OwnedFd) {
     }
 }
 
-/// Write the recorded output the suspended evaluation produces to its destination.
-///
-/// Return whether the endpoint moved bytes and whether writing to its destination failed.
-fn drain_endpoint(endpoint: &mut ResumeEndpoint) -> (bool, bool) {
-    if !endpoint.output_open {
-        return (false, false);
-    }
-    let mut progressed = false;
-    loop {
-        if !endpoint.pending_output.is_empty() {
-            match endpoint.destination.clone() {
-                ResumeDestination::Discard => endpoint.pending_output.clear(),
-                ResumeDestination::Buffer(buffer) => {
-                    if !buffer.append(&endpoint.pending_output, SeparationType::Inferred) {
-                        endpoint.pending_output.clear();
-                        endpoint.output_open = false;
-                        return (progressed, true);
+impl StdinFeed {
+    /// Copy the command's standard input to every recorded input that takes it.
+    ///
+    /// One read produces a chunk that every such input takes, so the recorded standard input and
+    /// the duplex bindings receive the same bytes. Return whether the feed moved bytes and the
+    /// readiness it waits for.
+    fn command_stdin(&mut self, endpoints: &mut [ResumeEndpoint]) -> (bool, Option<TransferWait>) {
+        let mut progressed = false;
+        if !endpoints
+            .iter()
+            .any(|endpoint| endpoint.stdin_fed && endpoint.input_open)
+        {
+            self.open = false;
+        }
+        // A chunk every recorded input has taken is finished.
+        if self.chunk.is_some()
+            && !endpoints
+                .iter()
+                .any(|endpoint| endpoint.stdin_fed && endpoint.input.is_some())
+        {
+            self.chunk = None;
+        }
+        let mut wait = None;
+        if self.open && self.chunk.is_none() {
+            if !poll_fd_ready_or_hangup(self.source, Readiness::Readable) {
+                wait = Some(TransferWait {
+                    fd: self.source,
+                    readiness: Readiness::Readable,
+                });
+            } else {
+                let mut buffer = [0u8; libc::PIPE_BUF];
+                // The command's standard input outlives the operation.
+                let source = unsafe { BorrowedFd::borrow_raw(self.source) };
+                match read(source, &mut buffer) {
+                    Ok(0) => self.open = false,
+                    Ok(count) => {
+                        self.chunk = Some(Arc::new(buffer[..count].to_vec()));
+                        progressed = true;
                     }
-                    endpoint.pending_output.clear();
-                }
-                ResumeDestination::Descriptor(fd) => {
-                    if !poll_fd_ready_or_hangup(fd, Readiness::Writable) {
-                        return (progressed, false);
+                    Err(nix::Error::EINTR) => {}
+                    Err(nix::Error::EAGAIN) => {
+                        wait = Some(TransferWait {
+                            fd: self.source,
+                            readiness: Readiness::Readable,
+                        });
                     }
-                    // The destination descriptor belongs to the resuming command and outlives the
-                    // operation.
-                    let destination = unsafe { BorrowedFd::borrow_raw(fd) };
-                    match write(destination, &endpoint.pending_output) {
-                        Ok(0) => {
-                            endpoint.pending_output.clear();
-                            endpoint.output_open = false;
-                            return (progressed, false);
-                        }
-                        Ok(count) => {
-                            endpoint.pending_output.drain(..count);
-                            progressed = true;
-                            if !endpoint.pending_output.is_empty() {
-                                return (progressed, false);
-                            }
-                            continue;
-                        }
-                        Err(nix::Error::EINTR) => continue,
-                        Err(nix::Error::EAGAIN) => return (progressed, false),
-                        Err(_) => {
-                            endpoint.pending_output.clear();
-                            endpoint.output_open = false;
-                            return (progressed, false);
-                        }
-                    }
+                    Err(_) => self.open = false,
                 }
             }
-            if !endpoint.output_open {
-                return (progressed, false);
-            }
         }
-        let Some(shell_end) = endpoint.shell_end.clone() else {
-            endpoint.output_open = false;
-            return (progressed, false);
-        };
-        if !poll_fd_ready_or_hangup(shell_end.as_raw_fd(), Readiness::Readable) {
-            return (progressed, false);
-        }
-        let mut buffer = [0u8; 4096];
-        match read(shell_end.as_fd(), &mut buffer) {
-            Ok(0) => {
-                endpoint.output_open = false;
-                return (progressed, false);
-            }
-            Ok(count) => {
-                endpoint.pending_output.extend_from_slice(&buffer[..count]);
+        if let Some(chunk) = &self.chunk {
+            for endpoint in endpoints
+                .iter_mut()
+                .filter(|endpoint| endpoint.stdin_fed && endpoint.input_open)
+            {
+                if endpoint.input.is_some() {
+                    continue;
+                }
+                let Some(shell_end) = &endpoint.shell_end else {
+                    endpoint.input_open = false;
+                    progressed = true;
+                    continue;
+                };
+                endpoint.input = Some(ByteTransfer::memory(
+                    chunk.clone(),
+                    TransferSink::Descriptor(shell_end.as_raw_fd()),
+                ));
                 progressed = true;
             }
-            Err(nix::Error::EINTR) => continue,
-            Err(_) => {
-                endpoint.output_open = false;
-                return (progressed, false);
+        }
+        if !self.open {
+            for endpoint in endpoints
+                .iter_mut()
+                .filter(|endpoint| endpoint.stdin_fed && endpoint.input_open)
+            {
+                if endpoint.input.is_none() {
+                    close_input(endpoint);
+                    progressed = true;
+                }
             }
         }
+        (progressed, wait)
     }
 }

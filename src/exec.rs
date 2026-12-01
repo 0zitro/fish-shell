@@ -7,6 +7,7 @@ use crate::builtins::{
     ErrorCode, STATUS_CMD_ERROR, STATUS_CMD_UNKNOWN, STATUS_NOT_EXECUTABLE, STATUS_READ_TOO_MUCH,
     builtin_run,
 };
+use crate::byte_transfer::{ByteTransfer, TransferSink};
 use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _, READ_BYTE_LIMIT};
 #[cfg(have_posix_spawn)]
 use crate::env_dispatch::use_posix_spawn;
@@ -1009,8 +1010,8 @@ impl TaskBuiltinOutput {
         (&mut self.out, &mut self.err)
     }
 
-    /// Return the segments a write operation must write.
-    pub(crate) fn into_segments(self) -> Vec<WriteSegment> {
+    /// Return the transfers a write operation must complete.
+    pub(crate) fn into_transfers(self) -> Vec<ByteTransfer> {
         let out_fd = match &self.out_destination {
             CaptureDestination::Descriptor(fd) => Some(*fd),
             _ => None,
@@ -1019,55 +1020,51 @@ impl TaskBuiltinOutput {
             CaptureDestination::Descriptor(fd) => Some(*fd),
             _ => None,
         };
-        let mut segments = Vec::new();
+        let mut transfers = Vec::new();
         if let Some(fd) = out_fd {
             let bytes = wcs2bytes(self.out.contents());
             if !bytes.is_empty() {
-                segments.push(WriteSegment { fd, bytes });
+                transfers.push(ByteTransfer::memory(
+                    Arc::new(bytes),
+                    TransferSink::Descriptor(fd),
+                ));
             }
         }
         if let Some(fd) = err_fd {
             let bytes = wcs2bytes(self.err.contents());
             if !bytes.is_empty() {
-                segments.push(WriteSegment { fd, bytes });
+                transfers.push(ByteTransfer::memory(
+                    Arc::new(bytes),
+                    TransferSink::Descriptor(fd),
+                ));
             }
         }
-        segments
+        transfers
     }
 }
 
-/// Run a builtin stage of a task with captured output, returning the status and the segments a
-/// later write operation must write.
+/// Run a builtin stage of a task with captured output, returning the status and the transfers a
+/// later write operation must complete.
 pub(crate) fn exec_builtin_process_for_task(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
     io_chain: &IoChain,
-) -> (ProcStatus, Vec<WriteSegment>) {
+) -> (ProcStatus, Vec<ByteTransfer>) {
     let mut output = TaskBuiltinOutput::new(io_chain);
     let performer = get_performer_for_builtin(p, j, io_chain);
     let (out_stream, err_stream) = output.streams();
     let status = performer(parser, Some(out_stream), Some(err_stream));
     p.status.set(status);
-    (status, output.into_segments())
-}
-
-/// One buffered output segment of a builtin stage.
-pub(crate) struct WriteSegment {
-    /// The descriptor the bytes are written to.
-    pub(crate) fd: RawFd,
-    /// The bytes not yet written.
-    pub(crate) bytes: Vec<u8>,
+    (status, output.into_transfers())
 }
 
 /// The buffered output a builtin stage writes after its operation returns.
 pub(crate) struct TaskWriteOperation {
-    /// The segments in the order the builtin produced them.
-    pub(crate) segments: Vec<WriteSegment>,
-    /// The segment the write has reached.
-    pub(crate) segment: usize,
-    /// The bytes of the current segment already written.
-    pub(crate) offset: usize,
+    /// The transfers in the order the builtin produced them.
+    pub(crate) transfers: Vec<ByteTransfer>,
+    /// The transfer the write has reached.
+    pub(crate) current: usize,
     /// The status the stage records, or `None` when the builtin leaves the previous status.
     pub(crate) status: Option<c_int>,
 }
@@ -1127,17 +1124,12 @@ pub(crate) struct ResumeEndpoint {
     pub(crate) shell_end: Option<Arc<OwnedFd>>,
     /// The side the suspended evaluation uses.
     pub(crate) direction: SuspensionDirection,
-    /// Where the recorded output goes.
-    pub(crate) destination: ResumeDestination,
-    /// The resuming command's descriptor the recorded input comes from, when it is not the
-    /// command's standard input.
-    pub(crate) source: Option<RawFd>,
+    /// The transfer of the recorded output to its destination, while more bytes may come.
+    pub(crate) output: Option<ByteTransfer>,
+    /// The transfer of the recorded input from its source, while the source has more to give.
+    pub(crate) input: Option<ByteTransfer>,
     /// Whether the recorded input is fed from the command's standard input.
     pub(crate) stdin_fed: bool,
-    /// Bytes read from `source` and not yet written to the recorded input.
-    pub(crate) pending_input: Vec<u8>,
-    /// Bytes read from the recorded output and not yet written to its destination.
-    pub(crate) pending_output: Vec<u8>,
     /// Whether the recorded output has more bytes to come.
     pub(crate) output_open: bool,
     /// Whether the recorded input accepts more bytes.
@@ -1151,6 +1143,8 @@ pub(crate) struct ResumeEndpoint {
 pub(crate) struct StdinFeed {
     /// The resuming command's standard input.
     pub(crate) source: RawFd,
+    /// The chunk every recorded input that takes the command's standard input still has to take.
+    pub(crate) chunk: Option<Arc<Vec<u8>>>,
     /// Whether the command's standard input has more bytes to give.
     pub(crate) open: bool,
 }
