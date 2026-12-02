@@ -1240,7 +1240,7 @@ pub(crate) fn launch_stage(
     p.check_generations_before_launch();
 
     let piped_output_needs_buffering =
-        !p.is_last_in_job && !is_deferred_run && !p.evaluates_builtin();
+        !p.is_last_in_job && !is_deferred_run && (!p.evaluates_builtin() || p.is_eval_builtin());
     let assignments = p.variable_assignments.clone();
     let process_index = j
         .processes()

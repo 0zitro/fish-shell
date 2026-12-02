@@ -65,7 +65,7 @@ use crate::{
     signal::RawSignal,
     task::{StageTask, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
-        AndorJobListFrame, BeginFrame, ConjunctionFrame, ForFrame, Frame, FrameStack,
+        AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, ForFrame, Frame, FrameStack,
         FunctionCallFrame, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, ProfileItemFinish,
         SimpleBlockJobFrame, StageFrame, StatementFrame, SwitchFrame, WhileFrame, WhileStage,
     },
@@ -295,6 +295,7 @@ impl ExecutionContext {
             Frame::Job(frame) => self.step_job_frame(ctx, frame, child_result),
             Frame::Stage(frame) => self.step_stage_frame(ctx, frame, child_result),
             Frame::Begin(frame) => self.step_begin(ctx, frame, child_result),
+            Frame::Eval(frame) => self.step_eval(ctx, frame, child_result),
             Frame::If(frame) => self.step_if(ctx, frame, child_result),
             Frame::While(frame) => self.step_while(ctx, frame, child_result),
             Frame::For(frame) => self.step_for(ctx, frame, child_result),
@@ -779,8 +780,10 @@ impl ExecutionContext {
             }
 
             if let Some(bufferfill) = frame.output_bufferfill.take() {
-                // The stage wrote into a capture; the bytes enter the pipe row now that the
-                // processes reading the row are launched.
+                // Finish the bufferfills - exhaust and close our pipes.
+                // Copy the output from the bufferfill back to the streams.
+                // Note it is important that we hold no other references to the bufferfills here - they need to
+                // deallocate to close.
                 let contents = IoBufferfill::finish(bufferfill).newline_serialized();
                 let process = &frame.job.processes()[process_index];
                 process
@@ -813,6 +816,12 @@ impl ExecutionContext {
         let assignments = &frame.stage.variable_assignments;
 
         if frame.stage.piped_output_needs_buffering {
+            // If stdout is piped, then its output must go to the streams, not to the io_chain in our
+            // streams, because the pipe may be intended to be consumed by a process which
+            // is not yet launched (#6806). If stdout is NOT redirected, it must see the tty (#6955). So
+            // create a bufferfill for stdout if and only if stdout is piped.
+            // Note do not do this if stdout is merely redirected (say, to a file); we don't want to
+            // buffer in that case.
             match IoBufferfill::create() {
                 Ok(bufferfill) => {
                     chain.push(bufferfill.clone());
@@ -861,6 +870,13 @@ impl ExecutionContext {
                 let (status, segments) =
                     exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &chain);
                 ctx.parser().set_pending_stage_job(previous_pending_job);
+                if let Some(parsed) = ctx.parser().take_pending_eval() {
+                    return FrameAction::Push(Box::new(Frame::Eval(EvalFrame {
+                        jobs: parsed.top_job_list(),
+                        block_id: None,
+                        saved: None,
+                    })));
+                }
                 let status = if status.is_empty() {
                     None
                 } else {
@@ -905,6 +921,35 @@ impl ExecutionContext {
         if let Some(saved) = frame.job_group_before.take() {
             self.job_group = saved;
         }
+    }
+
+    /// Advance an `eval` source frame.
+    fn step_eval(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut EvalFrame,
+        child_result: Option<EndExecutionReason>,
+    ) -> FrameAction {
+        if let Some(reason) = child_result {
+            if let Some(block) = frame.block_id.take() {
+                ctx.parser().pop_block(block);
+            }
+            if let Some((_, scoped_data)) = frame.saved.take() {
+                ctx.parser().set_scope(scoped_data);
+            }
+            return FrameAction::Done(reason);
+        }
+        let saved = (ctx.parser().blocks_size(), ctx.parser().scope());
+        let block = ctx.parser().push_block(Block::scope_block(BlockType::Top));
+        frame.block_id = Some(block);
+        frame.saved = Some(saved);
+        FrameAction::Push(Box::new(Frame::JobList(JobListFrame {
+            jobs: frame.jobs.clone(),
+            next_conjunction: 0,
+            associated_block: Some(block),
+            checked: false,
+            result: EndExecutionReason::Ok,
+        })))
     }
 
     /// Advance a command list frame.

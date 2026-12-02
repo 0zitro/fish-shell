@@ -35,8 +35,8 @@ function drive_suspension_case -a name case_function expected_points
         end
         test -n "$handle"
         or break
-        resume $handle >/dev/null 2>&1
         command rm -f $case_handle
+        resume $handle >/dev/null 2>&1
         set points (math $points + 1)
         test $points -gt 20
         and break

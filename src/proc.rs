@@ -546,6 +546,10 @@ impl Process {
     pub fn evaluates_builtin(&self) -> bool {
         matches!(self.typ, ProcessType::Builtin)
     }
+    /// Return whether this process evaluates the `eval` builtin.
+    pub(crate) fn is_eval_builtin(&self) -> bool {
+        self.evaluates_builtin() && self.argv0().is_some_and(|name| name == L!("eval"))
+    }
     pub fn is_external(&self) -> bool {
         matches!(self.typ, ProcessType::External)
     }

@@ -72,6 +72,8 @@ pub(crate) enum Frame {
     Stage(Box<StageFrame>),
     /// A begin or brace block, awaiting its body.
     Begin(BeginFrame),
+    /// An `eval` source, awaiting its command list.
+    Eval(EvalFrame),
     /// One if statement, at its current clause or body.
     If(IfFrame),
     /// One while statement, at its condition or body.
@@ -83,6 +85,26 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
+    /// Return a short name for diagnostics.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self {
+            Frame::JobList(_) => "JobList",
+            Frame::AndorJobList(_) => "AndorJobList",
+            Frame::Conjunction(_) => "Conjunction",
+            Frame::Statement(_) => "Statement",
+            Frame::SimpleBlockJob(_) => "SimpleBlockJob",
+            Frame::FunctionCall(_) => "FunctionCall",
+            Frame::Job(_) => "Job",
+            Frame::Stage(_) => "Stage",
+            Frame::Begin(_) => "Begin",
+            Frame::Eval(_) => "Eval",
+            Frame::If(_) => "If",
+            Frame::While(_) => "While",
+            Frame::For(_) => "For",
+            Frame::Switch(_) => "Switch",
+        }
+    }
+
     /// Return the parsed source this frame evaluates.
     pub(crate) fn parsed_source(&self) -> ParsedSourceRef {
         match self {
@@ -95,6 +117,7 @@ impl Frame {
             Frame::Job(frame) => frame.parsed_source.clone(),
             Frame::Stage(frame) => frame.parsed_source.clone(),
             Frame::Begin(frame) => frame.contents.parsed_source_ref(),
+            Frame::Eval(frame) => frame.jobs.parsed_source_ref(),
             Frame::If(frame) => frame.statement.parsed_source_ref(),
             Frame::While(frame) => frame.header.parsed_source_ref(),
             Frame::For(frame) => frame.header.parsed_source_ref(),
@@ -368,6 +391,18 @@ pub(crate) struct BeginFrame {
 
     /// Whether the body has been pushed.
     pub(crate) started: bool,
+}
+
+/// An `eval` source, awaiting its command list.
+pub(crate) struct EvalFrame {
+    /// The command list the eval source evaluates.
+    pub(crate) jobs: NodeRef<ast::JobList>,
+
+    /// The block pushed for the source.
+    pub(crate) block_id: Option<BlockId>,
+
+    /// The block count and scoped data before the source.
+    pub(crate) saved: Option<(usize, ScopedData)>,
 }
 
 /// The stage of an if statement.

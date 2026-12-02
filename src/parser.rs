@@ -448,6 +448,9 @@ pub struct Parser {
     /// The tasks whose frame stacks a native call holds.
     native_frame_holders: Vec<TaskId>,
 
+    /// The source an `eval` stage asked the evaluator to run as its child frame.
+    pending_eval: Option<ParsedSourceRef>,
+
     /// The tasks that can run, in the order they were made runnable.
     scheduler: Scheduler,
 
@@ -521,6 +524,7 @@ impl Parser {
             session_task,
             file_evaluation_depth: 0,
             native_frame_holders: Vec::new(),
+            pending_eval: None,
             scheduler: Scheduler::new(),
             scoped_data: ScopedCell::new(ScopedData::default()),
             library_data: LibraryData::new(),
@@ -748,6 +752,17 @@ impl Parser {
         self.pop_block(sb);
         self.libdata_mut().exit_current_script = false;
         ret
+    }
+
+    /// Queue the source an `eval` stage runs as the evaluator's child frame.
+    pub(crate) fn queue_eval(&mut self, source: ParsedSourceRef) {
+        let previous = self.pending_eval.replace(source);
+        assert!(previous.is_none(), "one eval source is queued at a time");
+    }
+
+    /// Take the source an `eval` stage queued for the evaluator.
+    pub(crate) fn take_pending_eval(&mut self) -> Option<ParsedSourceRef> {
+        self.pending_eval.take()
     }
 
     /// Evaluates a node.
