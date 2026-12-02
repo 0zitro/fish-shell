@@ -44,10 +44,10 @@ function form_task_resume
         suspend >$form_handle
         echo resumed >>$form_trace
     end &
-    set -l spec (job_spec)
     settle_file $form_handle
-    resume (cat $form_handle) >/dev/null
-    wait %$spec 2>/dev/null
+    set -l handle (cat $form_handle)
+    resume $handle >/dev/null
+    wait $handle 2>/dev/null
     set -l waited $status
     test $waited = 0; and string match -q resumed (cat $form_trace)
 end
@@ -59,12 +59,12 @@ function form_task_killed
     begin
         suspend >$form_handle
     end &
-    set -l spec (job_spec)
     settle_file $form_handle
+    set -l handle (cat $form_handle)
     settle_suspended
     or return 1
-    kill -TERM %$spec
-    wait %$spec 2>/dev/null
+    kill -TERM $handle
+    wait $handle 2>/dev/null
     set -l waited $status
     test $waited = 143
 end
@@ -78,8 +78,8 @@ function form_task_child_killed
         command sleep 5 &
         suspend >$form_handle
     end &
-    set -l spec (job_spec)
     settle_file $form_handle
+    set -l handle (cat $form_handle)
     settle_suspended
     or return 1
     # The `&` child's frame is popped, so it is not in the terminated closure: it survives the
@@ -89,8 +89,8 @@ function form_task_child_killed
         test (builtin jobs -p %$candidate 2>/dev/null | count) -gt 0
         and set child_spec $candidate
     end
-    kill -TERM %$spec
-    wait %$spec 2>/dev/null
+    kill -TERM $handle
+    wait $handle 2>/dev/null
     set -l parent_status $status
     # The child survives as a tracked job; its wait handle is the process identifier, whose recorded
     # status outlives the entry, while a job spec is waitable only while the entry exists, so the

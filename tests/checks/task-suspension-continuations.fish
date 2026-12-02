@@ -34,9 +34,10 @@ function run_body
         $argv[1]
     end &
     set -l spec (case_job_spec)
+    set -l identity (jobs -i %$spec)
     set -l points 0
     while true
-        wait %$spec 2>/dev/null
+        wait $identity 2>/dev/null
         set -l status_of_job $status
         if not builtin jobs -q %$spec 2>/dev/null
             echo $status_of_job >$argv[6]

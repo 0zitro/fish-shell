@@ -45,16 +45,17 @@ begin
 end | command sleep 30 &
 sleep 0.3
 set -l mixed_spec (race_job_spec)
-kill -STOP %$mixed_spec
+set -l mixed_targets (jobs -i %$mixed_spec)
+kill -STOP $mixed_targets
 sleep 0.2
 set -l mixed_listing (builtin jobs)
 string match -q '*suspended*' -- $mixed_listing
 echo mixed_suspended=$status
-wait %$mixed_spec
+wait $mixed_targets
 echo mixed_wait=$status
-kill -CONT %$mixed_spec 2>/dev/null
-kill -TERM %$mixed_spec 2>/dev/null
-wait %$mixed_spec 2>/dev/null
+kill -CONT $mixed_targets 2>/dev/null
+kill -TERM $mixed_targets 2>/dev/null
+wait $mixed_targets 2>/dev/null
 # CHECK: mixed_suspended=0
 # CHECK: mixed_wait=2
 
@@ -66,11 +67,12 @@ begin
 end | command sleep 30 &
 sleep 0.3
 set -l partial_spec (race_job_spec)
+set -l partial_targets (jobs -i %$partial_spec)
 set -l partial_listing (builtin jobs)
 string match -q '*suspended*' -- $partial_listing
 echo partial_suspended=$status
-kill -TERM %$partial_spec 2>/dev/null
-wait %$partial_spec 2>/dev/null
+kill -TERM $partial_targets 2>/dev/null
+wait $partial_targets 2>/dev/null
 # CHECK: partial_suspended=1
 
 # A task job that is only blocked, not suspended, is not reported as suspended; wait -n returns
@@ -97,8 +99,9 @@ for i in (seq 5)
         sleep 30
     end &
     set -l spec (race_job_spec)
-    kill -TERM %$spec
-    wait %$spec
+    set -l identity (jobs -i %$spec)
+    kill -TERM $identity
+    wait $identity
     set -l waited $status
     jobs -q
     set -l present $status

@@ -182,7 +182,7 @@ command sh -c 'read ready < '$finished_ready
 set -l finished_outer (job_spec_of 'command sleep 5')
 set -l finished_targets (job_targets %$finished_outer)
 kill -TERM $finished_targets
-wait $finished_targets
+wait
 echo closure_finished_parent=$status
 wait
 echo closure_finished_wait=$status

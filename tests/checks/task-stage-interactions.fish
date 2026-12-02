@@ -59,7 +59,7 @@ end &
 echo session-survived
 # CHECK: task-done
 # CHECK: session-survived
-# CHECKERR: wait: %1: the calling task's own job
+# CHECKERR: {{^wait: \^[0-9]+: the calling task's own job}}
 
 # A bare return in a background task ends the task, not the session script.
 begin

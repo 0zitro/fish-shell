@@ -353,10 +353,14 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
         };
         let suspension = SuspensionRecord::new(SuspensionForm::Stream);
         suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::Out, shell_end);
-        if let Some(job) = parser.current_stage_job() {
+        let job = parser.current_stage_job();
+        if let Some(job) = job {
             suspension.record_job(job);
         }
         let handle = parser.add_suspension(Arc::new(suspension));
+        if let Some(job) = job.and_then(|job| parser.job_with_internal_id(job)) {
+            parser.suspend_job_tasks(&job);
+        }
         streams.out.appendln(&handle.to_wstring());
         return Ok(SUCCESS);
     }
