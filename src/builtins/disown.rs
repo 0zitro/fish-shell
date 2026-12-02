@@ -19,7 +19,7 @@ fn disown_job(cmd: &wstr, streams: &mut IoStreams, parser: &mut Parser, j: &Job)
 
     // Stopped disowned jobs must be manually signaled; explain how to do so.
     let pgid = j.pgid();
-    if j.is_stopped() {
+    if j.is_stopped() || parser.job_is_suspended(j) {
         if let Some(pgid) = pgid {
             _ = killpg(pgid.as_nullable_pid(), Some(Signal::SIGCONT));
         }

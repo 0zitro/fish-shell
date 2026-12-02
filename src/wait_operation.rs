@@ -117,7 +117,7 @@ impl WaitObservation {
 /// job whose stages produce or consume its descriptors; its event is the first of those stages
 /// reaching a point. A record with no live task or producing job reports 0.
 fn suspension_status(parser: &Parser, record: &SuspensionRecord) -> Option<c_int> {
-    if let Some(task_id) = record.continuation_task() {
+    if let Some(task_id) = record.identity_task().or(record.continuation_task()) {
         return match parser.task_lifecycle_of(task_id) {
             Some(TaskLifecycle::Blocked) | Some(TaskLifecycle::Suspended) => {
                 Some(parser.task_point_status(task_id).unwrap_or(0))
@@ -183,6 +183,12 @@ fn completed_suspension_status(parser: &Parser, record: &SuspensionRecord) -> c_
 
 /// Return the conditions on which a suspension's event happens.
 fn suspension_conditions(parser: &Parser, record: &SuspensionRecord) -> Vec<WaitCondition> {
+    if record.identity_task().is_some() {
+        return match record.job() {
+            Some(job_id) => vec![WaitCondition::JobPoint(job_id)],
+            None => Vec::new(),
+        };
+    }
     if let Some(task_id) = record.continuation_task() {
         return vec![WaitCondition::TaskPoint(task_id)];
     }

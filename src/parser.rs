@@ -1173,6 +1173,9 @@ impl Parser {
     pub fn consume_suspension(&mut self, handle: SuspensionHandle) -> SuspensionResolution {
         match self.find_suspension(handle) {
             SuspensionResolution::Available(record) => {
+                if record.identity_task().is_some() {
+                    return SuspensionResolution::Available(record);
+                }
                 if record.consume() {
                     SuspensionResolution::Available(record)
                 } else {
@@ -1313,18 +1316,62 @@ impl Parser {
             .collect()
     }
 
-    /// Return the task-form suspension that retains the evaluation state of the task `id`.
-    fn suspension_of_task(&self, id: TaskId) -> Option<Arc<SuspensionRecord>> {
-        self.suspensions
-            .values()
-            .find(|record| record.continuation_task() == Some(id))
-            .cloned()
+    /// Return the handle that names the task `id` in every state.
+    pub(crate) fn task_identity_handle(&self, id: TaskId) -> Option<SuspensionHandle> {
+        self.task(id).and_then(Task::identity_handle)
     }
 
-    /// Remove every suspension that retains the evaluation state of the task `id`.
+    /// Return the record the task `id`'s handle denotes.
+    pub(crate) fn task_identity_record(&self, id: TaskId) -> Option<Arc<SuspensionRecord>> {
+        self.task(id)
+            .and_then(Task::identity_record)
+            .map(Arc::clone)
+    }
+
+    /// Return the handle and record that name the current task.
+    pub(crate) fn current_task_identity(
+        &self,
+    ) -> Option<(SuspensionHandle, Arc<SuspensionRecord>)> {
+        let task = self.task(self.current_task_id())?;
+        Some((task.identity_handle()?, Arc::clone(task.identity_record()?)))
+    }
+
+    /// Give the current task its handle identity if it has none, and return the handle.
+    pub(crate) fn ensure_current_task_identity(&mut self) -> SuspensionHandle {
+        if let Some(handle) = self
+            .task(self.current_task_id())
+            .and_then(Task::identity_handle)
+        {
+            return handle;
+        }
+        let task_id = self.current_task_id();
+        let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
+        record.record_identity_task(task_id);
+        if let Some(job) = self.current_stage_job() {
+            record.record_job(job);
+        }
+        let handle = self.add_suspension(Arc::clone(&record));
+        self.task_mut(task_id)
+            .expect("the current task is present")
+            .set_identity(handle, record);
+        handle
+    }
+
+    /// Return the task-form suspension that retains the evaluation state of the task `id`.
+    fn suspension_of_task(&self, id: TaskId) -> Option<Arc<SuspensionRecord>> {
+        self.task_identity_record(id).or_else(|| {
+            self.suspensions
+                .values()
+                .find(|record| record.continuation_task() == Some(id))
+                .cloned()
+        })
+    }
+
+    /// Remove every suspension that names or retains the evaluation state of the task `id`.
     fn forget_task_suspensions(&mut self, id: TaskId) {
-        self.suspensions
-            .retain(|_, record| record.continuation_task() != Some(id));
+        self.suspensions.retain(|_, record| {
+            record.continuation_task() != Some(id) && record.identity_task() != Some(id)
+        });
     }
 
     /// Return whether a suspension retains the evaluation state of the task `id`.
@@ -1334,7 +1381,7 @@ impl Parser {
     }
 
     /// Return whether the task `id` is stopped because its terminal read waits for the foreground.
-    fn task_is_terminal_read_stopped(&self, id: TaskId) -> bool {
+    pub(crate) fn task_is_terminal_read_stopped(&self, id: TaskId) -> bool {
         self.task(id)
             .is_some_and(|task| task.lifecycle() == TaskLifecycle::Blocked)
             && self.scheduler.reason(id).is_some_and(|reason| {
@@ -1360,9 +1407,19 @@ impl Parser {
             {
                 continue;
             }
-            let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
-            record.record_job(job.internal_job_id);
-            let _ = self.add_suspension(Arc::clone(&record));
+            let record = match self.task_identity_record(task_id) {
+                Some(record) => record,
+                None => {
+                    let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
+                    record.record_identity_task(task_id);
+                    record.record_job(job.internal_job_id);
+                    let handle = self.add_suspension(Arc::clone(&record));
+                    self.task_mut(task_id)
+                        .expect("the task is present")
+                        .set_identity(handle, Arc::clone(&record));
+                    record
+                }
+            };
             self.scheduler.forget(task_id);
             let frames = self
                 .take_task_frames(task_id)
@@ -1403,7 +1460,7 @@ impl Parser {
             if !self.task_is_suspended(task_id) {
                 continue;
             }
-            self.discard_task_evaluation(task_id, None);
+            self.discard_task_evaluation(task_id, None, false);
             if let Some(process) = job
                 .processes()
                 .iter()
@@ -1421,7 +1478,7 @@ impl Parser {
     /// would orphan them.
     pub(crate) fn terminate_job_tasks(&mut self, job: &Job, signal: RawSignal) {
         for task_id in self.job_task_ids(job) {
-            self.discard_task_evaluation(task_id, Some(signal));
+            self.discard_task_evaluation(task_id, Some(signal), true);
             if let Some(process) = job
                 .processes()
                 .iter()
@@ -1435,11 +1492,18 @@ impl Parser {
     }
 
     /// Discard the evaluation state of the task `id` and the job entries it started.
-    fn discard_task_evaluation(&mut self, id: TaskId, signal: Option<RawSignal>) {
+    fn discard_task_evaluation(
+        &mut self,
+        id: TaskId,
+        signal: Option<RawSignal>,
+        preserve_identity: bool,
+    ) {
         let _continuation = self
             .suspension_of_task(id)
             .and_then(|record| record.take_continuation());
-        self.forget_task_suspensions(id);
+        if !preserve_identity {
+            self.forget_task_suspensions(id);
+        }
         let frames = self.take_task_frames(id).unwrap_or_default();
         self.discard_frames(frames, signal);
         let _ = self.remove_task(id);
@@ -1466,7 +1530,7 @@ impl Parser {
     /// means before a detachment is specified.
     fn discard_job_entry(&mut self, job: &Rc<Job>, signal: Option<RawSignal>) {
         for task_id in self.job_task_ids(job) {
-            self.discard_task_evaluation(task_id, signal);
+            self.discard_task_evaluation(task_id, signal, false);
         }
         for process in job.processes() {
             if process.task_id.get().is_some() {
@@ -1637,6 +1701,7 @@ impl Parser {
 
     /// Create a task that evaluates a job stage's `frames`.
     pub(crate) fn create_stage_task(&mut self, frames: FrameStack, stage: StageTask) -> TaskId {
+        let job = stage.job;
         let mut task = if stage.shares_variables {
             self.current_task().start_sharing_variables()
         } else {
@@ -1649,7 +1714,15 @@ impl Parser {
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
         task.set_stage(stage);
-        self.tasks.insert(task)
+        let task_id = self.tasks.insert(task);
+        let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
+        record.record_identity_task(task_id);
+        record.record_job(job);
+        let handle = self.add_suspension(Arc::clone(&record));
+        self.task_mut(task_id)
+            .expect("the inserted task is present")
+            .set_identity(handle, record);
+        task_id
     }
 
     /// Record the task `id` as runnable.

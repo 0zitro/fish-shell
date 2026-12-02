@@ -98,6 +98,16 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         SuspensionResolution::Available(record) => record,
     };
 
+    if suspension.form == SuspensionForm::Task && suspension.continuation_task().is_none() {
+        if suspension.continuation_consumed() {
+            streams.err.appendln(&wgettext_fmt!(
+                "resume: %s: the suspension is consumed",
+                operands[0]
+            ));
+        }
+        return Err(STATUS_CMD_ERROR);
+    }
+
     if streams.out.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
@@ -127,9 +137,6 @@ fn resume_task(
     suspension: &SuspensionRecord,
 ) -> BuiltinResult {
     let Some(continuation) = suspension.take_continuation() else {
-        streams.err.appendln(wgettext!(
-            "resume: the suspension retains no evaluation state"
-        ));
         return Err(STATUS_CMD_ERROR);
     };
     if streams.err.flush_and_check_error() != STATUS_CMD_OK {

@@ -13,6 +13,18 @@ function job_spec_of
     string replace -r '^([0-9]+)\t.*' '$1' -- $matching[1]
 end
 
+# Return the identities of the job whose spec is given: its task handles when it has a task stage,
+# otherwise its process identifiers.
+function job_targets
+    set -l identities (jobs -i $argv[1])
+    set -l handles (string match -r '^\^[0-9]+$' -- $identities)
+    if set -q handles[1]
+        printf '%s\n' $handles
+    else
+        printf '%s\n' $identities
+    end
+end
+
 # Return a fifo path through which a task and the session synchronize.
 function task_fifo
     set -l path (mktemp -u)
@@ -32,6 +44,7 @@ begin
 end &
 sleep 0.3
 set -l stop_job (task_job_spec)
+set -l stop_targets (job_targets %$stop_job)
 set -l stop_handle (cat $handle_file)
 kill -STOP $stop_handle
 echo stop_status=$status
@@ -42,7 +55,7 @@ wait
 echo stop_bare_wait=$status
 kill -CONT $stop_handle
 echo cont_status=$status
-wait %$stop_job
+wait $stop_targets
 echo stop_waited=$status
 # CHECK: stop_first
 # CHECK: stop_status=0
@@ -63,13 +76,14 @@ begin
 end &
 sleep 0.3
 set -l cycle_job (task_job_spec)
+set -l cycle_targets (job_targets %$cycle_job)
 for n in 1 2 3
     set -l cycle_handle (cat $handle_file)
     bg $cycle_handle 2>/dev/null
     echo cycle_bg$n=$status
     sleep 0.2
 end
-wait %$cycle_job
+wait $cycle_targets
 echo cycle_wait=$status
 # CHECK: cycle1
 # CHECK: cycle_bg1=0
@@ -112,13 +126,14 @@ begin
 end &
 sleep 0.1
 set -l term_job (task_job_spec)
+set -l term_targets (job_targets %$term_job)
 set -l child_pids (builtin jobs -p)
 set -l child $child_pids[1]
 string match -qr '^[0-9]+$' -- $child
 echo term_child_found=$status
-kill -TERM %$term_job
+kill -TERM $term_targets
 echo term_signal=$status
-wait %$term_job
+wait $term_targets
 echo term_wait=$status
 command kill -0 $child 2>/dev/null
 echo term_child_reaped=$status
@@ -139,8 +154,9 @@ begin
 end &
 command sh -c 'read ready < '$child_ready
 set -l outer_job (job_spec_of 'command sleep 5')
-kill -TERM %$outer_job
-wait %$outer_job
+set -l outer_targets (job_targets %$outer_job)
+kill -TERM $outer_targets
+wait $outer_targets
 echo closure_parent=$status
 wait
 echo closure_wait=$status
@@ -164,8 +180,9 @@ begin
 end &
 command sh -c 'read ready < '$finished_ready
 set -l finished_outer (job_spec_of 'command sleep 5')
-kill -TERM %$finished_outer
-wait %$finished_outer
+set -l finished_targets (job_targets %$finished_outer)
+kill -TERM $finished_targets
+wait $finished_targets
 echo closure_finished_parent=$status
 wait
 echo closure_finished_wait=$status
@@ -185,9 +202,10 @@ begin
 end &
 set -l stubborn_root (job_spec_of 'end &')
 command sh -c 'read ready < '$stubborn_ready
-kill -TERM %$stubborn_root
+set -l stubborn_targets (job_targets %$stubborn_root)
+kill -TERM $stubborn_targets
 echo root_terminated=$status
-wait %$stubborn_root
+wait $stubborn_targets
 echo root_completion=$status
 set -l stubborn_pids (builtin jobs -p)
 command kill -0 $stubborn_pids[1]
@@ -215,13 +233,14 @@ begin
 end &
 command sh -c 'read ready < '$stop_ready
 set -l stop_outer_job (job_spec_of 'command sleep 5')
-kill -STOP %$stop_outer_job
+set -l stop_outer_targets (job_targets %$stop_outer_job)
+kill -STOP $stop_outer_targets
 sleep 0.2
 test -e $stop_child_marker
 echo stop_child_running=$status
-kill -CONT %$stop_outer_job
-kill -TERM %$stop_outer_job
-wait %$stop_outer_job
+kill -CONT $stop_outer_targets
+kill -TERM $stop_outer_targets
+wait $stop_outer_targets
 echo stop_child_parent=$status
 wait
 echo stop_child_wait=$status
@@ -264,6 +283,7 @@ functions -e usr1_cb
 begin; end | command sleep 5 &
 sleep 0.2
 set -l mixed_job (task_job_spec)
+set -l mixed_targets (job_targets %$mixed_job)
 set -l mixed_pid (builtin jobs -p)
 kill -STOP $mixed_pid
 sleep 0.1
@@ -272,8 +292,8 @@ string match -q '*suspended*' -- $mixed_listing
 echo mixed_stopped=$status
 wait -n
 echo mixed_wait=$status
-kill -CONT %$mixed_job
-kill -TERM %$mixed_job
+kill -CONT $mixed_targets
+kill -TERM $mixed_targets
 sleep 0.1
 builtin jobs -q
 echo mixed_gone=$status

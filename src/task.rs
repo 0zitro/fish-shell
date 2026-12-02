@@ -15,7 +15,7 @@ use crate::io::{IoBufferfill, IoChain, IoFd};
 use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId};
 use crate::prelude::*;
-use crate::proc::{InternalJobId, JobGroupRef, Pid};
+use crate::proc::{InternalJobId, JobGroupRef, Pid, SuspensionHandle, SuspensionRecord};
 use crate::task_frame::FrameStack;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -260,6 +260,8 @@ pub(crate) struct Task {
     operations: Vec<StageOperation>,
     completion_status: Option<c_int>,
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
+    /// The handle that names this task in every state, and the record it denotes.
+    identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
     resume_chain_restore: Option<usize>,
 }
 
@@ -284,6 +286,7 @@ impl Task {
             operations: Vec::new(),
             completion_status: None,
             suspension_request: None,
+            identity: None,
             resume_chain_restore: None,
         }
     }
@@ -302,6 +305,7 @@ impl Task {
             operations: Vec::new(),
             completion_status: None,
             suspension_request: None,
+            identity: None,
             resume_chain_restore: None,
         }
     }
@@ -406,6 +410,7 @@ impl Task {
             operations: Vec::new(),
             completion_status: None,
             suspension_request: None,
+            identity: None,
             resume_chain_restore: None,
         }
     }
@@ -443,6 +448,22 @@ impl Task {
     /// Return the job stage this task evaluates for modification.
     pub fn stage_mut(&mut self) -> Option<&mut StageTask> {
         self.stage.as_mut()
+    }
+
+    /// Record the handle and record that name this task in every state.
+    pub fn set_identity(&mut self, handle: SuspensionHandle, record: Arc<SuspensionRecord>) {
+        let previous = self.identity.replace((handle, record));
+        assert!(previous.is_none(), "a task has one handle identity");
+    }
+
+    /// Return the handle that names this task in every state.
+    pub fn identity_handle(&self) -> Option<SuspensionHandle> {
+        self.identity.as_ref().map(|(handle, _)| *handle)
+    }
+
+    /// Return the suspension record the task's handle denotes.
+    pub fn identity_record(&self) -> Option<&Arc<SuspensionRecord>> {
+        self.identity.as_ref().map(|(_, record)| record)
     }
 
     /// Record the suspension the task's evaluation requests once its current stage completes.

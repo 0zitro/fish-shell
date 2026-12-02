@@ -234,9 +234,10 @@ begin
 end &
 sleep 0.3
 set -l bg_job (task_job_spec)
-bg %$bg_job 2>/dev/null
+set -l bg_handle (cat $handle_file)
+bg $bg_handle 2>/dev/null
 echo bg_status=$status
-wait %$bg_job
+wait $bg_handle
 echo bg_wait=$status
 begin
     echo fg_first
@@ -245,7 +246,8 @@ begin
 end &
 sleep 0.3
 set -l fg_job (task_job_spec)
-fg %$fg_job 2>/dev/null
+set -l fg_handle (cat $handle_file)
+fg $fg_handle 2>/dev/null
 echo fg_status=$status
 jobs -q
 echo fg_job_gone=$status
@@ -265,13 +267,14 @@ begin
 end &
 sleep 0.1
 set -l stop_job (task_job_spec)
-kill -STOP %$stop_job
+set -l stop_handle (jobs -i %$stop_job)
+kill -STOP $stop_handle
 sleep 0.1
 set -l stopped_listing (builtin jobs)
 string match -q '*suspended*' -- $stopped_listing
 echo stopped_listing=$status
-kill -CONT %$stop_job
-wait %$stop_job
+kill -CONT $stop_handle
+wait $stop_handle
 echo continued=$status
 # CHECK: stopped_listing=0
 # CHECK: stop_done
@@ -284,8 +287,9 @@ begin
 end &
 sleep 0.1
 set -l term_job (task_job_spec)
-kill -TERM %$term_job
-wait %$term_job
+set -l term_handle (jobs -i %$term_job)
+kill -TERM $term_handle
+wait $term_handle
 echo terminated=$status
 # CHECK: terminated=143
 
@@ -296,9 +300,8 @@ begin
     suspend > $handle_file
 end &
 sleep 0.3
-set -l disowned_job (task_job_spec)
 set -l disowned_handle (cat $handle_file)
-disown %$disowned_job
+disown $disowned_handle
 echo disown_status=$status
 jobs -q
 echo disown_jobs=$status

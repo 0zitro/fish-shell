@@ -78,11 +78,10 @@ begin
     echo kill_second
 end &
 sleep 0.3
-set -l kill_job (task_job_spec)
 set -l kill_handle (cat $handle_file)
 kill -TERM $kill_handle
 echo kill_status=$status
-wait %$kill_job
+wait $kill_handle
 echo kill_wait=$status
 # CHECK: kill_first
 # CHECK: kill_status=0
@@ -165,8 +164,8 @@ echo no_live_disown=$status
 # CHECK: no_live_wait=0
 # CHECK: no_live_disown=0
 
-# A consumed handle reports the consumed state, distinct from a handle that denotes no suspension,
-# whichever job-control verb reads it.
+# A handle whose continuation was consumed still names the finished task.  Every observing verb
+# reports that state, distinct from a handle that denotes no suspension; disown then ends the identity.
 begin
     suspend > $handle_file
     echo consumed_second
@@ -182,9 +181,7 @@ kill $consumed_handle 2>/dev/null
 echo consumed_kill=$status
 builtin wait $consumed_handle 2>/dev/null
 echo consumed_wait=$status
-disown $consumed_handle 2>/dev/null
-echo consumed_disown=$status
-for verb in fg kill wait bg disown
+for verb in fg kill wait bg
     set -l consumed_message
     set -l unknown_message
     switch $verb
@@ -200,30 +197,27 @@ for verb in fg kill wait bg disown
         case bg
             set consumed_message (bg $consumed_handle 2>&1 >/dev/null)
             set unknown_message (bg '^999999' 2>&1 >/dev/null)
-        case disown
-            set consumed_message (disown $consumed_handle 2>&1 >/dev/null)
-            set unknown_message (disown '^999999' 2>&1 >/dev/null)
     end
     string match -q -- $consumed_message $unknown_message
-    echo consumed_{$verb}_distinct=$status
+    echo consumed_"$verb"_distinct=$status
     string length -q -- $consumed_message
-    echo consumed_{$verb}_reported=$status
+    echo consumed_"$verb"_reported=$status
 end
+disown $consumed_handle 2>/dev/null
+echo consumed_disown=$status
 # CHECK: consumed_bg=1
 # CHECK: consumed_fg=2
 # CHECK: consumed_kill=1
-# CHECK: consumed_wait=1
-# CHECK: consumed_disown=1
+# CHECK: consumed_wait=0
 # CHECK: consumed_fg_distinct=1
 # CHECK: consumed_fg_reported=0
 # CHECK: consumed_kill_distinct=1
 # CHECK: consumed_kill_reported=0
 # CHECK: consumed_wait_distinct=1
-# CHECK: consumed_wait_reported=0
+# CHECK: consumed_wait_reported=1
 # CHECK: consumed_bg_distinct=1
 # CHECK: consumed_bg_reported=0
-# CHECK: consumed_disown_distinct=1
-# CHECK: consumed_disown_reported=0
+# CHECK: consumed_disown=0
 
 # `suspend SOURCE` publishes a command-form record and runs the source as a detached task; wait
 # observes the source's first point and reports the source's status there.

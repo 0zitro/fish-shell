@@ -370,11 +370,11 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
             ));
             return Err(STATUS_CMD_ERROR);
         }
-        let suspension = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
-        if let Some(job) = parser.current_stage_job() {
-            suspension.record_job(job);
-        }
-        let handle = parser.add_suspension(Arc::clone(&suspension));
+        let handle = parser.ensure_current_task_identity();
+        let suspension = parser
+            .current_task_identity()
+            .expect("the current task has its identity")
+            .1;
         streams.out.appendln(&handle.to_wstring());
         parser.request_task_suspension(suspension);
         // The suspended command keeps the status it was given; the values a resume delivers are

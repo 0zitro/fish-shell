@@ -729,6 +729,10 @@ pub struct SuspensionRecord {
     availability: Mutex<SuspensionAvailability>,
     /// The task whose retained evaluation is a task suspension's continuation.
     continuation: Mutex<Option<TaskId>>,
+    /// Whether a resume took the continuation.
+    continuation_consumed: Mutex<bool>,
+    /// The task this handle names in every state.
+    identity_task: Mutex<Option<TaskId>>,
     /// The job entry the suspension names.
     job: Mutex<Option<InternalJobId>>,
 }
@@ -741,6 +745,8 @@ impl SuspensionRecord {
             descriptors: Mutex::new(BTreeMap::new()),
             availability: Mutex::new(SuspensionAvailability::Available),
             continuation: Mutex::new(None),
+            continuation_consumed: Mutex::new(false),
+            identity_task: Mutex::new(None),
             job: Mutex::new(None),
         }
     }
@@ -788,6 +794,24 @@ impl SuspensionRecord {
             .expect("the suspension availability lock is not poisoned")
     }
 
+    /// Record the task this handle names in every state.
+    pub(crate) fn record_identity_task(&self, task: TaskId) {
+        let previous = self
+            .identity_task
+            .lock()
+            .expect("the suspension identity lock is not poisoned")
+            .replace(task);
+        assert!(previous.is_none(), "the suspension names one identity task");
+    }
+
+    /// Return the task this handle names in every state.
+    pub(crate) fn identity_task(&self) -> Option<TaskId> {
+        *self
+            .identity_task
+            .lock()
+            .expect("the suspension identity lock is not poisoned")
+    }
+
     /// Record the task whose retained evaluation this suspension continues.
     pub(crate) fn record_continuation(&self, task: TaskId) {
         let previous = self
@@ -799,14 +823,34 @@ impl SuspensionRecord {
             previous.is_none(),
             "the suspension records one continuation"
         );
+        *self
+            .continuation_consumed
+            .lock()
+            .expect("the suspension continuation lock is not poisoned") = false;
     }
 
     /// Take the task whose retained evaluation this suspension continues.
     pub(crate) fn take_continuation(&self) -> Option<TaskId> {
-        self.continuation
+        let task = self
+            .continuation
             .lock()
             .expect("the suspension continuation lock is not poisoned")
-            .take()
+            .take();
+        if task.is_some() {
+            *self
+                .continuation_consumed
+                .lock()
+                .expect("the suspension continuation lock is not poisoned") = true;
+        }
+        task
+    }
+
+    /// Return whether a resume took the continuation this suspension recorded.
+    pub(crate) fn continuation_consumed(&self) -> bool {
+        *self
+            .continuation_consumed
+            .lock()
+            .expect("the suspension continuation lock is not poisoned")
     }
 
     /// Return the task whose retained evaluation this suspension continues.

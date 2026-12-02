@@ -19,11 +19,12 @@ use std::num::NonZeroU32;
 
 #[derive(Clone, Copy, PartialEq)]
 enum JobsPrintMode {
-    Default,      // print lots of general info
-    PrintPid,     // print pid of each process in job
-    PrintCommand, // print command name of each process in job
-    PrintGroup,   // print group ID of job
-    PrintNothing, // print nothing (exit status only)
+    Default,       // print lots of general info
+    PrintPid,      // print pid of each process in job
+    PrintIdentity, // print the identity of each stage
+    PrintCommand,  // print command name of each process in job
+    PrintGroup,    // print group ID of job
+    PrintNothing,  // print nothing (exit status only)
 }
 
 /// Return the job identifier the job spec `%N` names.
@@ -141,6 +142,22 @@ fn builtin_jobs_print(
             }
             streams.out.append(&out);
         }
+        JobsPrintMode::PrintIdentity => {
+            if header {
+                out += wgettext!("Identity");
+                out.push('\n');
+            }
+            for process in j.processes() {
+                if let Some(task_id) = process.task_id.get() {
+                    if let Some(handle) = parser.task_identity_handle(*task_id) {
+                        out += &sprintf!("%s\n", handle.to_wstring())[..];
+                    }
+                } else if let Some(pid) = process.pid() {
+                    out += &sprintf!("%d\n", pid)[..];
+                }
+            }
+            streams.out.append(&out);
+        }
         JobsPrintMode::PrintCommand => {
             if header {
                 // Print table header before first job.
@@ -159,11 +176,12 @@ fn builtin_jobs_print(
     }
 }
 
-const SHORT_OPTIONS: &wstr = L!("cghlpq");
+const SHORT_OPTIONS: &wstr = L!("cghilpq");
 const LONG_OPTIONS: &[WOption] = &[
     wopt(L!("command"), ArgType::NoArgument, 'c'),
     wopt(L!("group"), ArgType::NoArgument, 'g'),
     wopt(L!("help"), ArgType::NoArgument, 'h'),
+    wopt(L!("identity"), ArgType::NoArgument, 'i'),
     wopt(L!("last"), ArgType::NoArgument, 'l'),
     wopt(L!("pid"), ArgType::NoArgument, 'p'),
     wopt(L!("quiet"), ArgType::NoArgument, 'q'),
@@ -187,6 +205,9 @@ pub fn jobs(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
         match c {
             'p' => {
                 mode = JobsPrintMode::PrintPid;
+            }
+            'i' => {
+                mode = JobsPrintMode::PrintIdentity;
             }
             'q' => {
                 mode = JobsPrintMode::PrintNothing;
