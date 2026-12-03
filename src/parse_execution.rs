@@ -38,7 +38,8 @@ use crate::{
     flogf, function,
     input::{DecodeState, InvalidPolicy, decode_utf8},
     io::{
-        FdOutputStream, IoBufferfill, IoChain, IoPipe, IoStreams, OutputStream, StringOutputStream,
+        FdOutputStream, IoBufferfill, IoChain, IoPipe, IoStreams, OutputStream, SeparationType,
+        StringOutputStream,
     },
     job_group::JobGroup,
     operation_context::OperationContext,
@@ -633,6 +634,7 @@ impl ExecutionContext {
             stage_scope_block: None,
             started: false,
             stage_completed: false,
+            delivery_write: None,
             block_io_before: None,
             node_before: None,
             scoped_data_before: None,
@@ -785,6 +787,37 @@ impl ExecutionContext {
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
         if frame.stage_completed {
+            // The words a resume delivers are the resumed `suspend`'s output: the stage's retained
+            // chain receives them as explicitly separated records, before the segment continues.
+            if let Some(values) = ctx.parser().take_delivered_values() {
+                let mut output = TaskBuiltinOutput::new(&frame.stage.chain);
+                {
+                    let (out_stream, _) = output.streams();
+                    for value in &values {
+                        out_stream.append_with_separation(
+                            value,
+                            SeparationType::Explicitly,
+                            /*want_newline=*/ true,
+                        );
+                    }
+                }
+                let transfers = output.into_transfers();
+                if !transfers.is_empty() {
+                    frame.delivery_write = Some(TaskWriteOperation {
+                        transfers,
+                        current: 0,
+                        status: None,
+                    });
+                }
+            }
+            if let Some(write) = &mut frame.delivery_write {
+                match write_operation_step(write) {
+                    WriteOperationStep::Finished => frame.delivery_write = None,
+                    WriteOperationStep::Blocked(fd) => {
+                        return FrameAction::Block(WaitReason::writable(fd));
+                    }
+                }
+            }
             // The stage completed before the task suspended. Its expressions, assignment block and
             // descriptor chain are restored here, and its completion is reported to the parent.
             self.restore_stage_scope(ctx, frame);

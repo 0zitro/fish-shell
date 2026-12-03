@@ -1062,6 +1062,7 @@ pub(crate) fn exec_builtin_process_for_task(
 }
 
 /// The buffered output a builtin stage writes after its operation returns.
+#[derive(Clone)]
 pub(crate) struct TaskWriteOperation {
     /// The transfers in the order the builtin produced them.
     pub(crate) transfers: Vec<ByteTransfer>,

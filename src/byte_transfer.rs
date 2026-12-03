@@ -17,6 +17,7 @@ use std::sync::Arc;
 const TRANSFER_CHUNK: usize = libc::PIPE_BUF;
 
 /// The bytes a transfer takes.
+#[derive(Clone)]
 pub(crate) enum TransferSource {
     /// A run of produced bytes; `offset` is the part already moved.
     Memory {
@@ -70,6 +71,7 @@ pub(crate) enum TransferStep {
 }
 
 /// One transfer's source and sink, with the bytes a sink has not taken.
+#[derive(Clone)]
 pub(crate) struct ByteTransfer {
     source: TransferSource,
     sink: TransferSink,

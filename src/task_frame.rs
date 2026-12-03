@@ -9,7 +9,7 @@
 use crate::ast;
 use crate::env::Statuses;
 use crate::event::Event;
-use crate::exec::{PartialPipes, PendingStage};
+use crate::exec::{PartialPipes, PendingStage, TaskWriteOperation};
 use crate::expand::Expansion;
 use crate::function::{FunctionProperties, FunctionStore, PendingAutoload};
 use crate::io::{IoBufferfill, IoChain};
@@ -371,6 +371,10 @@ pub(crate) struct StageFrame {
     /// A stage whose command suspends the task completes before the task stops, so a resume reports
     /// the stage's outcome rather than running it again.
     pub(crate) stage_completed: bool,
+
+    /// The words a resume delivered to this stage, in the write that is still moving them to the
+    /// stage's retained output chain.
+    pub(crate) delivery_write: Option<TaskWriteOperation>,
 
     /// The block descriptors before the stage's own chain applied.
     pub(crate) block_io_before: Option<IoChain>,

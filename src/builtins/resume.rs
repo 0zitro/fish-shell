@@ -67,31 +67,60 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     }
 
     let operands = &w.argv[w.wopt_index..];
-    if operands.len() != 1 {
+    let Some((handle_operand, delivered_operands)) = operands.split_first() else {
         streams
             .err
             .appendln(wgettext!("resume: expected one suspension handle"));
         return Err(STATUS_INVALID_ARGS);
-    }
-    let Some(handle) = SuspensionHandle::parse(operands[0]) else {
+    };
+    let Some(handle) = SuspensionHandle::parse(handle_operand) else {
         streams.err.appendln(&wgettext_fmt!(
             "resume: %s is not a suspension handle",
-            operands[0]
+            handle_operand
         ));
         return Err(STATUS_INVALID_ARGS);
     };
-    let suspension = match parser.consume_suspension(handle) {
+    let delivered_values: Vec<WString> = delivered_operands
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+    // The form decides whether the values have a receiver, so it is read before the suspension is
+    // consumed: a resume that cannot deliver the values leaves the suspension as it is.
+    let preview = match parser.find_suspension(handle) {
         SuspensionResolution::Unknown => {
             streams.err.appendln(&wgettext_fmt!(
                 "resume: %s denotes no suspension",
-                operands[0]
+                handle_operand
             ));
             return Err(STATUS_CMD_ERROR);
         }
         SuspensionResolution::Consumed => {
             streams.err.appendln(&wgettext_fmt!(
                 "resume: %s: the suspension is consumed",
-                operands[0]
+                handle_operand
+            ));
+            return Err(STATUS_CMD_ERROR);
+        }
+        SuspensionResolution::Available(record) => record,
+    };
+    if !delivered_values.is_empty() && preview.form() != SuspensionForm::Task {
+        streams.err.appendln(wgettext!(
+            "resume: the suspension has no continuation to receive values"
+        ));
+        return Err(STATUS_INVALID_ARGS);
+    }
+    let suspension = match parser.consume_suspension(handle) {
+        SuspensionResolution::Unknown => {
+            streams.err.appendln(&wgettext_fmt!(
+                "resume: %s denotes no suspension",
+                handle_operand
+            ));
+            return Err(STATUS_CMD_ERROR);
+        }
+        SuspensionResolution::Consumed => {
+            streams.err.appendln(&wgettext_fmt!(
+                "resume: %s: the suspension is consumed",
+                handle_operand
             ));
             return Err(STATUS_CMD_ERROR);
         }
@@ -102,7 +131,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         if suspension.continuation_consumed() {
             streams.err.appendln(&wgettext_fmt!(
                 "resume: %s: the suspension is consumed",
-                operands[0]
+                handle_operand
             ));
         }
         return Err(STATUS_CMD_ERROR);
@@ -112,7 +141,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         return Err(STATUS_CMD_ERROR);
     }
     match suspension.form() {
-        SuspensionForm::Task => resume_task(parser, streams, &suspension),
+        SuspensionForm::Task => resume_task(parser, streams, &suspension, delivered_values),
         SuspensionForm::Stream | SuspensionForm::Command => {
             let handoff = pipeline_handoff(parser, streams);
             let operation = descriptor_operation(parser, streams, &suspension, handoff);
@@ -135,6 +164,7 @@ fn resume_task(
     parser: &mut Parser,
     streams: &mut IoStreams,
     suspension: &SuspensionRecord,
+    delivered_values: Vec<WString>,
 ) -> BuiltinResult {
     let Some(continuation) = suspension.take_continuation() else {
         return Err(STATUS_CMD_ERROR);
@@ -152,6 +182,9 @@ fn resume_task(
             .appendln(wgettext!("resume: the suspended task is gone"));
         return Err(STATUS_CMD_ERROR);
     };
+    if !delivered_values.is_empty() {
+        parser.set_task_delivered_values(task_id, delivered_values);
+    }
     drive_resumed_task(parser, streams, task_id, &relays);
     let status = match parser.task_point_status(task_id) {
         Some(status) => status,

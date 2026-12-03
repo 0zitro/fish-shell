@@ -266,6 +266,8 @@ pub(crate) struct Task {
     /// The stage that requested the source reports an empty source's status.
     eval_source_exec_count: Option<u64>,
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
+    /// The words a resume delivers to the task's suspended stage, until that stage's next step.
+    delivered_values: Option<Vec<WString>>,
     /// The handle that names this task in every state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
     /// The descriptors a resume appended for the resumed segment.
@@ -302,6 +304,7 @@ impl Task {
             completion_status: None,
             eval_source_exec_count: None,
             suspension_request: None,
+            delivered_values: None,
             identity: None,
             resumed_chain: Vec::new(),
             block_io: IoChain::new(),
@@ -326,6 +329,7 @@ impl Task {
             completion_status: None,
             eval_source_exec_count: None,
             suspension_request: None,
+            delivered_values: None,
             identity: None,
             resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
@@ -475,6 +479,7 @@ impl Task {
             completion_status: None,
             eval_source_exec_count: None,
             suspension_request: None,
+            delivered_values: None,
             identity: None,
             resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
@@ -549,6 +554,17 @@ impl Task {
     /// Return whether the task's evaluation requested a suspension.
     pub fn has_suspension_request(&self) -> bool {
         self.suspension_request.is_some()
+    }
+
+    /// Record the words a resume delivers to the task's suspended stage.
+    pub fn set_delivered_values(&mut self, values: Vec<WString>) {
+        let previous = self.delivered_values.replace(values);
+        assert!(previous.is_none(), "a task has one delivery slot");
+    }
+
+    /// Take the words a resume delivered to the task's suspended stage.
+    pub fn take_delivered_values(&mut self) -> Option<Vec<WString>> {
+        self.delivered_values.take()
     }
 
     /// Append the descriptors a resume supplies to the task's active context and to the contexts

@@ -1349,6 +1349,18 @@ impl Parser {
         Some((task_id, job_id))
     }
 
+    /// Record the words a resume delivers to the task `id`'s suspended stage.
+    pub(crate) fn set_task_delivered_values(&mut self, id: TaskId, values: Vec<WString>) {
+        self.task_mut(id)
+            .expect("the resumed task is recorded")
+            .set_delivered_values(values);
+    }
+
+    /// Take the words a resume delivered to the current task's suspended stage.
+    pub(crate) fn take_delivered_values(&mut self) -> Option<Vec<WString>> {
+        self.current_task_mut().take_delivered_values()
+    }
+
     /// Return the status of the point at which the task `id` is stopped.
     pub(crate) fn task_point_status(&self, id: TaskId) -> Option<c_int> {
         self.task(id)

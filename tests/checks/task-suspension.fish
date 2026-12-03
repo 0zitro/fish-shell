@@ -208,21 +208,23 @@ echo unknown=$status
 # CHECK: consumed=0
 # CHECK: unknown=0
 
-# A handle denotes one suspension, and a failed resume leaves it usable.
+# A failed invocation naming a task's handle leaves the handle usable.
 begin
     echo first
     suspend > $handle_file
 end &
 sleep 0.3
 set -l retry_handle (cat $handle_file)
-resume $retry_handle extra 2>/dev/null
-echo retry_usage=$status
+resume $retry_handle 9>/no_such_dir_xyzzy/x 2>/dev/null
+echo retry_failure=$status
 resume $retry_handle
 echo retry_resume=$status
 command rm -f $handle_file
 # CHECK: first
-# CHECK: retry_usage=2
+# CHECK: retry_failure=1
 # CHECK: retry_resume=0
+# CHECKERR: warning: An error occurred while redirecting file '/no_such_dir_xyzzy/x'
+# CHECKERR: warning: Path '/no_such_dir_xyzzy' does not exist
 
 # A task job acquires the job-control state: bg resumes it and returns, fg resumes it and waits,
 # and neither moves the terminal's foreground process group.
@@ -316,8 +318,7 @@ command rm -f $handle_file
 # CHECK: shell_continues
 
 # The session task keeps the process-level behaviour: suspend stops the shell process.  The
-# process identifier is captured while the job is still stopped, so the wait observes that
-# process's recorded status instead of racing the job entry's removal.
+# process identifier is captured while the job is stopped.
 $fish --no-config -c 'suspend' &
 sleep 0.5
 set -l session_listing (builtin jobs)
@@ -325,6 +326,15 @@ string match -q '*stopped*' -- $session_listing
 echo session_stopped=$status
 set -l session_pid (builtin jobs -lp %1)
 kill -CONT $session_pid
+# The status wait below must not sample the job while the shell still records it as stopped: after
+# the continuation, that record changes only when a child-status pass reaps the continuation event,
+# and the shell makes such a pass only while it waits on a child.  This external foreground command
+# is a deliberate barrier: its own wait scans every child and consumes the session job's
+# continuation (and exit) before the wait below resolves the pid.  A builtin would run in-process
+# and force no pass.  Fish's side of this is the pass above; the remaining premise is the
+# OS kernel's: that a continued child's wait status is made available when SIGCONT is
+# delivered, not only when the child is next scheduled.
+command sh -c 'exit 0'
 wait $session_pid
 echo session_resumed=$status
 # CHECK: session_stopped=0
@@ -338,7 +348,7 @@ sleep 0.1
 set -l process_pid (builtin jobs -lp %1)
 kill -STOP $process_pid
 sleep 0.1
-fg %1 2>/dev/null
+fg $process_pid 2>/dev/null
 echo process_fg_resumed=$status
 # CHECK: {{.*}}process_fg_resumed=0
 
