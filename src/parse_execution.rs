@@ -23,14 +23,13 @@ use crate::{
     exec::{
         PartialPipes, PendingStage, StageOperation, TaskBuiltinOutput, TaskReadOperation,
         TaskWriteOperation, TerminalReadOperation, abort_pipeline_from,
-        allow_exec_with_background_jobs, exec_builtin_process_for_task,
-        exec_external_command, function_prepare_environment, function_restore_environment,
-        get_deferred_process, internal_exec, launch_stage, pop_assignment_block,
-        push_assignment_block, run_internal_process_or_short_circuit,
+        allow_exec_with_background_jobs, exec_builtin_process_for_task, exec_external_command,
+        function_prepare_environment, function_restore_environment, get_deferred_process,
+        internal_exec, launch_stage, pop_assignment_block, push_assignment_block,
+        run_internal_process_or_short_circuit,
     },
     expand::{
-        self, ExpandFlags, ExpandResultCode, expand_one, expand_string,
-        expand_to_command_and_args,
+        self, ExpandFlags, ExpandResultCode, expand_one, expand_string, expand_to_command_and_args,
     },
     fd_ready_set::{Readiness, poll_fd_ready_or_hangup},
     fds::{PIPE_ERROR, make_autoclose_pipes},
@@ -2806,13 +2805,8 @@ impl ExecutionContext {
                 if oper.mode == RedirectionMode::Input && {
                     let redir_unexpanded = self.node_source(redir_node);
                     redir_unexpanded.starts_with(L!("<("))
-                        && match locate_cmdsubst_range(
-                            &redir_unexpanded[1..],
-                            &mut 0,
-                            false,
-                            None,
-                            None,
-                        ) {
+                        && match locate_cmdsubst_range(&redir_unexpanded[1..], &mut 0, false, None)
+                        {
                             Ok(Some(cmdsub)) => cmdsub.opening_paren_offset() == 0,
                             _ => false,
                         }

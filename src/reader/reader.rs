@@ -6149,7 +6149,6 @@ fn extract_tokens(s: &wstr) -> Vec<PositionedToken> {
                 &mut cmdsub_cursor,
                 /*accept_incomplete=*/ true,
                 None,
-                None,
             ) {
                 Err(()) | Ok(None) => break,
                 Ok(Some(cmdsub)) => {

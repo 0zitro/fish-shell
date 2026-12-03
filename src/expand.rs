@@ -973,15 +973,7 @@ pub fn expand_cmdsubst(
     errors: &mut Option<&mut ParseErrorList>,
 ) -> ExpandResult {
     let mut cursor = 0;
-    let mut is_quoted = false;
-    let mut has_dollar = false;
-    let cmdsub = match locate_cmdsubst_range(
-        &input,
-        &mut cursor,
-        false,
-        Some(&mut is_quoted),
-        Some(&mut has_dollar),
-    ) {
+    let cmdsub = match locate_cmdsubst_range(&input, &mut cursor, false, None) {
         Err(()) => {
             append_syntax_error!(errors, SOURCE_LOCATION_UNKNOWN, "Mismatched parenthesis");
             return ExpandResult::make_error(STATUS_EXPAND_ERROR);
@@ -994,6 +986,7 @@ pub fn expand_cmdsubst(
         }
         Ok(Some(cmdsub)) => cmdsub,
     };
+    let is_quoted = cmdsub.is_quoted();
 
     let source = &input[cmdsub.command_range()];
     let job_group = ctx.job_group.clone();
@@ -1135,9 +1128,7 @@ pub fn expand_cmdsubst(
                     + 1
                     + tail_item.completion.len(),
             );
-            whole_item.push_utfstr(
-                &input[..cmdsub.opening_paren_offset() - if has_dollar { 1 } else { 0 }],
-            );
+            whole_item.push_utfstr(&input[..cmdsub.prefix_start(&input)]);
             whole_item.push(INTERNAL_SEPARATOR);
             whole_item.push_utfstr(&sub_res_joined);
             whole_item.push(INTERNAL_SEPARATOR);
@@ -1167,9 +1158,7 @@ pub fn expand_cmdsubst(
                     + 1
                     + tail_item.completion.len(),
             );
-            whole_item.push_utfstr(
-                &input[..cmdsub.opening_paren_offset() - if has_dollar { 1 } else { 0 }],
-            );
+            whole_item.push_utfstr(&input[..cmdsub.prefix_start(&input)]);
             whole_item.push(INTERNAL_SEPARATOR);
             whole_item.push_utfstr(&sub_item2);
             whole_item.push(INTERNAL_SEPARATOR);
@@ -1391,19 +1380,13 @@ impl<'a, 'b, 'c> Expander<'a, 'b, 'c> {
             let mut cursor = 0;
             let mut is_quoted = false;
             loop {
-                let mut has_dollar = false;
-                let cmdsub = match locate_cmdsubst_range(
-                    &input,
-                    &mut cursor,
-                    true,
-                    Some(&mut is_quoted),
-                    Some(&mut has_dollar),
-                ) {
-                    Err(()) => return ExpandResult::make_error(STATUS_EXPAND_ERROR),
-                    Ok(None) => break,
-                    Ok(Some(cmdsub)) => cmdsub,
-                };
-                if self.flags.cmdsubst == CmdsubstMode::Fail || !has_dollar {
+                let cmdsub =
+                    match locate_cmdsubst_range(&input, &mut cursor, true, Some(&mut is_quoted)) {
+                        Err(()) => return ExpandResult::make_error(STATUS_EXPAND_ERROR),
+                        Ok(None) => break,
+                        Ok(Some(cmdsub)) => cmdsub,
+                    };
+                if self.flags.cmdsubst == CmdsubstMode::Fail || !cmdsub.has_dollar(&input) {
                     append_cmdsub_error!(
                         self.errors,
                         cmdsub.opening_paren_offset(),

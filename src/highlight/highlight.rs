@@ -850,7 +850,6 @@ impl<'src, 'wd, 'ctx> Highlighter<'src, 'wd, 'ctx> {
             &mut cmdsub_cursor,
             /*accept_incomplete=*/ true,
             Some(&mut is_quoted),
-            None,
         ) {
             // Highlight the parens. The open parens must exist; the closed paren may not if it was
             // incomplete.
@@ -1146,7 +1145,7 @@ impl<'src, 'wd, 'ctx> Highlighter<'src, 'wd, 'ctx> {
 /// Return whether a string contains a command substitution.
 fn has_cmdsub(src: &wstr) -> bool {
     let mut cursor = 0;
-    match locate_cmdsubst_range(src, &mut cursor, true, None, None) {
+    match locate_cmdsubst_range(src, &mut cursor, true, None) {
         Err(()) | Ok(None) => false,
         Ok(Some(_)) => true,
     }
@@ -1156,16 +1155,9 @@ fn has_cmdsub_without_dollar(src: &wstr) -> bool {
     let mut cursor = 0;
     let mut is_quoted = false;
     loop {
-        let mut has_dollar = false;
-        match locate_cmdsubst_range(
-            src,
-            &mut cursor,
-            true,
-            Some(&mut is_quoted),
-            Some(&mut has_dollar),
-        ) {
+        match locate_cmdsubst_range(src, &mut cursor, true, Some(&mut is_quoted)) {
             Err(()) | Ok(None) => return false,
-            Ok(Some(_)) if !has_dollar => return true,
+            Ok(Some(cmdsub)) if !cmdsub.has_dollar(src) => return true,
             Ok(Some(_)) => {}
         }
     }

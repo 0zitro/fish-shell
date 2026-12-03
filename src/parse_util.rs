@@ -75,10 +75,12 @@ pub fn slice_length(input: &wstr) -> Option<usize> {
     None
 }
 
-#[derive(Debug, Default, PartialEq)]
+/// One command substitution the scanner located, with the quote context of its own opening paren.
+#[derive(Clone, Debug, PartialEq)]
 pub struct CommandSubstitution {
     range: Range<usize>,
     num_closing: usize,
+    is_quoted: bool,
 }
 
 impl CommandSubstitution {
@@ -97,6 +99,34 @@ impl CommandSubstitution {
     pub fn command_range(&self) -> Range<usize> {
         self.range.start + 1..self.range.end - self.num_closing
     }
+
+    /// Return whether the substitution is inside double quotes.
+    pub fn is_quoted(&self) -> bool {
+        self.is_quoted
+    }
+
+    /// Return whether the substitution consumes a `$` before its opening paren.
+    ///
+    /// The `$` introduces the substitution only when it is not escaped: an even number of
+    /// backslashes immediately precede it.
+    pub fn has_dollar(&self, input: &wstr) -> bool {
+        let opening = self.opening_paren_offset();
+        if opening == 0 || input.char_at(opening - 1) != '$' {
+            return false;
+        }
+        let mut backslashes = 0;
+        let mut index = opening - 1;
+        while index > 0 && input.char_at(index - 1) == '\\' {
+            backslashes += 1;
+            index -= 1;
+        }
+        backslashes % 2 == 0
+    }
+
+    /// Return where the string before the substitution ends; `$(` consumes its `$`.
+    pub fn prefix_start(&self, input: &wstr) -> usize {
+        self.opening_paren_offset() - usize::from(self.has_dollar(input))
+    }
 }
 
 /// Alternative API. Iterate over command substitutions.
@@ -110,7 +140,6 @@ impl CommandSubstitution {
 /// the end of the string if it was incomplete
 /// \param accept_incomplete whether to permit missing closing parenthesis
 /// \param inout_is_quoted whether the cursor is in a double-quoted context.
-/// \param out_has_dollar whether the command substitution has the optional leading $.
 /// Return -1 on syntax error, 0 if no subshells exist and 1 on success
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_unit_err)]
@@ -119,7 +148,6 @@ pub fn locate_cmdsubst_range(
     inout_cursor_offset: &mut usize,
     accept_incomplete: bool,
     inout_is_quoted: Option<&mut bool>,
-    out_has_dollar: Option<&mut bool>,
 ) -> Result<Option<CommandSubstitution>, ()> {
     // Nothing to do if the offset is at or past the end of the string.
     if *inout_cursor_offset >= s.len() {
@@ -127,13 +155,7 @@ pub fn locate_cmdsubst_range(
     }
 
     // Defer to the wonky version.
-    let ret = locate_cmdsub(
-        s,
-        *inout_cursor_offset,
-        accept_incomplete,
-        inout_is_quoted,
-        out_has_dollar,
-    );
+    let ret = locate_cmdsub(s, *inout_cursor_offset, accept_incomplete, inout_is_quoted);
     match &ret {
         Err(()) | Ok(None) => (),
         Ok(Some(cmdsub)) => {
@@ -157,7 +179,7 @@ pub fn get_cmdsubst_extent(buff: &wstr, cursor: usize) -> ops::Range<usize> {
     let mut result = 0..buff.len();
     let mut pos = 0;
     loop {
-        let cmdsub = match locate_cmdsub(buff, pos, true, None, None) {
+        let cmdsub = match locate_cmdsub(buff, pos, true, None) {
             // No subshell found, all done.
             Err(()) | Ok(None) => break,
             Ok(Some(cmdsub)) => cmdsub,
@@ -191,8 +213,7 @@ fn locate_cmdsub(
     input: &wstr,
     cursor: usize,
     allow_incomplete: bool,
-    mut inout_is_quoted: Option<&mut bool>,
-    mut out_has_dollar: Option<&mut bool>,
+    inout_is_quoted: Option<&mut bool>,
 ) -> Result<Option<CommandSubstitution>, ()> {
     let input = input.as_char_slice();
 
@@ -201,9 +222,9 @@ fn locate_cmdsub(
     let mut syntax_error = false;
     let mut paren_count = 0;
     let mut quoted_cmdsubs = vec![];
+    let mut is_quoted = inout_is_quoted.as_ref().is_some_and(|quoted| **quoted);
 
     let mut pos = cursor;
-    let mut last_dollar = None;
     let mut paren_begin = None;
     let mut paren_end = None;
     enum Quote {
@@ -212,11 +233,10 @@ fn locate_cmdsub(
     }
     fn process_opening_quote(
         input: &[char],
-        inout_is_quoted: &mut Option<&mut bool>,
+        is_quoted: &mut bool,
         paren_count: i32,
         quoted_cmdsubs: &mut Vec<i32>,
         mut pos: usize,
-        last_dollar: &mut Option<usize>,
         quote: Quote,
     ) -> Option<usize> {
         let quote = match quote {
@@ -230,31 +250,23 @@ fn locate_cmdsub(
         // Found a valid closing quote.
         if input[q_end] == '$' {
             // The closing quote is another quoted command substitution.
-            *last_dollar = Some(q_end);
             quoted_cmdsubs.push(paren_count);
         }
         // We want to report whether the outermost command substitution between
         // paren_begin..paren_end is quoted.
         if paren_count == 0 {
-            inout_is_quoted
-                .as_mut()
-                .map(|is_quoted| **is_quoted = input[q_end] == '$');
+            *is_quoted = input[q_end] == '$';
         }
         Some(q_end)
     }
 
-    if inout_is_quoted
-        .as_ref()
-        .is_some_and(|is_quoted| **is_quoted)
-        && !input.is_empty()
-    {
+    if is_quoted && !input.is_empty() {
         pos = process_opening_quote(
             input,
-            &mut inout_is_quoted,
+            &mut is_quoted,
             paren_count,
             &mut quoted_cmdsubs,
             pos,
-            &mut last_dollar,
             Quote::VirtualDouble,
         )
         .map_or(input.len(), |pos| pos + 1);
@@ -269,11 +281,10 @@ fn locate_cmdsub(
             if ['\'', '"'].contains(&c) {
                 match process_opening_quote(
                     input,
-                    &mut inout_is_quoted,
+                    &mut is_quoted,
                     paren_count,
                     &mut quoted_cmdsubs,
                     pos,
-                    &mut last_dollar,
                     Quote::Real(c),
                 ) {
                     Some(q_end) => pos = q_end,
@@ -283,14 +294,9 @@ fn locate_cmdsub(
                 escaped = true;
             } else if c == '#' && is_token_begin {
                 pos = comment_end(input.into(), pos) - 1;
-            } else if c == '$' {
-                last_dollar = Some(pos);
             } else if c == '(' {
                 if paren_count == 0 && paren_begin.is_none() {
                     paren_begin = Some(pos);
-                    out_has_dollar
-                        .as_mut()
-                        .map(|has_dollar| **has_dollar = last_dollar == Some(pos.wrapping_sub(1)));
                 }
 
                 paren_count += 1;
@@ -315,11 +321,10 @@ fn locate_cmdsub(
                     // In "foo$(bar)baz$(qux)", after the ), we need to act as if there was a double quote.
                     match process_opening_quote(
                         input,
-                        &mut inout_is_quoted,
+                        &mut is_quoted,
                         paren_count,
                         &mut quoted_cmdsubs,
                         pos,
-                        &mut last_dollar,
                         Quote::VirtualDouble,
                     ) {
                         Some(q_end) => pos = q_end,
@@ -330,6 +335,10 @@ fn locate_cmdsub(
             is_token_begin = is_token_delimiter(c, input.get(pos + 1).copied());
         }
         pos += 1;
+    }
+
+    if let Some(is_quoted_out) = inout_is_quoted {
+        *is_quoted_out = is_quoted;
     }
 
     syntax_error |= paren_count < 0;
@@ -352,6 +361,7 @@ fn locate_cmdsub(
     let cmdsub = CommandSubstitution {
         range: paren_begin..end,
         num_closing: if paren_count == 0 { 1 } else { 0 },
+        is_quoted,
     };
 
     Ok(Some(cmdsub))
@@ -872,7 +882,6 @@ impl<'a> IndentVisitor<'a> {
                 &mut cursor,
                 /*accept_incomplete=*/ true,
                 Some(&mut is_double_quoted),
-                None,
             ) {
                 Err(()) => break,
                 Ok(None) => {
@@ -1401,14 +1410,7 @@ pub fn detect_errors_in_argument(
     let mut do_loop = true;
     let mut is_quoted = false;
     while do_loop {
-        let mut has_dollar = false;
-        match locate_cmdsubst_range(
-            arg_src,
-            &mut cursor,
-            false,
-            Some(&mut is_quoted),
-            Some(&mut has_dollar),
-        ) {
+        match locate_cmdsubst_range(arg_src, &mut cursor, false, Some(&mut is_quoted)) {
             Err(()) => {
                 issue.error = true;
                 append_syntax_error!(out_errors, source_start, 1, "Mismatched parenthesis");
@@ -1418,11 +1420,7 @@ pub fn detect_errors_in_argument(
                 do_loop = false;
             }
             Ok(Some(cmdsub)) => {
-                issue.error |= check_subtoken(
-                    checked,
-                    cmdsub.opening_paren_offset() - if has_dollar { 1 } else { 0 },
-                    out_errors,
-                );
+                issue.error |= check_subtoken(checked, cmdsub.prefix_start(arg_src), out_errors);
                 let mut subst_errors = ParseErrorList::new();
                 if let Err(e) = detect_parse_errors(
                     &arg_src[cmdsub.command_range()],
