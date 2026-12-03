@@ -417,6 +417,13 @@ pub struct Parser {
     /// The suspensions whose shell ends are open, for a later `resume`.
     suspensions: BTreeMap<SuspensionHandle, Arc<SuspensionRecord>>,
 
+    /// The number of suspensions in force that name each job.
+    ///
+    /// A completed stage asks whether its job has a suspension; the count answers that question
+    /// without walking the suspension map. A record's job is recorded before the record is added,
+    /// so the count follows every record in and out.
+    suspensions_of_job: HashMap<InternalJobId, usize>,
+
     /// The recorded stream a resumed suspension hands to the next stage of its job.
     ///
     /// A shell-evaluated stage reads the recorded descriptor directly, so the stream is not
@@ -508,6 +515,7 @@ impl Parser {
             task_job_completions: Vec::new(),
             collected_job_statuses: BTreeSet::new(),
             suspensions: Default::default(),
+            suspensions_of_job: Default::default(),
             stage_handoffs: Default::default(),
             tasks,
             current_task: session_task,
@@ -1178,6 +1186,9 @@ impl Parser {
     /// Record a suspension for a later `resume`, returning the handle that denotes it.
     pub fn add_suspension(&mut self, suspension: Arc<SuspensionRecord>) -> SuspensionHandle {
         let handle = SuspensionHandle::allocate();
+        if let Some(job) = suspension.job() {
+            *self.suspensions_of_job.entry(job).or_default() += 1;
+        }
         self.suspensions.insert(handle, suspension);
         handle
     }
@@ -1262,13 +1273,25 @@ impl Parser {
         &mut self,
         handle: SuspensionHandle,
     ) -> Option<Arc<SuspensionRecord>> {
-        self.suspensions.remove(&handle)
+        let record = self.suspensions.remove(&handle)?;
+        if let Some(job) = record.job() {
+            let count = self
+                .suspensions_of_job
+                .get_mut(&job)
+                .expect("a suspension counted its job");
+            *count -= 1;
+            if *count == 0 {
+                self.suspensions_of_job.remove(&job);
+            }
+        }
+        Some(record)
     }
 
     /// Remove every suspension that names the job `job`.
     pub(crate) fn forget_job_suspensions(&mut self, job: InternalJobId) {
         self.suspensions
             .retain(|_, record| record.job() != Some(job));
+        self.suspensions_of_job.remove(&job);
     }
 
     /// Record that the current task suspends its evaluation once its current stage completes.
@@ -1408,9 +1431,17 @@ impl Parser {
 
     /// Remove every suspension that names or retains the evaluation state of the task `id`.
     fn forget_task_suspensions(&mut self, id: TaskId) {
-        self.suspensions.retain(|_, record| {
-            record.continuation_task() != Some(id) && record.identity_task() != Some(id)
-        });
+        let handles: Vec<SuspensionHandle> = self
+            .suspensions
+            .iter()
+            .filter(|(_, record)| {
+                record.continuation_task() == Some(id) || record.identity_task() == Some(id)
+            })
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in handles {
+            self.forget_suspension(handle);
+        }
     }
 
     /// Return whether a suspension retains the evaluation state of the task `id`.
@@ -1604,9 +1635,7 @@ impl Parser {
 
     /// Return whether a suspension names the job `job_id`.
     pub(crate) fn job_has_suspension(&self, job_id: InternalJobId) -> bool {
-        self.suspensions
-            .values()
-            .any(|record| record.job() == Some(job_id))
+        self.suspensions_of_job.contains_key(&job_id)
     }
 
     /// Return whether every live stage of `job` is stopped and at least one is.

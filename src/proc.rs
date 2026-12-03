@@ -631,7 +631,7 @@ pub struct JobFlags {
 
 /// The non user-visible, never-recycled job ID.
 /// Every job has a unique positive value for this.
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct InternalJobId(u64);
 
 #[cfg(test)]
