@@ -50,6 +50,11 @@ impl FrameStack {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Frame> {
         self.0.iter()
     }
+
+    /// Iterate over the frames from the bottom of the stack for modification.
+    pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut Frame> {
+        self.0.iter_mut()
+    }
 }
 
 /// One frame of a task's evaluation.

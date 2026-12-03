@@ -1261,12 +1261,8 @@ impl Parser {
         frames: FrameStack,
     ) {
         if let Some(task) = self.task_mut(id) {
-            if let Some(chain_len) = task.take_resume_chain_restore()
-                && let Some(stage) = task.stage_mut()
-            {
-                stage.io_chain.0.truncate(chain_len);
-            }
             *task.frames_mut() = frames;
+            task.clear_resumed_chain();
             let _ = task.transition_lifecycle_to(TaskLifecycle::Suspended);
         }
         suspension.record_continuation(id);
@@ -1275,8 +1271,8 @@ impl Parser {
     /// Make the task `continuation` names runnable and hand it the segment's descriptors.
     ///
     /// `segment_chain` supplies the descriptors the resumed segment writes through; they are
-    /// appended to the task's chain, except standard input, which a resume does not replace.
-    /// Return the task's identity and the job whose stage it evaluates.
+    /// appended to the task's active context, except standard input, which a resume does not
+    /// replace. Return the task's identity and the job whose stage it evaluates.
     pub(crate) fn start_resumed_task(
         &mut self,
         continuation: TaskId,
@@ -1285,15 +1281,13 @@ impl Parser {
         let task_id = continuation;
         let job_id = {
             let task = self.task_mut(task_id)?;
-            if let Some(stage) = task.stage_mut() {
-                let restore_len = stage.io_chain.0.len();
-                for io in &segment_chain.0 {
-                    if io.fd() != libc::STDIN_FILENO {
-                        stage.io_chain.push(Arc::clone(io));
-                    }
-                }
-                task.set_resume_chain_restore(restore_len);
-            }
+            let segment: Vec<crate::io::IoDataRef> = segment_chain
+                .0
+                .iter()
+                .filter(|io| io.fd() != libc::STDIN_FILENO)
+                .cloned()
+                .collect();
+            task.append_resumed_chain(&segment);
             let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
             task.stage().map(|stage| stage.job)
         };

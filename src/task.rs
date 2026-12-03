@@ -12,12 +12,12 @@ use crate::event::EventHandler;
 use crate::exec::StageOperation;
 use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
-use crate::io::{IoBufferfill, IoChain, IoFd};
+use crate::io::{IoBufferfill, IoChain, IoDataRef, IoFd};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{Block, BlockId, ScopedData};
 use crate::prelude::*;
 use crate::proc::{InternalJobId, JobGroupRef, Pid, SuspensionHandle, SuspensionRecord};
-use crate::task_frame::FrameStack;
+use crate::task_frame::{Frame, FrameStack};
 use fish_common::{ScopedCell, ScopedRefCell};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -277,7 +277,8 @@ pub(crate) struct Task {
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
     /// The handle that names this task in every state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
-    resume_chain_restore: Option<usize>,
+    /// The descriptors a resume appended for the resumed segment.
+    resumed_chain: Vec<IoDataRef>,
     /// The block descriptors the task's evaluation writes through.
     block_io: IoChain,
     /// The job group nested jobs reuse.
@@ -311,7 +312,7 @@ impl Task {
             eval_source_exec_count: None,
             suspension_request: None,
             identity: None,
-            resume_chain_restore: None,
+            resumed_chain: Vec::new(),
             block_io: IoChain::new(),
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
@@ -335,7 +336,7 @@ impl Task {
             eval_source_exec_count: None,
             suspension_request: None,
             identity: None,
-            resume_chain_restore: None,
+            resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
@@ -483,7 +484,7 @@ impl Task {
             eval_source_exec_count: None,
             suspension_request: None,
             identity: None,
-            resume_chain_restore: None,
+            resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
@@ -523,11 +524,6 @@ impl Task {
         self.stage.take()
     }
 
-    /// Return the job stage this task evaluates for modification.
-    pub fn stage_mut(&mut self) -> Option<&mut StageTask> {
-        self.stage.as_mut()
-    }
-
     /// Record the handle and record that name this task in every state.
     pub fn set_identity(&mut self, handle: SuspensionHandle, record: Arc<SuspensionRecord>) {
         let previous = self.identity.replace((handle, record));
@@ -563,14 +559,51 @@ impl Task {
         self.suspension_request.is_some()
     }
 
-    /// Record the descriptor chain length the resumed segment's descriptors were appended to.
-    pub fn set_resume_chain_restore(&mut self, chain_len: usize) {
-        self.resume_chain_restore = Some(chain_len);
+    /// Append the descriptors a resume supplies to the task's active context and to the contexts
+    /// its retained stages restore to.
+    ///
+    /// A resumed segment writes through the descriptors of the resuming command, so those
+    /// descriptors are the outermost layer of the task's descriptor chain for the rest of the
+    /// evaluation: they are appended to the active context and to the saved context of every
+    /// stage that will restore it.
+    pub fn append_resumed_chain(&mut self, chain: &[IoDataRef]) {
+        self.block_io.0.extend_from_slice(chain);
+        if let Some(stage) = self.stage.as_mut() {
+            stage.io_chain.0.extend_from_slice(chain);
+        }
+        for frame in self.frames.iter_mut() {
+            if let Frame::Stage(stage_frame) = frame
+                && let Some(saved) = stage_frame.block_io_before.as_mut()
+            {
+                saved.0.extend_from_slice(chain);
+            }
+        }
+        self.resumed_chain.extend_from_slice(chain);
     }
 
-    /// Take the descriptor chain length a resumed segment appended to.
-    pub fn take_resume_chain_restore(&mut self) -> Option<usize> {
-        self.resume_chain_restore.take()
+    /// Remove the descriptors a previous resume appended, so the next suspension retains the
+    /// task's own descriptor chain.
+    pub fn clear_resumed_chain(&mut self) {
+        if self.resumed_chain.is_empty() {
+            return;
+        }
+        let resumed = std::mem::take(&mut self.resumed_chain);
+        fn retain_own(chain: &mut IoChain, resumed: &[IoDataRef]) {
+            chain
+                .0
+                .retain(|io| !resumed.iter().any(|recorded| Arc::ptr_eq(recorded, io)));
+        }
+        retain_own(&mut self.block_io, &resumed);
+        if let Some(stage) = self.stage.as_mut() {
+            retain_own(&mut stage.io_chain, &resumed);
+        }
+        for frame in self.frames.iter_mut() {
+            if let Frame::Stage(stage_frame) = frame
+                && let Some(saved) = stage_frame.block_io_before.as_mut()
+            {
+                retain_own(saved, &resumed);
+            }
+        }
     }
 
     /// Return this task's lifecycle stage.
