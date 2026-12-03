@@ -941,12 +941,16 @@ impl ExecutionContext {
             ProcessType::Builtin => {
                 let chain = frame.stage.chain.clone();
                 let previous_pending_job = ctx.parser().current_stage_job();
+                let previous_assignments = ctx.parser().pending_stage_assignments().to_vec();
                 let operation_depth = ctx.parser().current_task_operation_count();
-                ctx.parser()
-                    .set_pending_stage_job(Some(frame.job.internal_job_id));
+                ctx.parser().set_pending_stage(
+                    Some(frame.job.internal_job_id),
+                    frame.stage.variable_assignments.clone(),
+                );
                 let (status, segments) =
                     exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &chain);
-                ctx.parser().set_pending_stage_job(previous_pending_job);
+                ctx.parser()
+                    .set_pending_stage(previous_pending_job, previous_assignments);
                 if let Some(parsed) = ctx.parser().take_pending_eval() {
                     frame.eval_source_exec_count = Some(ctx.parser().libdata().exec_count);
                     return FrameAction::Push(Box::new(Frame::Eval(EvalFrame {

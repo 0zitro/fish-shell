@@ -1,3 +1,4 @@
+use super::r#impl::environment::BindingReplacement;
 use super::r#impl::environment::{
     EnvMutex, EnvMutexGuard, EnvScopedImpl, EnvStackImpl, ModResult, UVAR_SCOPE_IS_GLOBAL,
     colon_split, uvars,
@@ -336,6 +337,20 @@ impl EnvStack {
     /// Sets the variable with the specified name to no values.
     pub fn set_empty(&self, key: &wstr, mode: EnvSetMode) -> EnvStackSetResult {
         self.set(key, mode, Vec::new())
+    }
+
+    /// Install the use-site binding `key` in this store and return what restores the old binding.
+    pub(crate) fn install_binding_replacement(
+        &self,
+        key: &wstr,
+        val: Vec<WString>,
+    ) -> BindingReplacement {
+        self.lock().install_binding_replacement(key, val)
+    }
+
+    /// Drop a use-site binding, restoring the old binding unless the segment wrote the scope.
+    pub(crate) fn remove_binding_replacement(&self, replacement: &BindingReplacement) {
+        self.lock().remove_binding_replacement(replacement);
     }
 
     /// Update the PWD variable based on the result of getcwd.

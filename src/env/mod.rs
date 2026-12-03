@@ -4,6 +4,7 @@ mod r#impl;
 mod var;
 
 pub use environment::*;
+pub(crate) use r#impl::environment::BindingReplacement;
 pub use r#impl::is_read_only;
 pub use var::*;
 

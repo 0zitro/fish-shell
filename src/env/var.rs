@@ -20,6 +20,9 @@ pub struct EnvMode {
     pub global: bool,
     /// Flag for universal variable.
     pub universal: bool,
+    /// Whether to set the variable in the scope that already contains it, or in the innermost
+    /// local scope when none does, never writing a universal.
+    pub use_site: bool,
     /// Whether to export or unexport this variable.
     pub export: Option<bool>,
     /// Whether to mark/unmark this variable as a path variable.
@@ -38,6 +41,7 @@ impl EnvMode {
         function: false,
         global: false,
         universal: false,
+        use_site: false,
         export: None,
         pathvar: None,
     };
@@ -74,6 +78,14 @@ impl EnvMode {
 
     pub const UNIVERSAL: Self = Self {
         universal: true,
+        ..Self::DEFAULT
+    };
+
+    /// The scope of an assignment before an ordinary command: the binding's existing scope, or the
+    /// innermost local scope, exported to the segment's children.
+    pub const USE_SITE_EXPORTED: Self = Self {
+        use_site: true,
+        export: Some(true),
         ..Self::DEFAULT
     };
 }

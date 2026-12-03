@@ -13,8 +13,8 @@ use crate::fds::make_fd_nonblocking;
 use crate::io::IoMode;
 use crate::parse_execution::OperationStep;
 use crate::proc::{
-    InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle, SuspensionRecord,
-    SuspensionResolution,
+    ConcreteAssignment, InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle,
+    SuspensionRecord, SuspensionResolution,
 };
 use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::wutil::perror_nix;
@@ -185,7 +185,10 @@ fn resume_task(
     if !delivered_values.is_empty() {
         parser.set_task_delivered_values(task_id, delivered_values);
     }
+    let use_site_assignments = resume_process_assignments(parser);
+    let replacements = install_use_site_bindings(parser, task_id, &use_site_assignments);
     drive_resumed_task(parser, streams, task_id, &relays);
+    remove_use_site_bindings(parser, task_id, &replacements);
     let status = match parser.task_point_status(task_id) {
         Some(status) => status,
         None => job_id
@@ -194,6 +197,46 @@ fn resume_task(
     };
     finish_outputs(streams)?;
     BuiltinResult::from_dynamic(status)
+}
+
+/// Return the concrete assignments of the process that runs the `resume` command.
+fn resume_process_assignments(parser: &Parser) -> Vec<ConcreteAssignment> {
+    parser.pending_stage_assignments().to_vec()
+}
+
+/// Install each use-site assignment in the resumed task's store, in the scope the binding belongs
+/// to, and return the records that restore the bindings the segment replaced.
+fn install_use_site_bindings(
+    parser: &Parser,
+    task_id: TaskId,
+    assignments: &[ConcreteAssignment],
+) -> Vec<crate::env::BindingReplacement> {
+    let Some(task) = parser.task(task_id) else {
+        return Vec::new();
+    };
+    let variables = task.store().variables();
+    assignments
+        .iter()
+        .map(|assignment| {
+            variables
+                .install_binding_replacement(&assignment.variable_name, assignment.values.clone())
+        })
+        .collect()
+}
+
+/// Drop the use-site bindings, keeping a write the resumed code made to the same scope.
+fn remove_use_site_bindings(
+    parser: &Parser,
+    task_id: TaskId,
+    replacements: &[crate::env::BindingReplacement],
+) {
+    let Some(task) = parser.task(task_id) else {
+        return;
+    };
+    let variables = task.store().variables();
+    for replacement in replacements {
+        variables.remove_binding_replacement(replacement);
+    }
 }
 
 /// Run the resumed task `task_id` to its next suspension or completion, draining `relays`.

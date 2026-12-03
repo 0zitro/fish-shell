@@ -25,9 +25,9 @@ use crate::{
     parse_tree::{NodeRef, ParsedSourceRef, SourceLineCache, parse_source},
     prelude::*,
     proc::{
-        InternalJobId, Job, JobGroupRef, Pid, ProcStatus, SuspensionAvailability, SuspensionForm,
-        SuspensionHandle, SuspensionRecord, SuspensionResolution, job_reap, proc_clean_jobs,
-        process_mark_finished_children,
+        ConcreteAssignment, InternalJobId, Job, JobGroupRef, Pid, ProcStatus,
+        SuspensionAvailability, SuspensionForm, SuspensionHandle, SuspensionRecord,
+        SuspensionResolution, job_reap, proc_clean_jobs, process_mark_finished_children,
     },
     reader::fish_is_unwinding_for_exit,
     signal::{RawSignal, signal_check_cancel, signal_clear_cancel},
@@ -439,6 +439,9 @@ pub struct Parser {
     /// The job whose stage the enclosing task evaluates in place.
     pending_stage_job: Option<InternalJobId>,
 
+    /// The variable assignments of the stage the enclosing task evaluates in place.
+    pending_stage_assignments: Vec<ConcreteAssignment>,
+
     /// The last job a background evaluation started.
     last_started_background_job: Option<InternalJobId>,
 
@@ -520,6 +523,7 @@ impl Parser {
             tasks,
             current_task: session_task,
             pending_stage_job: None,
+            pending_stage_assignments: Vec::new(),
             last_started_background_job: None,
             session_task,
             file_evaluation_depth: 0,
@@ -1932,9 +1936,19 @@ impl Parser {
             })
     }
 
-    /// Record the job whose stage the enclosing task evaluates in place.
-    pub(crate) fn set_pending_stage_job(&mut self, job: Option<InternalJobId>) {
+    /// Record the stage the enclosing task evaluates in place, with its variable assignments.
+    pub(crate) fn set_pending_stage(
+        &mut self,
+        job: Option<InternalJobId>,
+        assignments: Vec<ConcreteAssignment>,
+    ) {
         self.pending_stage_job = job;
+        self.pending_stage_assignments = assignments;
+    }
+
+    /// Return the variable assignments of the stage the enclosing task evaluates in place.
+    pub(crate) fn pending_stage_assignments(&self) -> &[ConcreteAssignment] {
+        &self.pending_stage_assignments
     }
 
     /// Finish the task the evaluator runs with the status its evaluation finishes at.

@@ -95,6 +95,9 @@ struct Query {
     /// Whether pathvar or unpathvar was set.
     pub pathvar: Option<bool>,
 
+    /// Whether to select the binding's existing scope, or the innermost local scope.
+    pub use_site: bool,
+
     /// Whether this is a "user" set.
     pub user: bool,
 }
@@ -122,6 +125,8 @@ impl Query {
 
             export: mode.export,
             pathvar: mode.pathvar,
+
+            use_site: mode.use_site,
 
             user,
         }
@@ -153,6 +158,9 @@ struct EnvNode {
     /// subshells, or redefines a variable to not be exported.
     export_gen: ExportGeneration,
 
+    /// The generation of this scope's variable bindings, advanced by every write to them.
+    binding_gen: u64,
+
     /// Next scope to search. This is None if this node establishes a new scope.
     next: Option<EnvNodeRef>,
 }
@@ -169,6 +177,16 @@ impl EnvNode {
 
     fn changed_exported(&mut self) {
         self.export_gen = next_export_generation();
+    }
+
+    /// Advance the binding generation, recording that a variable in this scope changed.
+    fn changed_binding(&mut self) {
+        self.binding_gen = self.binding_gen.wrapping_add(1);
+    }
+
+    /// Return the generation of this scope's variable bindings.
+    fn binding_generation(&self) -> u64 {
+        self.binding_gen
     }
 }
 
@@ -206,6 +224,7 @@ impl EnvNodeRef {
             env: Arc::new(VarTable::new()),
             new_scope: is_new_scope,
             export_gen: 0,
+            binding_gen: 0,
             next,
         })))
     }
@@ -241,6 +260,7 @@ fn copy_node_chain(node: &EnvNodeRef) -> EnvNodeRef {
     let new_node = EnvNode {
         env: Arc::clone(&node.env),
         export_gen: node.export_gen,
+        binding_gen: node.binding_gen,
         new_scope: node.new_scope,
         next,
     };
@@ -606,6 +626,18 @@ impl ModResult {
     }
 }
 
+/// A variable binding installed for one resumed segment, with the binding it replaced.
+///
+/// The record names the scope the binding went into and that scope's binding generation at
+/// installation, so removing it restores the old binding only when the segment did not write the
+/// scope afterwards.
+pub(crate) struct BindingReplacement {
+    node: EnvNodeRef,
+    key: WString,
+    saved: Option<EnvVar>,
+    generation: u64,
+}
+
 /// A mutable "subclass" of EnvScopedImpl.
 #[derive(Clone)]
 pub struct EnvStackImpl {
@@ -670,7 +702,11 @@ impl EnvStackImpl {
         }
 
         let mut result = ModResult::new(EnvStackSetResult::Ok);
-        if query.has_scope {
+        if query.use_site {
+            let mut node = self.use_site_scope(key);
+            Self::set_in_node(&mut node, key, val, flags);
+            result.global_modified = node.ptr_eq(&self.base.globals);
+        } else if query.has_scope {
             // The user requested a particular scope.
             // If we don't have uvars, fall back to using globals.
             if query.universal && !UVAR_SCOPE_IS_GLOBAL.load() {
@@ -851,6 +887,7 @@ impl EnvStackImpl {
                 if var.exports() {
                     cur_ref.changed_exported();
                 }
+                cur_ref.changed_binding();
                 return true;
             }
         }
@@ -974,6 +1011,7 @@ impl EnvStackImpl {
             .setting_vals(val)
             .setting_exports(res_exports)
             .setting_pathvar(res_pathvar);
+        node_ref.changed_binding();
 
         // Perhaps mark that this node contains an exported variable, or shadows an exported variable.
         // If so regenerate the export list.
@@ -990,6 +1028,67 @@ impl EnvStackImpl {
             }
         }
         self.base.globals.clone()
+    }
+
+    /// Return the scope a use-site binding belongs to: the scope that already contains `key`, or
+    /// the innermost local scope when no scope of this store does. A universal is never written.
+    fn use_site_scope(&self, key: &wstr) -> EnvNodeRef {
+        if let Some(node) = Self::find_in_chain(&self.base.locals, key) {
+            return node;
+        }
+        if let Some(node) = Self::find_in_chain(&self.base.globals, key) {
+            return node;
+        }
+        self.base.locals.clone()
+    }
+
+    /// Install the use-site binding `key`, and return what restores the binding it replaces.
+    ///
+    /// The binding is exported to the segment's children, following the rule of an assignment
+    /// before an ordinary command, and the scope's binding generation is recorded after the
+    /// installation so a write by the segment is visible as a later generation.
+    pub(crate) fn install_binding_replacement(
+        &mut self,
+        key: &wstr,
+        val: Vec<WString>,
+    ) -> BindingReplacement {
+        let saved = self.use_site_scope(key).borrow().env.get(key).cloned();
+        let _ = self.set(key, EnvSetMode::new(EnvMode::USE_SITE_EXPORTED, false), val);
+        let node = self.use_site_scope(key);
+        let generation = node.borrow().binding_generation();
+        BindingReplacement {
+            node,
+            key: key.to_owned(),
+            saved,
+            generation,
+        }
+    }
+
+    /// Drop a use-site binding, restoring the binding it replaced unless the segment wrote it.
+    pub(crate) fn remove_binding_replacement(&mut self, replacement: &BindingReplacement) {
+        let node = &replacement.node;
+        if node.borrow().binding_generation() != replacement.generation {
+            return;
+        }
+        let mut node_ref = node.borrow_mut();
+        let env = Arc::make_mut(&mut node_ref.env);
+        let installed_window_exported = env.get(&replacement.key).is_some_and(|var| var.exports());
+        match &replacement.saved {
+            Some(var) => {
+                let restored_exported = var.exports();
+                env.insert(replacement.key.clone(), var.clone());
+                if installed_window_exported || restored_exported {
+                    node_ref.changed_exported();
+                }
+            }
+            None => {
+                env.remove(&replacement.key);
+                if installed_window_exported {
+                    node_ref.changed_exported();
+                }
+            }
+        }
+        node_ref.changed_binding();
     }
 
     /// Get an existing variable, or None.
