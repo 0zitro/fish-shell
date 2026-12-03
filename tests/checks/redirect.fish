@@ -106,6 +106,17 @@ read abc <&-
 # This one should output nothing.
 echo derp >&-
 
+# Writing to a descriptor that is not open reports the error and returns; it does not wait for an
+# event the descriptor can never report.
+echo blocked >&3
+echo write_status=$status
+#CHECKERR: write: Bad file number
+#CHECK: write_status=1
+set -l captured (echo blocked >&3)
+echo captured_count=(count $captured)
+#CHECKERR: write: Bad file number
+#CHECK: captured_count=0
+
 # Redirection to 0, 1, 2 should always work. We don't test 0 since writing to stdin is weird and unpredictable.
 echo hooray1 >&1
 echo hooray2 >&2

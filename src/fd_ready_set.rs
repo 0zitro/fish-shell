@@ -54,7 +54,9 @@ pub fn poll_fd_ready(fd: i32, readiness: Readiness) -> bool {
 /// Returns whether an fd reached the given readiness or was hung up or failed, without blocking.
 ///
 /// A read of a pipe whose writer closed reports end of file, and a write to a pipe whose reader
-/// closed reports the pipe error; both are events the descriptor reports as a hangup.
+/// closed reports the pipe error; both are events the descriptor reports as a hangup. A descriptor
+/// which is not open at all is reported as ready, so the caller's read or write reaches the
+/// descriptor and reports EBADF instead of waiting for an event that cannot come.
 pub fn poll_fd_ready_or_hangup(fd: i32, readiness: Readiness) -> bool {
     if fd < 0 {
         return false;
@@ -69,7 +71,8 @@ pub fn poll_fd_ready_or_hangup(fd: i32, readiness: Readiness) -> bool {
         revents: 0,
     };
     let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
-    ready > 0 && (pollfd.revents & (events | libc::POLLHUP | libc::POLLERR)) != 0
+    ready > 0
+        && (pollfd.revents & (events | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 /// Returns whether an fd is readable.
