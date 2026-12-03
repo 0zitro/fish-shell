@@ -23,13 +23,14 @@ use crate::{
     exec::{
         PartialPipes, PendingStage, StageOperation, TaskBuiltinOutput, TaskReadOperation,
         TaskWriteOperation, TerminalReadOperation, abort_pipeline_from,
-        allow_exec_with_background_jobs, exec_builtin_process_for_task, exec_external_command,
-        function_prepare_environment, function_restore_environment, get_deferred_process,
-        internal_exec, launch_stage, pop_assignment_block, push_assignment_block,
-        run_internal_process_or_short_circuit,
+        allow_exec_with_background_jobs, exec_builtin_process_for_task,
+        exec_external_command, function_prepare_environment, function_restore_environment,
+        get_deferred_process, internal_exec, launch_stage, pop_assignment_block,
+        push_assignment_block, run_internal_process_or_short_circuit,
     },
     expand::{
-        self, ExpandFlags, ExpandResultCode, expand_one, expand_string, expand_to_command_and_args,
+        self, ExpandFlags, ExpandResultCode, expand_one, expand_string,
+        expand_to_command_and_args,
     },
     fd_ready_set::{Readiness, poll_fd_ready_or_hangup},
     fds::{PIPE_ERROR, make_autoclose_pipes},
@@ -63,7 +64,7 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
     signal::RawSignal,
-    task::{StageTask, TaskId, TaskLifecycle, WaitReason},
+    task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
         AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, ForFrame, Frame, FrameStack,
         FunctionCallFrame, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, ProfileItemFinish,
@@ -390,8 +391,8 @@ impl ExecutionContext {
                                 frame.pipe_read_for_next_stage = None;
                                 continue;
                             };
-                            frame.pipe_read_for_next_stage = Some(pipes.read);
-                            proc_pipes.write = Some(pipes.write);
+                            frame.pipe_read_for_next_stage = Some(Arc::new(pipes.read));
+                            proc_pipes.write = Some(Arc::new(pipes.write));
                             if Some(index) == frame.deferred_process {
                                 frame.deferred_pipes = proc_pipes;
                                 frame.stage_launch_index += 1;
@@ -518,11 +519,7 @@ impl ExecutionContext {
                     if !frame.job.is_foreground()
                         && let Some(last_pid) = frame.job.last_pid()
                     {
-                        ctx.parser().set_one(
-                            L!("last_pid"),
-                            ParserEnvSetMode::new(EnvMode::GLOBAL),
-                            last_pid.to_wstring(),
-                        );
+                        ctx.parser().vars().set_last_pid(last_pid.to_wstring());
                     }
                     frame.phase = JobPhase::Wait;
                 }
@@ -638,6 +635,7 @@ impl ExecutionContext {
             output_bufferfill: None,
             parsed_source,
             operation_depth,
+            eval_source_exec_count: None,
         })))
     }
 
@@ -696,9 +694,29 @@ impl ExecutionContext {
     ) {
         self.restore_stage_scope(ctx, frame);
         if let Some(saved) = frame.block_io_before.take() {
-            self.block_io = saved;
+            self.set_block_io(ctx, saved);
         }
         pop_assignment_block(ctx.parser(), frame.assignment_block.take());
+    }
+
+    /// Record the block descriptors the execution writes through on the task that owns them.
+    fn set_block_io(&mut self, ctx: &mut OperationContext<'_>, block_io: IoChain) {
+        self.block_io = block_io;
+        let job_group = self.job_group.clone();
+        ctx.parser()
+            .set_current_task_evaluation_context(self.block_io.clone(), job_group);
+    }
+
+    /// Record the job group the execution reuses on the task that owns it.
+    fn set_job_group(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        job_group: Option<crate::proc::JobGroupRef>,
+    ) {
+        self.job_group = job_group;
+        let block_io = self.block_io.clone();
+        ctx.parser()
+            .set_current_task_evaluation_context(block_io, self.job_group.clone());
     }
 
     /// Advance the blocking operation the stage's builtin left to complete.
@@ -762,12 +780,29 @@ impl ExecutionContext {
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
         if frame.stage_completed {
+            // The stage completed before the task suspended. Its expressions, assignment block and
+            // descriptor chain are restored here, and its completion is reported to the parent.
+            self.restore_stage_scope(ctx, frame);
+            if let Some(stage_scope_block) = frame.stage_scope_block.take() {
+                ctx.parser().pop_block(stage_scope_block);
+            }
+            pop_assignment_block(ctx.parser(), frame.assignment_block.take());
+            if let Some(saved) = frame.block_io_before.take() {
+                self.set_block_io(ctx, saved);
+            }
             return FrameAction::Done(EndExecutionReason::Ok);
         }
         if ctx.parser().current_task_operation_count() > frame.operation_depth {
             return self.step_stage_frame_operation(ctx, frame);
         }
         if let Some(reason) = child_result {
+            if reason == EndExecutionReason::Ok
+                && let Some(prev_exec_count) = frame.eval_source_exec_count.take()
+                && ctx.parser().libdata().exec_count == prev_exec_count
+            {
+                ctx.parser()
+                    .set_last_statuses(Statuses::just(STATUS_CMD_OK));
+            }
             let process_index = frame.stage.process_index;
             let chain = frame.stage.chain.clone();
             self.restore_stage_scope(ctx, frame);
@@ -776,7 +811,7 @@ impl ExecutionContext {
             }
             pop_assignment_block(ctx.parser(), frame.assignment_block.take());
             if let Some(saved) = frame.block_io_before.take() {
-                self.block_io = saved;
+                self.set_block_io(ctx, saved);
             }
 
             if let Some(bufferfill) = frame.output_bufferfill.take() {
@@ -846,7 +881,7 @@ impl ExecutionContext {
         scope.eval_level += 1;
         ctx.parser().set_scope(scope);
         frame.job_group_before = Some(self.job_group.take());
-        self.job_group = frame.job.group.clone();
+        self.set_job_group(ctx, frame.job.group.clone());
 
         frame.assignment_block = push_assignment_block(ctx.parser(), assignments);
         let process_index = frame.stage.process_index;
@@ -859,6 +894,10 @@ impl ExecutionContext {
                 Some(ctx.parser().push_block(Block::scope_block(BlockType::Top)));
         }
         frame.block_io_before = Some(std::mem::replace(&mut self.block_io, chain));
+        let block_io = self.block_io.clone();
+        let job_group = self.job_group.clone();
+        ctx.parser()
+            .set_current_task_evaluation_context(block_io, job_group);
 
         match &process.typ {
             ProcessType::Builtin => {
@@ -871,10 +910,11 @@ impl ExecutionContext {
                     exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &chain);
                 ctx.parser().set_pending_stage_job(previous_pending_job);
                 if let Some(parsed) = ctx.parser().take_pending_eval() {
+                    frame.eval_source_exec_count = Some(ctx.parser().libdata().exec_count);
                     return FrameAction::Push(Box::new(Frame::Eval(EvalFrame {
                         jobs: parsed.top_job_list(),
+                        block_type: BlockType::Top,
                         block_id: None,
-                        saved: None,
                     })));
                 }
                 let status = if status.is_empty() {
@@ -919,7 +959,7 @@ impl ExecutionContext {
             ctx.parser().current_node().replace(saved);
         }
         if let Some(saved) = frame.job_group_before.take() {
-            self.job_group = saved;
+            self.set_job_group(ctx, saved);
         }
     }
 
@@ -934,15 +974,12 @@ impl ExecutionContext {
             if let Some(block) = frame.block_id.take() {
                 ctx.parser().pop_block(block);
             }
-            if let Some((_, scoped_data)) = frame.saved.take() {
-                ctx.parser().set_scope(scoped_data);
-            }
             return FrameAction::Done(reason);
         }
-        let saved = (ctx.parser().blocks_size(), ctx.parser().scope());
-        let block = ctx.parser().push_block(Block::scope_block(BlockType::Top));
+        let block = ctx
+            .parser()
+            .push_block(Block::scope_block(frame.block_type));
         frame.block_id = Some(block);
-        frame.saved = Some(saved);
         FrameAction::Push(Box::new(Frame::JobList(JobListFrame {
             jobs: frame.jobs.clone(),
             next_conjunction: 0,
@@ -1207,7 +1244,7 @@ impl ExecutionContext {
         if let Some(profile_item) = frame.profile_item.take() {
             finish_profile_item(ctx.parser(), profile_item);
         }
-        frame.timer.take();
+        frame.timer.take().map(|timer| timer.take());
         let node_before = frame.node_before.take();
         let _ = ctx.parser().current_node().replace(node_before);
         ctx.parser().set_scope(frame.scoped_data_before);
@@ -3530,6 +3567,16 @@ pub(crate) fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
 }
 
 impl Parser {
+    /// Record the evaluation context the evaluator of the task `id` writes through.
+    fn record_task_evaluation_context(&mut self, id: TaskId, execution_ctx: &ExecutionContext) {
+        if let Some(task) = self.task_mut(id) {
+            task.set_evaluation_context(
+                execution_ctx.block_io.clone(),
+                execution_ctx.job_group.clone(),
+            );
+        }
+    }
+
     /// Run every runnable task of the job `job_id`; return whether one was run.
     pub(crate) fn run_runnable_tasks_of_job(&mut self, job_id: InternalJobId) -> bool {
         let mut ran = false;
@@ -3586,7 +3633,6 @@ impl Parser {
         };
         let source = stage_task.parsed_source.clone();
         let io_chain = stage_task.io_chain.clone();
-        let job_group = stage_task.job_group.clone();
         let job_id = stage_task.job;
         let variable_assignments = stage_task.variable_assignments.clone();
         let builtin_stage = self
@@ -3627,7 +3673,7 @@ impl Parser {
             return self.step_task_operation(task_id, previous_task);
         }
 
-        if builtin_stage {
+        if builtin_stage && frames.is_empty() {
             let job = self
                 .job_with_internal_id(job_id)
                 .expect("the job of a builtin stage task is recorded");
@@ -3642,38 +3688,58 @@ impl Parser {
             } else {
                 Some(status.status_value())
             };
-            if self
-                .task(task_id)
-                .is_some_and(|task| task.operation_count() > operation_depth)
-            {
+            if let Some(parsed) = self.take_pending_eval() {
                 debug_assert!(
                     transfers.is_empty(),
-                    "a builtin that starts an operation writes no captured output"
+                    "a builtin that starts an eval source writes no captured output"
                 );
-                return self.step_task_operation(task_id, previous_task);
-            }
-            if transfers.is_empty() {
+                let exec_count = self.libdata().exec_count;
+                if let Some(task) = self.task_mut(task_id) {
+                    task.set_eval_source_exec_count(exec_count);
+                }
+                frames.push(Frame::Eval(EvalFrame {
+                    jobs: parsed.top_job_list(),
+                    block_type: BlockType::Top,
+                    block_id: None,
+                }));
+            } else {
                 if self
                     .task(task_id)
-                    .is_some_and(|task| task.has_suspension_request())
+                    .is_some_and(|task| task.operation_count() > operation_depth)
                 {
-                    return self.suspend_stage_task(task_id, previous_task);
+                    debug_assert!(
+                        transfers.is_empty(),
+                        "a builtin that starts an operation writes no captured output"
+                    );
+                    return self.step_task_operation(task_id, previous_task);
                 }
-                self.finish_stage_task(task_id, status, previous_task);
-                return true;
+                if transfers.is_empty() {
+                    if self
+                        .task(task_id)
+                        .is_some_and(|task| task.has_suspension_request())
+                    {
+                        return self.suspend_stage_task(task_id, previous_task);
+                    }
+                    self.finish_stage_task(task_id, status, previous_task);
+                    return true;
+                }
+                if let Some(task) = self.task_mut(task_id) {
+                    task.set_operation(StageOperation::Write(TaskWriteOperation {
+                        transfers,
+                        current: 0,
+                        status,
+                    }));
+                }
+                return self.step_task_operation(task_id, previous_task);
             }
-            if let Some(task) = self.task_mut(task_id) {
-                task.set_operation(StageOperation::Write(TaskWriteOperation {
-                    transfers,
-                    current: 0,
-                    status,
-                }));
-            }
-            return self.step_task_operation(task_id, previous_task);
         }
 
-        let mut execution_ctx = ExecutionContext::new(source, io_chain);
-        execution_ctx.job_group = job_group;
+        let (task_block_io, task_job_group) = self
+            .task(task_id)
+            .map(|task| (task.block_io().clone(), task.job_group().cloned()))
+            .expect("the stepped task is recorded");
+        let mut execution_ctx = ExecutionContext::new(source, task_block_io);
+        execution_ctx.job_group = task_job_group;
         let outcome = {
             let mut op_ctx = self.context();
             execution_ctx.evaluate_frame_stack(&mut op_ctx, &mut frames)
@@ -3681,6 +3747,7 @@ impl Parser {
 
         match outcome {
             EvalOutcome::Blocked(reason) => {
+                self.record_task_evaluation_context(task_id, &execution_ctx);
                 if let Some(task) = self.task_mut(task_id) {
                     *task.frames_mut() = frames;
                     let _ = task.transition_lifecycle_to(TaskLifecycle::Blocked);
@@ -3690,6 +3757,7 @@ impl Parser {
                 false
             }
             EvalOutcome::Suspended => {
+                self.record_task_evaluation_context(task_id, &execution_ctx);
                 let suspension = self
                     .task_mut(task_id)
                     .and_then(|task| task.take_suspension_request())
@@ -3698,7 +3766,15 @@ impl Parser {
                 self.set_current_task(previous_task);
                 false
             }
-            EvalOutcome::Completed(_reason) => {
+            EvalOutcome::Completed(reason) => {
+                if reason == EndExecutionReason::Ok
+                    && let Some(prev_exec_count) = self
+                        .task_mut(task_id)
+                        .and_then(Task::take_eval_source_exec_count)
+                    && self.libdata().exec_count == prev_exec_count
+                {
+                    self.set_last_statuses(Statuses::just(STATUS_CMD_OK));
+                }
                 let status = self
                     .task(task_id)
                     .and_then(|task| task.completion_status())

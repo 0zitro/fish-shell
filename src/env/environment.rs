@@ -249,6 +249,23 @@ impl EnvStack {
         }
     }
 
+    /// Return a view of this stack for a copied evaluation state.
+    ///
+    /// Every scope is shared with this stack, so an effect of either view is visible to the other,
+    /// while the per-process data of the view is its own.
+    pub fn shared_view(&self) -> EnvStack {
+        EnvStack {
+            inner: EnvMutex::new(self.lock().shared_view()),
+            can_push_pop: true,
+            dispatches_var_changes: self.dispatches_var_changes,
+        }
+    }
+
+    /// Record the last process the task started, or the empty string when it started none.
+    pub fn set_last_pid(&self, last_pid: WString) {
+        self.lock().base.set_last_pid(last_pid);
+    }
+
     fn lock(&self) -> EnvMutexGuard<'_, EnvStackImpl> {
         self.inner.lock()
     }

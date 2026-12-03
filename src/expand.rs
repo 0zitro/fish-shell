@@ -995,14 +995,11 @@ pub fn expand_cmdsubst(
         Ok(Some(cmdsub)) => cmdsub,
     };
 
-    let mut sub_res = vec![];
+    let source = &input[cmdsub.command_range()];
     let job_group = ctx.job_group.clone();
-    let subshell_status = exec_subshell_for_expand(
-        &input[cmdsub.command_range()],
-        ctx.parser(),
-        job_group.as_ref(),
-        &mut sub_res,
-    );
+    let mut sub_res = vec![];
+    let subshell_status =
+        exec_subshell_for_expand(source, ctx.parser(), job_group.as_ref(), &mut sub_res);
 
     if let Err(subshell_status) = subshell_status {
         // TODO: Ad-hoc switch, how can we enumerate the possible errors more safely?

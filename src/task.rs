@@ -6,17 +6,19 @@
 //! generation-checked identities, so the identity of a finished task does not denote a later task
 //! in the same slot.
 
-use crate::env::{EnvMode, EnvSetMode, EnvStack};
+use crate::ast;
+use crate::env::EnvStack;
 use crate::event::EventHandler;
 use crate::exec::StageOperation;
 use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
 use crate::io::{IoBufferfill, IoChain, IoFd};
-use crate::parse_tree::ParsedSourceRef;
-use crate::parser::{Block, BlockId};
+use crate::parse_tree::{NodeRef, ParsedSourceRef};
+use crate::parser::{Block, BlockId, ScopedData};
 use crate::prelude::*;
 use crate::proc::{InternalJobId, JobGroupRef, Pid, SuspensionHandle, SuspensionRecord};
 use crate::task_frame::FrameStack;
+use fish_common::{ScopedCell, ScopedRefCell};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::raw::c_int;
@@ -60,11 +62,20 @@ impl TaskStore {
         &mut self.functions
     }
 
+    /// Return the store a copied continuation reads: the scopes and function namespace this store
+    /// reads, with per-process data of the copy's own.
+    fn shared_copy(&self) -> TaskStore {
+        TaskStore {
+            variables: self.variables.shared_view(),
+            functions: self.functions.shared_copy(),
+        }
+    }
+
     /// Return a copy for a task started from this store. The copy isolates variables and function
     /// definitions, and the task starts no process, so its `$last_pid` is empty.
     fn copy_for_task(&self) -> TaskStore {
         let variables = self.variables.copy_for_task(false);
-        variables.set_empty(L!("last_pid"), EnvSetMode::new(EnvMode::GLOBAL, false));
+        variables.set_last_pid(WString::new());
         TaskStore {
             variables,
             functions: self.functions.copy_for_task(),
@@ -259,10 +270,22 @@ pub(crate) struct Task {
     /// through its own operation. The enclosing operation resumes when the nested one completes.
     operations: Vec<StageOperation>,
     completion_status: Option<c_int>,
+    /// The command counter before the `eval` source the task's stage requested ran.
+    ///
+    /// The stage that requested the source reports an empty source's status.
+    eval_source_exec_count: Option<u64>,
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
     /// The handle that names this task in every state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
     resume_chain_restore: Option<usize>,
+    /// The block descriptors the task's evaluation writes through.
+    block_io: IoChain,
+    /// The job group nested jobs reuse.
+    job_group: Option<JobGroupRef>,
+    /// The scoped evaluation data of this task's evaluation.
+    scoped_data: ScopedCell<ScopedData>,
+    /// The pipeline node this task is evaluating.
+    current_node: ScopedRefCell<Option<NodeRef<ast::JobPipeline>>>,
 }
 
 impl Task {
@@ -285,9 +308,14 @@ impl Task {
             event_handlers: Vec::new(),
             operations: Vec::new(),
             completion_status: None,
+            eval_source_exec_count: None,
             suspension_request: None,
             identity: None,
             resume_chain_restore: None,
+            block_io: IoChain::new(),
+            job_group: None,
+            scoped_data: ScopedCell::new(ScopedData::default()),
+            current_node: ScopedRefCell::new(None),
         }
     }
 
@@ -304,9 +332,14 @@ impl Task {
             event_handlers: Vec::new(),
             operations: Vec::new(),
             completion_status: None,
+            eval_source_exec_count: None,
             suspension_request: None,
             identity: None,
             resume_chain_restore: None,
+            block_io: self.block_io.clone(),
+            job_group: self.job_group.clone(),
+            scoped_data: ScopedCell::new(self.scoped_data.get()),
+            current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
         }
     }
 
@@ -318,6 +351,16 @@ impl Task {
     /// Return the status at which the task's evaluation finishes.
     pub fn completion_status(&self) -> Option<c_int> {
         self.completion_status
+    }
+
+    /// Record the command counter before the `eval` source the task's stage requested ran.
+    pub fn set_eval_source_exec_count(&mut self, exec_count: u64) {
+        self.eval_source_exec_count = Some(exec_count);
+    }
+
+    /// Take the command counter before the `eval` source the task's stage requested ran.
+    pub fn take_eval_source_exec_count(&mut self) -> Option<u64> {
+        self.eval_source_exec_count.take()
     }
 
     /// Return whether the task's stage has a blocking operation left to complete.
@@ -390,13 +433,41 @@ impl Task {
         &mut self.frames
     }
 
+    /// Return the block descriptors the task's evaluation writes through.
+    pub fn block_io(&self) -> &IoChain {
+        &self.block_io
+    }
+
+    /// Return the job group nested jobs reuse.
+    pub fn job_group(&self) -> Option<&JobGroupRef> {
+        self.job_group.as_ref()
+    }
+
+    /// Record the block descriptors and job group the task's evaluation writes through.
+    ///
+    /// A frame that changes either records the previous value for completion restore and updates
+    /// the task, so a suspension retains the context its continuation reads.
+    pub fn set_evaluation_context(&mut self, block_io: IoChain, job_group: Option<JobGroupRef>) {
+        self.block_io = block_io;
+        self.job_group = job_group;
+    }
+
+    /// Return the scoped evaluation data of this task's evaluation.
+    pub fn scoped_data(&self) -> &ScopedCell<ScopedData> {
+        &self.scoped_data
+    }
+
+    /// Return the pipeline node this task is evaluating.
+    pub fn current_node(&self) -> &ScopedRefCell<Option<NodeRef<ast::JobPipeline>>> {
+        &self.current_node
+    }
+
     /// Return the variables and function definitions a pipeline stage task reads.
     ///
     /// A stage of a foreground pipeline writes the variables of the task that evaluates the
     /// pipeline, so its variable scopes are the starting task's scopes rather than a copy.
     pub fn start_sharing_variables(&self) -> Task {
-        Task {
-            store: TaskStore {
+        let task = Task {            store: TaskStore {
                 variables: self.store.variables.create_child(false),
                 functions: self.store.functions.copy_for_task(),
             },
@@ -409,10 +480,17 @@ impl Task {
             event_handlers: Vec::new(),
             operations: Vec::new(),
             completion_status: None,
+            eval_source_exec_count: None,
             suspension_request: None,
             identity: None,
             resume_chain_restore: None,
-        }
+            block_io: self.block_io.clone(),
+            job_group: self.job_group.clone(),
+            scoped_data: ScopedCell::new(self.scoped_data.get()),
+            current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
+        };
+        task.store.variables.set_last_pid(WString::new());
+        task
     }
 
     /// Return the job stage this task evaluates.

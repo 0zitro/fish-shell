@@ -255,6 +255,8 @@ fn copy_node_chain(node: &EnvNodeRef) -> EnvNodeRef {
 pub(super) struct PerprocData {
     pub(super) pwd: WString,
     pub(super) statuses: Statuses,
+    /// The last process the task started, or empty when it started none.
+    pub(super) last_pid: WString,
 }
 
 #[derive(Clone)]
@@ -439,11 +441,29 @@ impl EnvScopedImpl {
         EnvScopedImpl {
             locals: copy_node_chain(&self.locals),
             globals: copy_node_chain(&self.globals),
-            perproc_data: self.perproc_data.clone(),
+            perproc_data: PerprocData::default(),
             export_array: None,
             export_array_generations: Vec::new(),
         }
     }
+
+    /// Return a view that shares every scope with this one and keeps its own per-process data.
+    ///
+    /// A copied evaluation state writes the same scopes as the state it copied, so an effect of
+    /// either is visible to the other, while its `$status`, `$pipestatus`, `$last_pid` and current
+    /// directory are its own.
+    pub fn shared_view(&self) -> EnvScopedImpl {
+        let mut view = self.clone();
+        view.export_array = None;
+        view.export_array_generations = Vec::new();
+        view
+    }
+
+    /// Record the last process the task started, or the empty string when it started none.
+    pub fn set_last_pid(&mut self, last_pid: WString) {
+        self.perproc_data.last_pid = last_pid;
+    }
+
 }
 
 /// Export array implementations.
@@ -614,6 +634,14 @@ impl EnvStackImpl {
         EnvStackImpl {
             base: self.base.copy_for_task(),
             shadowed_locals: self.shadowed_locals.iter().map(copy_node_chain).collect(),
+        }
+    }
+
+    /// Return a view that shares every scope with this stack and keeps its own per-process data.
+    pub fn shared_view(&self) -> EnvStackImpl {
+        EnvStackImpl {
+            base: self.base.shared_view(),
+            shadowed_locals: self.shadowed_locals.clone(),
         }
     }
 
@@ -867,6 +895,10 @@ impl EnvStackImpl {
                 self.base.perproc_data.pwd = pwd;
                 self.base.globals.borrow_mut().changed_exported();
             }
+            return Some(EnvStackSetResult::Ok);
+        } else if key == "last_pid" {
+            assert_eq!(val.len(), 1, "Should have exactly one element in last_pid");
+            self.base.perproc_data.last_pid = val.pop().unwrap();
             return Some(EnvStackSetResult::Ok);
         }
         // Claim the value.

@@ -378,9 +378,22 @@ impl TtyHandoff {
         }
     }
 
+    /// Return the handoff a copy of the evaluation state holds.
+    ///
+    /// A copy owns no terminal and changes no terminal protocols: the protocols are recorded as they
+    /// are now, so dropping the copy's handoff restores nothing the copy changed.
+    pub fn copy_for_evaluation(&self) -> TtyHandoff {
+        let protocols_active = get_tty_protocols_active();
+        TtyHandoff {
+            owner: None,
+            tty_protocols_initial: protocols_active,
+            tty_protocols_applied: protocols_active,
+            on_write: self.on_write,
+        }
+    }
+
     /// Mark terminal modes as enabled.
-    pub fn enable_tty_protocols(&mut self) {
-        if self.tty_protocols_applied {
+    pub fn enable_tty_protocols(&mut self) {        if self.tty_protocols_applied {
             return; // Already enabled.
         }
         self.tty_protocols_applied = true;

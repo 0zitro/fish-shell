@@ -125,6 +125,7 @@ pub(super) mod electric_values {
         var(FISH_TERMINAL_COLOR_THEME_VAR, Regular),
         var(L!("history"), Computed(GET_HISTORY)),
         var(L!("hostname"), Regular),
+        writable_var(L!("last_pid"), Computed(GET_LAST_PID)),
         var(L!("pipestatus"), Computed(GET_PIPESTATUS)),
         var(L!("status"), Computed(GET_STATUS)),
         var(L!("status_generation"), Computed(GET_STATUS_GENERATION)),
@@ -149,8 +150,14 @@ pub(super) mod electric_values {
     };
     const GET_FISH_KILLRING: Getter =
         |_env| EnvVar::new_from_name_vec(L!("fish_killring"), kill_entries());
-    const GET_HISTORY: Getter = |env| {
-        // Big hack. We only allow getting the history on the main thread. Note that history_t
+    const GET_LAST_PID: Getter = |env| {
+        let last_pid = &env.perproc_data.last_pid;
+        if last_pid.is_empty() {
+            return EnvVar::new_from_name_vec(L!("last_pid"), vec![]);
+        }
+        EnvVar::new_from_name(L!("last_pid"), last_pid.clone())
+    };
+    const GET_HISTORY: Getter = |env| {        // Big hack. We only allow getting the history on the main thread. Note that history_t
         // may ask for an environment variable, so don't take the lock here (we don't need it).
         if !is_main_thread() {
             return EnvVar::new_from_name_vec(L!("history"), vec![]);

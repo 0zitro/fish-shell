@@ -169,8 +169,9 @@ pub(crate) enum FunctionStore {
     #[default]
     Shell,
     /// A task's namespace: a frame over the chain captured when the task started.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Task(Arc<FunctionFrame>),
+    ///
+    /// The frame is behind a lock because the copies of one evaluation state share their store.
+    Task(Arc<Mutex<FunctionFrame>>),
 }
 
 impl FunctionStore {
@@ -181,17 +182,29 @@ impl FunctionStore {
 
     /// Return a store for a task started from this one: an empty frame over the namespace this
     /// store extends now.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn copy_for_task(&self) -> Self {
-        FunctionStore::Task(Arc::new(FunctionFrame::new(Some(self.current_frame()))))
+        FunctionStore::Task(Arc::new(Mutex::new(FunctionFrame::new(Some(
+            self.current_frame(),
+        )))))
+    }
+
+    /// Return the store a copied continuation reads: the namespace this store reads.
+    pub fn shared_copy(&self) -> Self {
+        match self {
+            FunctionStore::Shell => FunctionStore::Shell,
+            FunctionStore::Task(frame) => FunctionStore::Task(Arc::clone(frame)),
+        }
     }
 
     /// Return the frame this store's namespace currently extends.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn current_frame(&self) -> Arc<FunctionFrame> {
         match self {
             FunctionStore::Shell => Arc::clone(&function_set().root),
-            FunctionStore::Task(frame) => Arc::clone(frame),
+            // A child task's namespace is the frame this task holds now, so a later write to this
+            // task's namespace is invisible to it.
+            FunctionStore::Task(frame) => {
+                Arc::new(frame.lock().expect("the function frame lock").clone())
+            }
         }
     }
 
@@ -202,7 +215,9 @@ impl FunctionStore {
         }
         match self {
             FunctionStore::Shell => function_set().root.get_props(name),
-            FunctionStore::Task(frame) => frame.get_props(name),
+            FunctionStore::Task(frame) => {
+                frame.lock().expect("the function frame lock").get_props(name)
+            }
         }
     }
 
@@ -210,7 +225,9 @@ impl FunctionStore {
     pub(crate) fn definitions_snapshot(&self) -> HashMap<WString, Arc<FunctionProperties>> {
         match self {
             FunctionStore::Shell => function_set().root.definitions(),
-            FunctionStore::Task(frame) => frame.definitions(),
+            FunctionStore::Task(frame) => {
+                frame.lock().expect("the function frame lock").definitions()
+            }
         }
     }
 
@@ -222,7 +239,7 @@ impl FunctionStore {
         let FunctionStore::Task(frame) = self else {
             return;
         };
-        let frame = Arc::make_mut(frame);
+        let mut frame = frame.lock().expect("the function frame lock");
         for (name, props) in definitions {
             frame.add(name.clone(), Arc::clone(props));
         }
@@ -233,12 +250,11 @@ impl FunctionStore {
         if name.is_empty() {
             return;
         }
+        let autoload = function_set().autoloader.autoload_in_progress(&name);
         match self {
             FunctionStore::Shell => {
                 let mut set = function_set();
-                props
-                    .is_autoload
-                    .store(set.autoloader.autoload_in_progress(&name));
+                props.is_autoload.store(autoload);
                 let frame = Arc::make_mut(&mut set.root);
                 if frame.funcs.contains_key(&name) {
                     event::remove_function_handlers(&name);
@@ -246,10 +262,8 @@ impl FunctionStore {
                 frame.add(name, props);
             }
             FunctionStore::Task(frame) => {
-                props
-                    .is_autoload
-                    .store(function_set().autoloader.autoload_in_progress(&name));
-                let frame = Arc::make_mut(frame);
+                props.is_autoload.store(autoload);
+                let mut frame = frame.lock().expect("the function frame lock");
                 if frame.funcs.contains_key(&name) {
                     event::remove_function_handlers(&name);
                 }
@@ -271,7 +285,7 @@ impl FunctionStore {
                 }
             }
             FunctionStore::Task(frame) => {
-                let frame = Arc::make_mut(frame);
+                let mut frame = frame.lock().expect("the function frame lock");
                 frame.remove(name);
                 frame.autoload_tombstones.insert(name.to_owned());
             }
@@ -284,7 +298,12 @@ impl FunctionStore {
         autoload_names(&mut names, vars, get_hidden);
         match self {
             FunctionStore::Shell => function_set().root.add_names(&mut names),
-            FunctionStore::Task(frame) => frame.add_names(&mut names),
+            FunctionStore::Task(frame) => {
+                frame
+                    .lock()
+                    .expect("the function frame lock")
+                    .add_names(&mut names)
+            }
         }
         for name in crate::autoload::Asset::iter() {
             let Some(bname) = name.strip_prefix("functions/") else {
@@ -313,7 +332,10 @@ impl FunctionStore {
                 set.autoloader.clear();
             }
             FunctionStore::Task(frame) => {
-                Arc::make_mut(frame).remove_autoloaded();
+                frame
+                    .lock()
+                    .expect("the function frame lock")
+                    .remove_autoloaded();
             }
         }
     }
@@ -322,7 +344,12 @@ impl FunctionStore {
     fn insert_definition(&mut self, name: WString, props: Arc<FunctionProperties>) {
         match self {
             FunctionStore::Shell => Arc::make_mut(&mut function_set().root).add(name, props),
-            FunctionStore::Task(frame) => Arc::make_mut(frame).add(name, props),
+            FunctionStore::Task(frame) => {
+                frame
+                    .lock()
+                    .expect("the function frame lock")
+                    .add(name, props)
+            }
         }
     }
 
@@ -381,7 +408,10 @@ fn allow_autoload(set: &FunctionSet, store: &FunctionStore, name: &wstr) -> bool
     // tombstoned. The frame is read directly because the set lock is already held.
     let (props, tombstoned) = match store {
         FunctionStore::Shell => (set.root.get_props(name), set.root.tombstones(name)),
-        FunctionStore::Task(frame) => (frame.get_props(name), frame.tombstones(name)),
+        FunctionStore::Task(frame) => {
+            let frame = frame.lock().expect("the function frame lock");
+            (frame.get_props(name), frame.tombstones(name))
+        }
     };
     let has_explicit_func = props.is_some_and(|props| !props.is_autoload.load());
     !has_explicit_func && !tombstoned

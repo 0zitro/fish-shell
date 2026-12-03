@@ -715,6 +715,24 @@ pub enum SuspensionResolution {
     Available(Arc<SuspensionRecord>),
 }
 
+/// The affine payload of a suspension: what every handle that denotes the continuation shares, and
+/// what one consuming operation takes.
+///
+/// The recorded descriptors, the availability of a descriptor-only suspension and the job link are
+/// one payload, so a copy of an evaluation state that shares a nested suspension observes the state
+/// its other copies leave it in.
+struct SuspensionPayload {
+    /// The form the suspension records.
+    form: SuspensionForm,
+    /// The shell's end of the pipe and the side the suspended command uses, for each suspended
+    /// descriptor.
+    descriptors: Mutex<BTreeMap<RawFd, (SuspensionDirection, Arc<OwnedFd>)>>,
+    /// Whether a consuming operation has taken a descriptor-only suspension.
+    availability: Mutex<SuspensionAvailability>,
+    /// The job entry the suspension names.
+    job: Mutex<Option<InternalJobId>>,
+}
+
 /// The shell's ends of the pipes whose other ends a suspended command has, for each descriptor the
 /// command had there.
 ///
@@ -723,35 +741,52 @@ pub enum SuspensionResolution {
 /// record then reports that it was consumed rather than disappearing. A task suspension names the
 /// task whose retained frame stack is its continuation, and every form records the job entry the
 /// suspension names for `fg`, `bg`, `kill` and `disown`.
+///
+/// The affine payload is separate from the continuation: a copy of a task continuation is a second
+/// handle with its own continuation over the same payload, so each handle resumes independently
+/// while the nested objects both sets of frames retain are consumed once.
 pub struct SuspensionRecord {
-    /// The descriptors the suspension records.
-    pub form: SuspensionForm,
-    /// The shell's end of the pipe and the side the suspended command uses, for each suspended
-    /// descriptor.
-    descriptors: Mutex<BTreeMap<RawFd, (SuspensionDirection, Arc<OwnedFd>)>>,
-    /// Whether a consuming operation has taken the suspension.
-    availability: Mutex<SuspensionAvailability>,
-    /// The task whose retained evaluation is a task suspension's continuation.
+    /// The affine payload every handle of this continuation shares.
+    payload: Arc<SuspensionPayload>,
+    /// The task whose retained evaluation is this handle's continuation.
     continuation: Mutex<Option<TaskId>>,
     /// Whether a resume took the continuation.
     continuation_consumed: Mutex<bool>,
     /// The task this handle names in every state.
     identity_task: Mutex<Option<TaskId>>,
-    /// The job entry the suspension names.
-    job: Mutex<Option<InternalJobId>>,
 }
 
 impl SuspensionRecord {
     /// Record a new suspension of `form`, with no descriptor yet.
     pub fn new(form: SuspensionForm) -> Self {
         SuspensionRecord {
-            form,
-            descriptors: Mutex::new(BTreeMap::new()),
-            availability: Mutex::new(SuspensionAvailability::Available),
+            payload: Arc::new(SuspensionPayload {
+                form,
+                descriptors: Mutex::new(BTreeMap::new()),
+                availability: Mutex::new(SuspensionAvailability::Available),
+                job: Mutex::new(None),
+            }),
             continuation: Mutex::new(None),
             continuation_consumed: Mutex::new(false),
             identity_task: Mutex::new(None),
-            job: Mutex::new(None),
+        }
+    }
+
+    /// Return the form the suspension records.
+    pub fn form(&self) -> SuspensionForm {
+        self.payload.form
+    }
+
+    /// Return a handle over the same payload whose continuation is the task `task`.
+    ///
+    /// This is the record a copied evaluation state gets: the descriptors and the job link remain
+    /// shared, and the copy's continuation is its own.
+    pub(crate) fn copy_for_continuation(&self, task: TaskId) -> SuspensionRecord {
+        SuspensionRecord {
+            payload: Arc::clone(&self.payload),
+            continuation: Mutex::new(Some(task)),
+            continuation_consumed: Mutex::new(false),
+            identity_task: Mutex::new(None),
         }
     }
 
@@ -762,7 +797,8 @@ impl SuspensionRecord {
         direction: SuspensionDirection,
         shell_end: OwnedFd,
     ) {
-        self.descriptors
+        self.payload
+            .descriptors
             .lock()
             .expect("the suspension descriptor lock is not poisoned")
             .insert(descriptor_fd, (direction, Arc::new(shell_end)));
@@ -774,7 +810,8 @@ impl SuspensionRecord {
         &self,
         descriptor_fd: RawFd,
     ) -> Option<(SuspensionDirection, Arc<OwnedFd>)> {
-        self.descriptors
+        self.payload
+            .descriptors
             .lock()
             .expect("the suspension descriptor lock is not poisoned")
             .remove(&descriptor_fd)
@@ -784,6 +821,7 @@ impl SuspensionRecord {
     pub fn take_all_descriptors(&self) -> BTreeMap<RawFd, (SuspensionDirection, Arc<OwnedFd>)> {
         std::mem::take(
             &mut *self
+                .payload
                 .descriptors
                 .lock()
                 .expect("the suspension descriptor lock is not poisoned"),
@@ -793,6 +831,7 @@ impl SuspensionRecord {
     /// Return whether a consuming operation may still take this suspension.
     pub(crate) fn availability(&self) -> SuspensionAvailability {
         *self
+            .payload
             .availability
             .lock()
             .expect("the suspension availability lock is not poisoned")
@@ -868,6 +907,7 @@ impl SuspensionRecord {
     /// Record the job entry this suspension names.
     pub(crate) fn record_job(&self, job: InternalJobId) {
         let previous = self
+            .payload
             .job
             .lock()
             .expect("the suspension job lock is not poisoned")
@@ -878,6 +918,7 @@ impl SuspensionRecord {
     /// Return the job entry this suspension names.
     pub(crate) fn job(&self) -> Option<InternalJobId> {
         *self
+            .payload
             .job
             .lock()
             .expect("the suspension job lock is not poisoned")
@@ -886,6 +927,7 @@ impl SuspensionRecord {
     /// Consume this suspension. Return `false` when an operation already consumed it.
     pub(crate) fn consume(&self) -> bool {
         let mut availability = self
+            .payload
             .availability
             .lock()
             .expect("the suspension availability lock is not poisoned");

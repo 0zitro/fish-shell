@@ -18,6 +18,7 @@ use nix::sys::resource::{Usage, UsageWho, getrusage};
 use nix::sys::time::TimeVal;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 enum Unit {
@@ -33,11 +34,30 @@ struct TimerSnapshot {
     cpu_children: Usage,
 }
 
-/// Create a `TimerSnapshot` and return a `PrintElapsedOnDrop` object that will print upon
-/// being dropped the delta between now and the time that it is dropped at.
-pub fn push_timer() -> PrintElapsedOnDrop {
-    PrintElapsedOnDrop {
+/// Create a `TimerSnapshot` and return a timer that prints the elapsed time when it is last
+/// dropped.
+pub fn push_timer() -> TimerHandle {
+    TimerHandle(Arc::new(Mutex::new(Some(PrintElapsedOnDrop {
         start: TimerSnapshot::take(),
+    }))))
+}
+
+/// The handle one frame holds to a timer.
+///
+/// The timer belongs to the evaluation, so the copies of one evaluation state share it: the elapsed
+/// time is printed once, when the last handle drops or when a frame takes it.
+#[derive(Clone)]
+pub struct TimerHandle(Arc<Mutex<Option<PrintElapsedOnDrop>>>);
+
+impl TimerHandle {
+    /// Print the elapsed time now and stop the timer.
+    pub fn take(&self) {
+        let elapsed = self
+            .0
+            .lock()
+            .expect("the timer lock is not poisoned")
+            .take();
+        drop(elapsed);
     }
 }
 

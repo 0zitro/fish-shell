@@ -14,15 +14,15 @@ use crate::function::FunctionProperties;
 use crate::io::{IoBufferfill, IoChain};
 use crate::parse_execution::EndExecutionReason;
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
-use crate::parser::{BlockId, ScopedData};
+use crate::parser::{BlockId, BlockType, ScopedData};
 use crate::proc::Job;
-use crate::timer::PrintElapsedOnDrop;
+use crate::timer::TimerHandle;
 use fish_widestring::WString;
 use std::rc::Rc;
 use std::sync::Arc;
 
 /// A task's stack of evaluation frames.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FrameStack(Vec<Frame>);
 
 impl FrameStack {
@@ -53,6 +53,7 @@ impl FrameStack {
 }
 
 /// One frame of a task's evaluation.
+#[derive(Clone)]
 pub(crate) enum Frame {
     /// The remaining conjunctions of one command list.
     JobList(JobListFrame),
@@ -85,26 +86,6 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
-    /// Return a short name for diagnostics.
-    pub(crate) fn kind_name(&self) -> &'static str {
-        match self {
-            Frame::JobList(_) => "JobList",
-            Frame::AndorJobList(_) => "AndorJobList",
-            Frame::Conjunction(_) => "Conjunction",
-            Frame::Statement(_) => "Statement",
-            Frame::SimpleBlockJob(_) => "SimpleBlockJob",
-            Frame::FunctionCall(_) => "FunctionCall",
-            Frame::Job(_) => "Job",
-            Frame::Stage(_) => "Stage",
-            Frame::Begin(_) => "Begin",
-            Frame::Eval(_) => "Eval",
-            Frame::If(_) => "If",
-            Frame::While(_) => "While",
-            Frame::For(_) => "For",
-            Frame::Switch(_) => "Switch",
-        }
-    }
-
     /// Return the parsed source this frame evaluates.
     pub(crate) fn parsed_source(&self) -> ParsedSourceRef {
         match self {
@@ -127,6 +108,7 @@ impl Frame {
 }
 
 /// The remaining conjunctions of one command list.
+#[derive(Clone)]
 pub(crate) struct JobListFrame {
     /// The command list.
     pub(crate) jobs: NodeRef<ast::JobList>,
@@ -145,6 +127,7 @@ pub(crate) struct JobListFrame {
 }
 
 /// The remaining jobs of one and-or list.
+#[derive(Clone)]
 pub(crate) struct AndorJobListFrame {
     /// The and-or list.
     pub(crate) jobs: NodeRef<ast::AndorJobList>,
@@ -160,6 +143,7 @@ pub(crate) struct AndorJobListFrame {
 }
 
 /// The remaining jobs of one conjunction.
+#[derive(Clone)]
 pub(crate) struct ConjunctionFrame {
     /// The conjunction.
     pub(crate) conjunction: NodeRef<ast::JobConjunction>,
@@ -181,6 +165,7 @@ pub(crate) struct ConjunctionFrame {
 }
 
 /// One statement, awaiting the control construct it selects.
+#[derive(Clone)]
 pub(crate) struct StatementFrame {
     /// The statement.
     pub(crate) statement: NodeRef<ast::Statement>,
@@ -193,6 +178,7 @@ pub(crate) struct StatementFrame {
 }
 
 /// One simple block job, awaiting the block statement it evaluates.
+#[derive(Clone)]
 pub(crate) struct SimpleBlockJobFrame {
     /// The job whose statement is the simple block.
     pub(crate) job_node: NodeRef<ast::JobPipeline>,
@@ -216,13 +202,14 @@ pub(crate) struct SimpleBlockJobFrame {
     pub(crate) node_before: Option<NodeRef<ast::JobPipeline>>,
 
     /// The timer whose drop prints the job's elapsed time.
-    pub(crate) timer: Option<PrintElapsedOnDrop>,
+    pub(crate) timer: Option<TimerHandle>,
 
     /// The profile entry to finish when the job completes.
     pub(crate) profile_item: Option<ProfileItemFinish>,
 }
 
 /// The profile entry a simple block job finishes when it completes.
+#[derive(Clone)]
 pub(crate) struct ProfileItemFinish {
     /// The profile item's identity.
     pub(crate) item_id: usize,
@@ -241,6 +228,7 @@ pub(crate) struct ProfileItemFinish {
 }
 
 /// The phase of a job frame.
+#[derive(Clone, Copy)]
 pub(crate) enum JobPhase {
     /// The process stages are being launched.
     Launch,
@@ -279,7 +267,7 @@ pub(crate) struct JobFrame {
     pub(crate) processes_launched: usize,
 
     /// The read end of the pipe the next stage reads.
-    pub(crate) pipe_read_for_next_stage: Option<std::os::fd::OwnedFd>,
+    pub(crate) pipe_read_for_next_stage: Option<Arc<std::os::fd::OwnedFd>>,
 
     /// The pipes of the deferred process.
     pub(crate) deferred_pipes: PartialPipes,
@@ -312,7 +300,37 @@ pub(crate) struct JobFrame {
     pub(crate) started: bool,
 }
 
+impl Clone for JobFrame {
+    fn clone(&self) -> Self {
+        JobFrame {
+            job: Rc::clone(&self.job),
+            node: self.node.clone(),
+            block_io: self.block_io.clone(),
+            parsed_source: self.parsed_source.clone(),
+            profile_item: self.profile_item.clone(),
+            suspended_at: self.suspended_at,
+            // The terminal ownership belongs to the original evaluation; a copy applies the
+            // operations after the copy point without taking the terminal or changing protocols.
+            handoff: self.handoff.copy_for_evaluation(),
+            stage_launch_index: self.stage_launch_index,
+            processes_launched: self.processes_launched,
+            pipe_read_for_next_stage: self.pipe_read_for_next_stage.clone(),
+            deferred_pipes: self.deferred_pipes.clone(),
+            deferred_process: self.deferred_process,
+            deferred_stage_launched: self.deferred_stage_launched,
+            active_stage_is_deferred: self.active_stage_is_deferred,
+            active_process_index: self.active_process_index,
+            pipeline_aborted: self.pipeline_aborted,
+            suspension_present: self.suspension_present,
+            end_reason: self.end_reason,
+            phase: self.phase,
+            started: self.started,
+        }
+    }
+}
+
 /// One shell-evaluated job stage.
+#[derive(Clone)]
 pub(crate) struct StageFrame {
     /// The job the stage belongs to.
     pub(crate) job: Rc<Job>,
@@ -361,9 +379,16 @@ pub(crate) struct StageFrame {
     /// A stage's own operation is the one at this depth; an operation an enclosing stage records
     /// stays beneath it.
     pub(crate) operation_depth: usize,
+
+    /// The command counter before the `eval` source the stage requested ran.
+    ///
+    /// The stage that requested a source reports an empty source's status; a substitution child
+    /// does not inherit that rule.
+    pub(crate) eval_source_exec_count: Option<u64>,
 }
 
 /// One function call, awaiting the function body.
+#[derive(Clone)]
 pub(crate) struct FunctionCallFrame {
     /// The properties of the called function.
     pub(crate) props: Arc<FunctionProperties>,
@@ -382,6 +407,7 @@ pub(crate) struct FunctionCallFrame {
 }
 
 /// A begin or brace block, awaiting its body.
+#[derive(Clone)]
 pub(crate) struct BeginFrame {
     /// The block's body.
     pub(crate) contents: NodeRef<ast::JobList>,
@@ -394,15 +420,16 @@ pub(crate) struct BeginFrame {
 }
 
 /// An `eval` source, awaiting its command list.
+#[derive(Clone)]
 pub(crate) struct EvalFrame {
     /// The command list the eval source evaluates.
     pub(crate) jobs: NodeRef<ast::JobList>,
 
+    /// The block type the source evaluates under.
+    pub(crate) block_type: BlockType,
+
     /// The block pushed for the source.
     pub(crate) block_id: Option<BlockId>,
-
-    /// The block count and scoped data before the source.
-    pub(crate) saved: Option<(usize, ScopedData)>,
 }
 
 /// The stage of an if statement.
@@ -422,6 +449,7 @@ pub(crate) enum IfStage {
 }
 
 /// One if statement, at its current clause or body.
+#[derive(Clone)]
 pub(crate) struct IfFrame {
     /// The if statement.
     pub(crate) statement: NodeRef<ast::IfStatement>,
@@ -459,6 +487,7 @@ pub(crate) enum WhileStage {
 }
 
 /// One while statement, at its condition or body.
+#[derive(Clone)]
 pub(crate) struct WhileFrame {
     /// The while header.
     pub(crate) header: NodeRef<ast::WhileHeader>,
@@ -495,6 +524,7 @@ pub(crate) struct WhileFrame {
 }
 
 /// One for statement, at its current iteration.
+#[derive(Clone)]
 pub(crate) struct ForFrame {
     /// The for header.
     pub(crate) header: NodeRef<ast::ForHeader>,
@@ -525,6 +555,7 @@ pub(crate) struct ForFrame {
 }
 
 /// One switch statement, awaiting its matching case body.
+#[derive(Clone)]
 pub(crate) struct SwitchFrame {
     /// The switch statement.
     pub(crate) statement: NodeRef<ast::SwitchStatement>,

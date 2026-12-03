@@ -42,7 +42,7 @@ use crate::{
 };
 use assert_matches::assert_matches;
 use fish_common::{
-    EscapeFlags, EscapeStringStyle, FilenameRef, ScopeGuard, ScopedCell, ScopedRefCell,
+    EscapeFlags, EscapeStringStyle, FilenameRef, ScopeGuard, ScopedRefCell,
     escape_string,
 };
 use fish_util::get_time;
@@ -398,9 +398,6 @@ pub struct Parser {
     /// The current filename we are evaluating, either from builtin source or on the command line.
     pub current_filename: ScopedRefCell<Option<FilenameRef>>,
 
-    /// The currently executing Node.
-    current_node: ScopedRefCell<Option<NodeRef<ast::JobPipeline>>>,
-
     /// The jobs associated with this parser.
     job_list: Vec<Rc<Job>>,
 
@@ -454,9 +451,6 @@ pub struct Parser {
     /// The tasks that can run, in the order they were made runnable.
     scheduler: Scheduler,
 
-    /// Data managed in a scoped fashion.
-    scoped_data: ScopedCell<ScopedData>,
-
     /// Miscellaneous library data.
     pub library_data: LibraryData,
 
@@ -509,7 +503,6 @@ impl Parser {
         let (tasks, session_task) = TaskTable::new(Task::session(variables, None));
         let mut result = Self {
             interactive_initialized: false,
-            current_node: ScopedRefCell::new(None),
             current_filename: ScopedRefCell::new(None),
             job_list: Default::default(),
             wait_handles: Default::default(),
@@ -526,7 +519,6 @@ impl Parser {
             native_frame_holders: Vec::new(),
             pending_eval: None,
             scheduler: Scheduler::new(),
-            scoped_data: ScopedCell::new(ScopedData::default()),
             library_data: LibraryData::new(),
             syncs_uvars: false,
             cancel_behavior,
@@ -845,7 +837,7 @@ impl Parser {
         let scoped_data_at_entry = self.scope();
 
         // Restore the current pipeline node.
-        let restore_current_node = self.current_node.scoped_replace(None);
+        let restore_current_node = self.current_node().scoped_replace(None);
 
         // Move the task's frame stack out for the evaluator.
         let mut frames = self.take_frame_stack();
@@ -875,6 +867,12 @@ impl Parser {
             ExecutionContext::new(node.parsed_source_ref(), block_io.clone())
         };
         execution_ctx.job_group = job_group.cloned();
+
+        // A nested evaluation writes through its own descriptors and job group. The task's active
+        // context is that evaluation's for its duration and its own again afterwards; the call holds
+        // the task's frames, so a suspension cannot be retained through it.
+        let saved_task_context = self.current_task_evaluation_context();
+        self.set_current_task_evaluation_context(block_io.clone(), job_group.cloned());
 
         // Check the exec count so we know if anything got executed.
         let (prev_exec_count, prev_status_count) = {
@@ -958,6 +956,7 @@ impl Parser {
             libdata.loop_status = LoopStatus::Normals;
         }
         self.restore_frame_stack(frames);
+        self.set_current_task_evaluation_context(saved_task_context.0, saved_task_context.1);
 
         drop(restore_current_node);
         self.pop_block(scope_block);
@@ -1036,7 +1035,7 @@ impl Parser {
 
         // Use an error with empty text.
         let mut line_info = {
-            let node_ref = self.current_node.borrow();
+            let node_ref = self.current_node().borrow();
             let Some(node_ref) = node_ref.as_ref() else {
                 return WString::new();
             };
@@ -1065,7 +1064,7 @@ impl Parser {
 
     /// Returns the current line number, indexed from 1.
     pub fn lineno(&self) -> Option<NonZeroU32> {
-        self.current_node.borrow().as_ref().and_then(|n| n.lineno())
+        self.current_node().borrow().as_ref().and_then(|n| n.lineno())
     }
 
     /// Returns the current line number, indexed from 1, or zero if not sourced.
@@ -1075,8 +1074,8 @@ impl Parser {
 
     /// Returns a NodeRef to the current node being executed, if any.
     /// This can be used for lazy line number computation.
-    pub fn current_node(&mut self) -> &ScopedRefCell<Option<NodeRef<ast::JobPipeline>>> {
-        &self.current_node
+    pub fn current_node(&self) -> &ScopedRefCell<Option<NodeRef<ast::JobPipeline>>> {
+        self.current_task().current_node()
     }
 
     /// Return whether we are currently evaluating a "block" such as an if statement.
@@ -1659,10 +1658,26 @@ impl Parser {
     }
 
     /// Return the task the evaluator runs for modification.
-    fn current_task_mut(&mut self) -> &mut Task {
+    pub(crate) fn current_task_mut(&mut self) -> &mut Task {
         self.tasks
             .get_mut(self.current_task)
             .expect("the session task is present")
+    }
+
+    /// Return the block descriptors and job group of the current task's evaluation.
+    pub(crate) fn current_task_evaluation_context(&self) -> (IoChain, Option<JobGroupRef>) {
+        let task = self.current_task();
+        (task.block_io().clone(), task.job_group().cloned())
+    }
+
+    /// Record the block descriptors and job group the current task's evaluation writes through.
+    pub(crate) fn set_current_task_evaluation_context(
+        &mut self,
+        block_io: IoChain,
+        job_group: Option<JobGroupRef>,
+    ) {
+        self.current_task_mut()
+            .set_evaluation_context(block_io, job_group);
     }
 
     /// Get the variables.
@@ -1728,7 +1743,10 @@ impl Parser {
         // A stage task evaluates at one block level below the task that launched it.
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
+        let block_io = stage.io_chain.clone();
+        let job_group = stage.job_group.clone();
         task.set_stage(stage);
+        task.set_evaluation_context(block_io, job_group);
         let task_id = self.tasks.insert(task);
         let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
         record.record_identity_task(task_id);
@@ -2060,7 +2078,7 @@ impl Parser {
     }
     /// Replace the scoped evaluation data, restoring a saved value when a frame finishes.
     pub(crate) fn set_scope(&self, scope: ScopedData) {
-        self.scoped_data.set(scope);
+        self.current_task().scoped_data().set(scope);
     }
 
     /// Return the task `id` denotes, or `None` when the identity is stale.
@@ -2116,14 +2134,14 @@ impl Parser {
     /// Get a copy of the scoped data.
     #[inline(always)]
     pub fn scope(&self) -> ScopedData {
-        self.scoped_data.get()
+        self.current_task().scoped_data().get()
     }
 
     /// Modify the scoped values for the duration of the caller's scope (or whenever the ParserScope is dropped).
     /// This accepts a closure which modifies the ScopedData, and returns a ParserScope which restores the
     /// data when dropped.
     pub fn push_scope<F: FnOnce(&mut ScopedData)>(&self, modifier: F) -> impl DerefMut + use<F> {
-        self.scoped_data.scoped_mod(modifier)
+        self.current_task().scoped_data().scoped_mod(modifier)
     }
 
     /// Get the library data.
@@ -2281,7 +2299,7 @@ impl Parser {
     /// Pushes a new block. Returns an id (index) of the block, which is stored in the parser.
     pub fn push_block(&mut self, mut block: Block) -> BlockId {
         block.src_filename = self.current_filename();
-        block.src_node.clone_from(&self.current_node.borrow());
+        block.src_node.clone_from(&self.current_node().borrow());
         if block.typ() != BlockType::Top {
             let new_scope = block.typ() == BlockType::FunctionCall { shadows: true };
             self.vars().push(new_scope);

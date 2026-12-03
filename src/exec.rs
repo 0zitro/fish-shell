@@ -1164,15 +1164,16 @@ pub(crate) struct ResumeOperation {
     pub(crate) failed: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PartialPipes {
     /// Read end of the pipe.
-    pub(crate) read: Option<OwnedFd>,
+    pub(crate) read: Option<Arc<OwnedFd>>,
     /// Write end of the pipe.
-    pub(crate) write: Option<OwnedFd>,
+    pub(crate) write: Option<Arc<OwnedFd>>,
 }
 
 /// One shell-evaluated stage that its job's frames evaluate instead of a separate task.
+#[derive(Clone)]
 pub(crate) struct PendingStage {
     pub process_index: usize,
     pub chain: IoChain,
@@ -1203,13 +1204,13 @@ fn process_io_chain(
     deferred_pipes: &PartialPipes,
 ) -> Option<IoChain> {
     if let Some(fd) = pipes.write {
-        chain.push(Arc::new(IoPipe::new(p.pipe_write_fd, false, fd)));
+        chain.push(Arc::new(IoPipe::new_shared(p.pipe_write_fd, false, fd)));
     }
     if !chain.append_from_specs(p.redirection_specs(), &parser.vars().get_pwd_slash()) {
         return None;
     }
     if let Some(fd) = pipes.read {
-        chain.push(Arc::new(IoPipe::new(STDIN_FILENO, true, fd)));
+        chain.push(Arc::new(IoPipe::new_shared(STDIN_FILENO, true, fd)));
     }
     for afd in [&deferred_pipes.read, &deferred_pipes.write]
         .into_iter()

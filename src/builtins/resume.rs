@@ -98,7 +98,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         SuspensionResolution::Available(record) => record,
     };
 
-    if suspension.form == SuspensionForm::Task && suspension.continuation_task().is_none() {
+    if suspension.form() == SuspensionForm::Task && suspension.continuation_task().is_none() {
         if suspension.continuation_consumed() {
             streams.err.appendln(&wgettext_fmt!(
                 "resume: %s: the suspension is consumed",
@@ -111,7 +111,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     if streams.out.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
-    match suspension.form {
+    match suspension.form() {
         SuspensionForm::Task => resume_task(parser, streams, &suspension),
         SuspensionForm::Stream | SuspensionForm::Command => {
             let handoff = pipeline_handoff(parser, streams);

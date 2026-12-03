@@ -282,9 +282,14 @@ pub struct IoPipe {
 }
 impl IoPipe {
     pub fn new(fd: RawFd, is_input: bool, pipe_fd: OwnedFd) -> Self {
+        Self::new_shared(fd, is_input, Arc::new(pipe_fd))
+    }
+
+    /// Return one end of a pipe whose descriptor is shared with another owner.
+    pub fn new_shared(fd: RawFd, is_input: bool, pipe_fd: Arc<OwnedFd>) -> Self {
         IoPipe {
             fd,
-            pipe_fd: Arc::new(pipe_fd),
+            pipe_fd,
             is_input,
         }
     }
