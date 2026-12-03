@@ -4,6 +4,7 @@
 //! string buffers and reference counting.
 
 use std::ops::DerefMut as _;
+use std::sync::{Arc, Mutex};
 
 use crate::{
     builtins::{
@@ -16,11 +17,15 @@ use crate::{
     env::{EnvVar, Environment},
     exec::exec_subshell_for_expand,
     history::{History, history_id},
+    io::{IoBufferfill, IoChain},
     operation_context::OperationContext,
     parse_constants::{ParseError, ParseErrorCode, ParseErrorList, SOURCE_LOCATION_UNKNOWN},
-    parse_util::{expand_variable_error, locate_cmdsubst_range},
+    parse_execution::EndExecutionReason,
+    parse_util::{CommandSubstitution, expand_variable_error, locate_cmdsubst_range},
+    parser::ScopedData,
     path::path_apply_working_directory,
     prelude::*,
+    task_frame::Frame,
     wildcard::{WildcardResult, wildcard_expand_string, wildcard_has_internal},
     wutil::{normalize_path, wcstoi, wcstoi_partial},
 };
@@ -220,7 +225,60 @@ pub fn expand_to_receiver(
     ctx: &mut OperationContext,
     errors: Option<&mut ParseErrorList>,
 ) -> ExpandResult {
-    Expander::expand_string(input, out_completions, flags, ctx, errors)
+    // Early out. If we're not completing, and there's no magic in the input, we're done.
+    if !flags.for_completions && expand_is_clean(&input) {
+        if out_completions.add(input).is_err() {
+            return append_overflow_error(&mut None, None);
+        }
+        return ExpandResult::ok();
+    }
+
+    let mut expansion = Expansion::new(input, flags, out_completions.subreceiver());
+    expand_native(ctx, &mut expansion);
+    let mut result = expansion.result();
+    if result == ExpandResultCode::Ok && out_completions.extend(expansion.take_output()).is_err() {
+        result = append_overflow_error(&mut None, None);
+    }
+    if let Some(errors) = errors {
+        errors.extend(expansion.take_errors());
+    }
+    result
+}
+
+/// Run `expansion` to completion on the synchronous substitution host.
+///
+/// The native host evaluates every source the expansion reaches before the expansion continues, so
+/// one step completes it.
+pub(crate) fn expand_native(ctx: &mut OperationContext<'_>, expansion: &mut Expansion) {
+    let mut host = NativeSubstitutionHost;
+    let step = expansion.step(ctx, &mut host, None);
+    assert!(
+        matches!(step, ExpansionStep::Completed),
+        "a native expansion evaluates every substitution source"
+    );
+}
+
+/// The substitution host of an expansion that runs outside a task's frames.
+struct NativeSubstitutionHost;
+
+impl CommandSubstitutionHost for NativeSubstitutionHost {
+    fn begin_source(&mut self, ctx: &mut OperationContext<'_>, source: WString) -> SourceStart {
+        let job_group = ctx.job_group.clone();
+        let mut words = vec![];
+        match exec_subshell_for_expand(&source, ctx.parser(), job_group.as_ref(), &mut words) {
+            Ok(()) => SourceStart::Words(words),
+            Err(status) => SourceStart::Break(status),
+        }
+    }
+
+    fn finish_source(
+        &mut self,
+        _ctx: &mut OperationContext<'_>,
+        _awaiting: AwaitingSource,
+        _reason: EndExecutionReason,
+    ) -> SourceFinish {
+        unreachable!("a native expansion evaluates every substitution source")
+    }
 }
 
 /// expand_one is identical to expand_string, except it will fail if in expands to more than one
@@ -419,27 +477,6 @@ macro_rules! append_syntax_error {
             errors.push(error);
         }
     }
-}
-
-/// Append a cmdsub error to the given error list. But only do so if the error hasn't already been
-/// recorded. This is needed because command substitution is a recursive process and some errors
-/// could consequently be recorded more than once.
-macro_rules! append_cmdsub_error {
-    (
-        $errors:expr, $source_start:expr, $source_end:expr,
-        $text:expr $(,)?
-    ) => {
-        if let Some(ref mut errors) = $errors.as_mut() {
-            let mut error = ParseError::default();
-            error.source_start = $source_start;
-            error.source_length = $source_end - $source_start + 1;
-            error.code = ParseErrorCode::CmdSubst;
-            error.text = $text.to_owned();
-            if !errors.iter().any(|e| e.text == error.text) {
-                errors.push(error);
-            }
-        }
-    };
 }
 
 /// Append an overflow error, when expansion produces too much data.
@@ -964,142 +1001,507 @@ fn expand_braces(
     ExpandResult::ok()
 }
 
-/// Expand a command substitution `input`, executing on `ctx`, and inserting the results into
-/// `out_list`, or any errors into `errors`. Return an expand result.
-pub fn expand_cmdsubst(
+/// How a traversal evaluates the source a substitution names.
+pub(crate) trait CommandSubstitutionHost {
+    /// Start evaluating `source` for the current substitution.
+    ///
+    /// Return the words the source produced when it runs now, or the source the caller must
+    /// evaluate as a child frame.
+    fn begin_source(&mut self, ctx: &mut OperationContext<'_>, source: WString) -> SourceStart;
+
+    /// Finish the source `awaiting` names, given the reason its evaluation completed.
+    fn finish_source(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        awaiting: AwaitingSource,
+        reason: EndExecutionReason,
+    ) -> SourceFinish;
+}
+
+/// What beginning one substitution's source produced.
+pub(crate) enum SourceStart {
+    /// The source ran; these are the words it produced.
+    Words(Vec<WString>),
+    /// The evaluation breaks expansion with this status.
+    Break(libc::c_int),
+    /// The source is evaluated by the child frame; the traversal waits for its reason.
+    Deferred {
+        awaiting: Box<AwaitingSource>,
+        frame: Box<Frame>,
+    },
+}
+
+/// What finishing one substitution's source produced.
+pub(crate) enum SourceFinish {
+    /// The source produced these words.
+    Words(Vec<WString>),
+    /// The evaluation breaks expansion with this status.
+    Break(libc::c_int),
+}
+
+/// A step of one string expansion.
+pub(crate) enum ExpansionStep {
+    /// Push this child frame, then step again with its outcome.
+    Await(Box<Frame>),
+    /// The expansion completed.
+    Completed,
+}
+
+/// The capture one command substitution's source writes into, shared by the copies of one
+/// evaluation state.
+///
+/// The capture has one finisher: a copy of the evaluation state that loses the capture observes it
+/// consumed rather than finishing it a second time.
+#[derive(Clone)]
+pub(crate) struct SubstitutionCapture(Arc<Mutex<Option<Arc<IoBufferfill>>>>);
+
+impl SubstitutionCapture {
+    /// Record the capture a source writes into.
+    pub(crate) fn new(capture: Arc<IoBufferfill>) -> Self {
+        SubstitutionCapture(Arc::new(Mutex::new(Some(capture))))
+    }
+
+    /// Take the capture to finish it, or `None` when another copy took it.
+    pub(crate) fn take(&self) -> Option<Arc<IoBufferfill>> {
+        self.0
+            .lock()
+            .expect("the substitution capture lock is not poisoned")
+            .take()
+    }
+}
+
+/// The context a substitution replaced while its source is evaluated.
+pub(crate) struct AwaitingSource {
+    /// The capture the source's output writes into.
+    pub(crate) capture: SubstitutionCapture,
+    /// The block descriptors before the capture chain was installed.
+    pub(crate) block_io_before: IoChain,
+    /// The scoped data before the substitution's scope was installed.
+    pub(crate) scoped_data_before: ScopedData,
+    /// Whether the sourced words split on the IFS.
+    pub(crate) split: bool,
+}
+
+impl Clone for AwaitingSource {
+    fn clone(&self) -> Self {
+        AwaitingSource {
+            capture: self.capture.clone(),
+            block_io_before: self.block_io_before.clone(),
+            scoped_data_before: self.scoped_data_before,
+            split: self.split,
+        }
+    }
+}
+
+/// The command-substitution traversal of one string.
+pub(crate) struct ExpansionState {
+    /// The string the traversal expands.
     input: WString,
-    ctx: &mut OperationContext,
-    out: &mut CompletionReceiver,
-    errors: &mut Option<&mut ParseErrorList>,
-) -> ExpandResult {
-    let mut cursor = 0;
-    let cmdsub = match locate_cmdsubst_range(&input, &mut cursor, false, None) {
-        Err(()) => {
-            append_syntax_error!(errors, SOURCE_LOCATION_UNKNOWN, "Mismatched parenthesis");
-            return ExpandResult::make_error(STATUS_EXPAND_ERROR);
-        }
-        Ok(None) => {
-            if out.add(input).is_err() {
-                return append_overflow_error(errors, None);
-            }
-            return ExpandResult::ok();
-        }
-        Ok(Some(cmdsub)) => cmdsub,
-    };
-    let is_quoted = cmdsub.is_quoted();
+    /// The receiver the traversal appends its results to.
+    output: CompletionReceiver,
+    /// The substitutions whose expansions the traversal records, outermost first.
+    stack: Vec<SubstitutionExpansion>,
+}
 
-    let source = &input[cmdsub.command_range()];
-    let job_group = ctx.job_group.clone();
-    let mut sub_res = vec![];
-    let subshell_status =
-        exec_subshell_for_expand(source, ctx.parser(), job_group.as_ref(), &mut sub_res);
+impl Clone for ExpansionState {
+    fn clone(&self) -> Self {
+        ExpansionState {
+            input: self.input.clone(),
+            output: self.output.clone(),
+            stack: self.stack.clone(),
+        }
+    }
+}
 
-    if let Err(subshell_status) = subshell_status {
-        // TODO: Ad-hoc switch, how can we enumerate the possible errors more safely?
-        let err = match subshell_status {
-            _ if subshell_status == STATUS_READ_TOO_MUCH => {
-                wgettext!("Too much data emitted by command substitution so it was discarded")
-            }
-            // TODO: STATUS_CMD_ERROR is overused and too generic. We shouldn't have to test things
-            // to figure out what error to show after we've already been given an error code.
-            _ if subshell_status == STATUS_CMD_ERROR => {
-                if ctx.parser().is_eval_depth_exceeded() {
-                    wgettext!("Unable to evaluate string substitution")
-                } else {
-                    wgettext!("Too many active file descriptors")
-                }
-            }
-            _ if subshell_status == STATUS_CMD_UNKNOWN => {
-                wgettext!("Unknown command")
-            }
-            _ if subshell_status == STATUS_ILLEGAL_CMD => {
-                wgettext!("Commandname was invalid")
-            }
-            _ if subshell_status == STATUS_NOT_EXECUTABLE => {
-                wgettext!("Command not executable")
-            }
-            _ if subshell_status == STATUS_INVALID_ARGS => {
-                // TODO: Also overused
-                // This is sent for:
-                // invalid redirections or pipes (like `<&foo`),
-                // invalid variables (invalid name or read-only) for for-loops,
-                // switch $foo if $foo expands to more than one argument
-                // time in a background job.
-                wgettext!("Invalid arguments")
-            }
-            _ if subshell_status == STATUS_EXPAND_ERROR => {
-                // Sent in `for $foo in ...` if $foo expands to more than one word
-                wgettext!("Expansion error")
-            }
-            _ if subshell_status == STATUS_UNMATCHED_WILDCARD => {
-                // Sent in `for $foo in ...` if $foo expands to more than one word
-                wgettext!("Unmatched wildcard")
-            }
-            _ => {
-                wgettext!("Unknown error while evaluating command substitution")
-            }
-        };
-        append_cmdsub_error!(errors, cmdsub.opening_paren_offset(), cmdsub.end() - 1, err);
-        return ExpandResult::make_error(subshell_status);
+impl ExpansionState {
+    /// Return a traversal of `input` writing its results into `output`.
+    fn new(input: WString, output: CompletionReceiver) -> Self {
+        let substitution = SubstitutionExpansion::new(input.clone());
+        ExpansionState {
+            input,
+            output,
+            stack: vec![substitution],
+        }
     }
 
-    // Expand slices like (cat /var/words)[1]
-    let mut tail_begin = cmdsub.end();
-    if input.as_char_slice().get(tail_begin) == Some(&'[') {
-        let mut slice_idx = vec![];
-        let slice_begin = tail_begin;
-        let slice_end =
-            match parse_slice(&input[slice_begin..], &mut slice_idx, sub_res.len(), false) {
-                Ok(offset) => slice_begin + offset,
-                Err((bad_pos, error)) => {
-                    match error {
-                        ParseSliceError::ZeroIndex => {
-                            append_syntax_error!(
-                                errors,
-                                slice_begin + bad_pos,
-                                "array indices start at 1, not 0."
-                            );
-                        }
-                        ParseSliceError::InvalidIndex => {
-                            append_syntax_error!(
-                                errors,
-                                slice_begin + bad_pos,
-                                "Invalid index value"
-                            );
-                        }
+    /// Take the completions the traversal produced.
+    fn take_output(&mut self) -> Vec<Completion> {
+        self.output.take()
+    }
+}
+
+/// One command substitution whose expansion the traversal records.
+#[derive(Clone)]
+struct SubstitutionExpansion {
+    /// The string the substitution is located in.
+    input: WString,
+    /// The phase this expansion is in.
+    phase: SubstitutionPhase,
+}
+
+impl SubstitutionExpansion {
+    fn new(input: WString) -> Self {
+        SubstitutionExpansion {
+            input,
+            phase: SubstitutionPhase::Locate,
+        }
+    }
+}
+
+/// The phase of one substitution's expansion.
+#[derive(Clone)]
+enum SubstitutionPhase {
+    /// Find the substitution in the expansion's string.
+    Locate,
+    /// The substitution's source is being evaluated.
+    Await {
+        cmdsub: CommandSubstitution,
+        source: Box<AwaitingSource>,
+    },
+    /// The substitution's words await the post-command slice.
+    Slice {
+        cmdsub: CommandSubstitution,
+        words: Vec<WString>,
+    },
+    /// The substitution's words await the tail's results.
+    Combine {
+        cmdsub: CommandSubstitution,
+        words: Vec<WString>,
+        tail: CompletionReceiver,
+    },
+}
+
+/// The step the traversal takes.
+enum SubstitutionStep {
+    /// Push this child frame, then step again with its outcome.
+    Await(Box<Frame>),
+    /// The traversal completed with this result.
+    Completed(ExpandResult),
+}
+
+/// One substitution expansion's begin, finish or progress.
+fn step_expansion_state(
+    state: &mut ExpansionState,
+    ctx: &mut OperationContext<'_>,
+    host: &mut dyn CommandSubstitutionHost,
+    errors: &mut ParseErrorList,
+    child_result: Option<EndExecutionReason>,
+) -> SubstitutionStep {
+    let mut child_result = child_result;
+    loop {
+        debug_assert!(
+            !state.stack.is_empty(),
+            "a traversal records a substitution"
+        );
+        let index = state.stack.len() - 1;
+        let phase = std::mem::replace(&mut state.stack[index].phase, SubstitutionPhase::Locate);
+        match phase {
+            SubstitutionPhase::Locate => {
+                let mut cursor = 0;
+                let located =
+                    locate_cmdsubst_range(&state.stack[index].input, &mut cursor, false, None);
+                let cmdsub = match located {
+                    Err(()) => {
+                        push_syntax_error(
+                            errors,
+                            SOURCE_LOCATION_UNKNOWN,
+                            WString::from_str("Mismatched parenthesis"),
+                        );
+                        return SubstitutionStep::Completed(ExpandResult::make_error(
+                            STATUS_EXPAND_ERROR,
+                        ));
                     }
-                    return ExpandResult::make_error(STATUS_EXPAND_ERROR);
+                    Ok(None) => {
+                        let input = std::mem::take(&mut state.stack[index].input);
+                        if add_to_destination(state, index, input.into()).is_err() {
+                            return SubstitutionStep::Completed(overflow_error(errors));
+                        }
+                        state.stack.pop();
+                        if state.stack.is_empty() {
+                            return SubstitutionStep::Completed(ExpandResult::ok());
+                        }
+                        continue;
+                    }
+                    Ok(Some(cmdsub)) => cmdsub,
+                };
+                let source = state.stack[index].input[cmdsub.command_range()].to_owned();
+                match host.begin_source(ctx, source) {
+                    SourceStart::Words(words) => {
+                        state.stack[index].phase = SubstitutionPhase::Slice { cmdsub, words };
+                    }
+                    SourceStart::Break(status) => {
+                        let eval_depth_exceeded = ctx.parser().is_eval_depth_exceeded();
+                        return SubstitutionStep::Completed(fail_substitution(
+                            errors,
+                            &cmdsub,
+                            status,
+                            eval_depth_exceeded,
+                        ));
+                    }
+                    SourceStart::Deferred { awaiting, frame } => {
+                        state.stack[index].phase = SubstitutionPhase::Await {
+                            cmdsub,
+                            source: awaiting,
+                        };
+                        return SubstitutionStep::Await(frame);
+                    }
                 }
-            };
-
-        let mut sub_res2 = vec![];
-        tail_begin = slice_end;
-        for idx in slice_idx {
-            if idx as usize > sub_res.len() || idx < 1 {
-                continue;
             }
-            // -1 to convert from 1-based slice index to 0-based vector index.
-            sub_res2.push(sub_res[idx as usize - 1].clone());
+            SubstitutionPhase::Await { cmdsub, source } => {
+                let reason = child_result
+                    .take()
+                    .expect("an awaiting substitution has the outcome of its source");
+                match host.finish_source(ctx, *source, reason) {
+                    SourceFinish::Words(words) => {
+                        state.stack[index].phase = SubstitutionPhase::Slice { cmdsub, words };
+                    }
+                    SourceFinish::Break(status) => {
+                        let eval_depth_exceeded = ctx.parser().is_eval_depth_exceeded();
+                        return SubstitutionStep::Completed(fail_substitution(
+                            errors,
+                            &cmdsub,
+                            status,
+                            eval_depth_exceeded,
+                        ));
+                    }
+                }
+            }
+            SubstitutionPhase::Slice { cmdsub, mut words } => {
+                match substitution_slice(&state.stack[index].input, &cmdsub, &mut words, errors) {
+                    Ok(()) => {
+                        // The substitution's results combine with the expansion of the string
+                        // after it, which is the next stack entry.
+                        let tail_begin =
+                            substitution_tail_begin(&state.stack[index].input, &cmdsub);
+                        let tail_receiver = destination_subreceiver(state, index);
+                        // A command substitution inside double quotes magically closes the quoted string.
+                        // Reopen the quotes just after the command substitution.
+                        // TODO: offset error locations
+                        let mut tail = state.stack[index].input[tail_begin..].to_owned();
+                        if cmdsub.is_quoted() {
+                            tail.insert(0, '"');
+                        }
+                        state.stack[index].phase = SubstitutionPhase::Combine {
+                            cmdsub,
+                            words,
+                            tail: tail_receiver,
+                        };
+                        state.stack.push(SubstitutionExpansion::new(tail));
+                    }
+                    Err(result) => return SubstitutionStep::Completed(result),
+                }
+            }
+            SubstitutionPhase::Combine {
+                cmdsub,
+                words,
+                mut tail,
+            } => {
+                let tail_expand = tail.take();
+                let combined =
+                    combine_substitution(&state.stack[index].input, &cmdsub, words, tail_expand);
+                for completion in combined {
+                    if add_to_destination(state, index, completion).is_err() {
+                        return SubstitutionStep::Completed(overflow_error(errors));
+                    }
+                }
+                state.stack.pop();
+                if state.stack.is_empty() {
+                    return SubstitutionStep::Completed(ExpandResult::ok());
+                }
+            }
         }
-        sub_res = sub_res2;
     }
+}
 
-    // Recursively call ourselves to expand any remaining command substitutions. The result of this
-    // recursive call using the tail of the string is inserted into the tail_expand array list
-    let mut tail_expand_recv = out.subreceiver();
-    let mut tail = input[tail_begin..].to_owned();
-    // A command substitution inside double quotes magically closes the quoted string.
-    // Reopen the quotes just after the command substitution.
-    if is_quoted {
-        tail.insert(0, '"');
+/// The command-substitution stage's start for one string.
+enum StageStart {
+    /// The stage produced these completions without a traversal.
+    Passed(Vec<Completion>),
+    /// The stage evaluates its substitutions through a traversal.
+    Traversal(ExpansionState),
+    /// The stage failed.
+    Failed(ExpandResult),
+}
+
+/// Return the command-substitution stage's start for `input`.
+fn command_substitution_stage(
+    input: WString,
+    flags: ExpandFlags,
+    errors: &mut ParseErrorList,
+    output: CompletionReceiver,
+) -> StageStart {
+    if matches!(
+        flags.cmdsubst,
+        CmdsubstMode::Fail | CmdsubstMode::DollarOnly { .. }
+    ) {
+        let mut cursor = 0;
+        let mut is_quoted = false;
+        loop {
+            let located = locate_cmdsubst_range(&input, &mut cursor, true, Some(&mut is_quoted));
+            let cmdsub = match located {
+                Err(()) => {
+                    return StageStart::Failed(ExpandResult::make_error(STATUS_EXPAND_ERROR));
+                }
+                Ok(None) => break,
+                Ok(Some(cmdsub)) => cmdsub,
+            };
+            if flags.cmdsubst == CmdsubstMode::Fail || !cmdsub.has_dollar(&input) {
+                push_cmdsubst_error(
+                    errors,
+                    &cmdsub,
+                    WString::from_str(&localize!(
+                        "command-substitution-in-command-position" = "Only `$()` command substitutions are allowed in command position. Try `$(your-cmd) ...`"
+                    )),
+                );
+                return StageStart::Failed(ExpandResult::make_error(STATUS_EXPAND_ERROR));
+            }
+        }
     }
+    if flags.cmdsubst.is_skip() || flags.cmdsubst == CmdsubstMode::Fail {
+        return StageStart::Passed(vec![Completion::from_completion(input)]);
+    }
+    StageStart::Traversal(ExpansionState::new(input, output))
+}
 
-    _ = expand_cmdsubst(tail, ctx, &mut tail_expand_recv, errors); // TODO: offset error locations
-    let tail_expand = tail_expand_recv.take();
+/// Append `completion` to the destination of the substitution expansion at `index`.
+fn add_to_destination(
+    state: &mut ExpansionState,
+    index: usize,
+    completion: Completion,
+) -> Result<(), ()> {
+    if index == 0 {
+        return state.output.add(completion).map_err(|_| ());
+    }
+    let SubstitutionPhase::Combine { tail, .. } = &mut state.stack[index - 1].phase else {
+        unreachable!("a tail appends to the expansion that awaits it");
+    };
+    tail.add(completion).map_err(|_| ())
+}
 
-    // Combine the result of the current command substitution with the result of the recursive tail
-    // expansion.
+/// Return a receiver for the results the tail of the substitution expansion at `index` will
+/// produce.
+fn destination_subreceiver(state: &ExpansionState, index: usize) -> CompletionReceiver {
+    if index == 0 {
+        return state.output.subreceiver();
+    }
+    let SubstitutionPhase::Combine { tail, .. } = &state.stack[index - 1].phase else {
+        unreachable!("a tail expansion follows the expansion that awaits it");
+    };
+    tail.subreceiver()
+}
 
+/// Report a failed substitution's status and complete the traversal.
+fn fail_substitution(
+    errors: &mut ParseErrorList,
+    cmdsub: &CommandSubstitution,
+    status: libc::c_int,
+    eval_depth_exceeded: bool,
+) -> ExpandResult {
+    let text = substitution_failure_text(status, eval_depth_exceeded);
+    push_cmdsubst_error(errors, cmdsub, text);
+    ExpandResult::make_error(status)
+}
+
+/// Return the text a failed substitution reports.
+fn substitution_failure_text(status: libc::c_int, eval_depth_exceeded: bool) -> WString {
+    // TODO: Ad-hoc switch, how can we enumerate the possible errors more safely?
+    let text = match status {
+        _ if status == STATUS_READ_TOO_MUCH => {
+            wgettext!("Too much data emitted by command substitution so it was discarded")
+        }
+        // TODO: STATUS_CMD_ERROR is overused and too generic. We shouldn't have to test things
+        // to figure out what error to show after we've already been given an error code.
+        _ if status == STATUS_CMD_ERROR => {
+            if eval_depth_exceeded {
+                wgettext!("Unable to evaluate string substitution")
+            } else {
+                wgettext!("Too many active file descriptors")
+            }
+        }
+        _ if status == STATUS_CMD_UNKNOWN => wgettext!("Unknown command"),
+        _ if status == STATUS_ILLEGAL_CMD => wgettext!("Commandname was invalid"),
+        _ if status == STATUS_NOT_EXECUTABLE => wgettext!("Command not executable"),
+        _ if status == STATUS_INVALID_ARGS => {
+            // TODO: Also overused
+            // This is sent for:
+            // invalid redirections or pipes (like `<&foo`),
+            // invalid variables (invalid name or read-only) for for-loops,
+            // switch $foo if $foo expands to more than one argument
+            // time in a background job.
+            wgettext!("Invalid arguments")
+        }
+        _ if status == STATUS_EXPAND_ERROR => {
+            // Sent in `for $foo in ...` if $foo expands to more than one word
+            wgettext!("Expansion error")
+        }
+        _ if status == STATUS_UNMATCHED_WILDCARD => {
+            // Sent in `for $foo in ...` if $foo expands to more than one word
+            wgettext!("Unmatched wildcard")
+        }
+        _ => wgettext!("Unknown error while evaluating command substitution"),
+    };
+    text.to_owned()
+}
+
+/// Check the substitution's post-command slice and select the words it keeps.
+fn substitution_slice(
+    input: &wstr,
+    cmdsub: &CommandSubstitution,
+    sub_res: &mut Vec<WString>,
+    errors: &mut ParseErrorList,
+) -> Result<(), ExpandResult> {
+    // Expand slices like (cat /var/words)[1]
+    let slice_begin = cmdsub.end();
+    if input.as_char_slice().get(slice_begin) != Some(&'[') {
+        return Ok(());
+    }
+    let mut slice_idx = vec![];
+    if let Err((bad_pos, error)) =
+        parse_slice(&input[slice_begin..], &mut slice_idx, sub_res.len(), false)
+    {
+        let text = match error {
+            ParseSliceError::ZeroIndex => WString::from_str("array indices start at 1, not 0."),
+            ParseSliceError::InvalidIndex => WString::from_str("Invalid index value"),
+        };
+        push_syntax_error(errors, slice_begin + bad_pos, text);
+        return Err(ExpandResult::make_error(STATUS_EXPAND_ERROR));
+    }
+    let mut sliced = vec![];
+    for idx in slice_idx {
+        if idx as usize > sub_res.len() || idx < 1 {
+            continue;
+        }
+        // -1 to convert from 1-based slice index to 0-based vector index.
+        sliced.push(sub_res[idx as usize - 1].clone());
+    }
+    *sub_res = sliced;
+    Ok(())
+}
+
+/// Return the offset of the string after the substitution's slice.
+fn substitution_tail_begin(input: &wstr, cmdsub: &CommandSubstitution) -> usize {
+    let tail_begin = cmdsub.end();
+    if input.as_char_slice().get(tail_begin) != Some(&'[') {
+        return tail_begin;
+    }
+    let mut slice_idx = vec![];
+    match parse_slice(&input[tail_begin..], &mut slice_idx, 0, false) {
+        Ok(offset) => tail_begin + offset,
+        // The slice phase reported the failure, so the traversal never reaches this.
+        Err(_) => tail_begin,
+    }
+}
+
+/// Reconstruct the substitution's output and combine it with the tail's results.
+fn combine_substitution(
+    input: &wstr,
+    cmdsub: &CommandSubstitution,
+    sub_res: Vec<WString>,
+    tail_expand: Vec<Completion>,
+) -> Vec<Completion> {
+    let is_quoted = cmdsub.is_quoted();
+    let prefix_start = cmdsub.prefix_start(input);
+    let mut combined = Vec::new();
     if is_quoted {
         // Awkwardly reconstruct the command output.
         let approx_size = sub_res.iter().map(|sub_item| sub_item.len() + 1).sum();
@@ -1128,19 +1530,15 @@ pub fn expand_cmdsubst(
                     + 1
                     + tail_item.completion.len(),
             );
-            whole_item.push_utfstr(&input[..cmdsub.prefix_start(&input)]);
+            whole_item.push_utfstr(&input[..prefix_start]);
             whole_item.push(INTERNAL_SEPARATOR);
             whole_item.push_utfstr(&sub_res_joined);
             whole_item.push(INTERNAL_SEPARATOR);
             whole_item.push_utfstr(&tail_item.completion["\"".len()..]);
-            if out.add(whole_item).is_err() {
-                return append_overflow_error(errors, None);
-            }
+            combined.push(whole_item.into());
         }
-
-        return ExpandResult::ok();
+        return combined;
     }
-
     for sub_item in sub_res {
         let sub_item2 = escape_string(
             &sub_item,
@@ -1149,7 +1547,7 @@ pub fn expand_cmdsubst(
                 ..Default::default()
             }),
         );
-        for tail_item in &*tail_expand {
+        for tail_item in &tail_expand {
             let mut whole_item = WString::new();
             whole_item.reserve(
                 cmdsub.opening_paren_offset()
@@ -1158,18 +1556,205 @@ pub fn expand_cmdsubst(
                     + 1
                     + tail_item.completion.len(),
             );
-            whole_item.push_utfstr(&input[..cmdsub.prefix_start(&input)]);
+            whole_item.push_utfstr(&input[..prefix_start]);
             whole_item.push(INTERNAL_SEPARATOR);
             whole_item.push_utfstr(&sub_item2);
             whole_item.push(INTERNAL_SEPARATOR);
             whole_item.push_utfstr(&tail_item.completion);
-            if out.add(whole_item).is_err() {
-                return append_overflow_error(errors, None);
+            combined.push(whole_item.into());
+        }
+    }
+    combined
+}
+
+/// Append a syntax error to `errors`.
+fn push_syntax_error(errors: &mut ParseErrorList, source_start: usize, text: WString) {
+    errors.push(ParseError {
+        source_start,
+        source_length: 0,
+        code: ParseErrorCode::Syntax,
+        text,
+    });
+}
+
+/// Append a command-substitution error to `errors`, unless the same text is recorded already.
+fn push_cmdsubst_error(errors: &mut ParseErrorList, cmdsub: &CommandSubstitution, text: WString) {
+    let error = ParseError {
+        source_start: cmdsub.opening_paren_offset(),
+        source_length: cmdsub.end() - 1 - cmdsub.opening_paren_offset() + 1,
+        code: ParseErrorCode::CmdSubst,
+        text,
+    };
+    if !errors.iter().any(|recorded| recorded.text == error.text) {
+        errors.push(error);
+    }
+}
+
+/// Append an overflow error and return it.
+fn overflow_error(errors: &mut ParseErrorList) -> ExpandResult {
+    append_overflow_error(&mut Some(errors), None)
+}
+
+/// One string expansion a task's frames evaluate.
+///
+/// The expansion runs the command-substitution stage through its traversal and then the pure
+/// stages, which never wait, so a site re-enters the expansion only for a source its frames
+/// evaluate.
+pub(crate) struct Expansion {
+    /// The string under expansion.
+    input: WString,
+    /// The flags the expansion applies.
+    flags: ExpandFlags,
+    /// The receiver the finished completions are appended to.
+    output: CompletionReceiver,
+    /// The completions the command-substitution stage produced.
+    substituted: Vec<Completion>,
+    /// The command-substitution traversal, while that stage runs.
+    traversal: Option<ExpansionState>,
+    /// The errors the expansion reports.
+    errors: ParseErrorList,
+    /// The result the expansion reports.
+    result: ExpandResult,
+    /// The phase the expansion is in.
+    phase: ExpansionPhase,
+}
+
+/// The phase of one string expansion.
+#[derive(Clone, Copy)]
+enum ExpansionPhase {
+    /// The command-substitution stage runs.
+    CommandSubstitution,
+    /// The pure stages run.
+    PureStages,
+    /// The expansion completed.
+    Completed,
+}
+
+impl Clone for Expansion {
+    fn clone(&self) -> Self {
+        Expansion {
+            input: self.input.clone(),
+            flags: self.flags,
+            output: self.output.clone(),
+            substituted: self.substituted.clone(),
+            traversal: self.traversal.clone(),
+            errors: self.errors.clone(),
+            result: self.result,
+            phase: self.phase,
+        }
+    }
+}
+
+impl Expansion {
+    /// Return an expansion of `input` appending its completions to `output`.
+    pub(crate) fn new(input: WString, flags: ExpandFlags, output: CompletionReceiver) -> Self {
+        Expansion {
+            input,
+            flags,
+            output,
+            substituted: Vec::new(),
+            traversal: None,
+            errors: ParseErrorList::new(),
+            result: ExpandResult::ok(),
+            phase: ExpansionPhase::CommandSubstitution,
+        }
+    }
+
+    /// Advance the expansion; call again after the awaited child completes.
+    pub(crate) fn step(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        host: &mut dyn CommandSubstitutionHost,
+        child_result: Option<EndExecutionReason>,
+    ) -> ExpansionStep {
+        loop {
+            match self.phase {
+                ExpansionPhase::CommandSubstitution => {
+                    if let Some(traversal) = self.traversal.as_mut() {
+                        match step_expansion_state(
+                            traversal,
+                            ctx,
+                            host,
+                            &mut self.errors,
+                            child_result,
+                        ) {
+                            SubstitutionStep::Await(frame) => {
+                                return ExpansionStep::Await(frame);
+                            }
+                            SubstitutionStep::Completed(result) => {
+                                self.result = result;
+                                if result.failed() {
+                                    self.phase = ExpansionPhase::Completed;
+                                    return ExpansionStep::Completed;
+                                }
+                                self.substituted = self
+                                    .traversal
+                                    .take()
+                                    .expect("the traversal is recorded while it expands")
+                                    .take_output();
+                                self.phase = ExpansionPhase::PureStages;
+                                continue;
+                            }
+                        }
+                    }
+                    match command_substitution_stage(
+                        self.input.clone(),
+                        self.flags,
+                        &mut self.errors,
+                        self.output.subreceiver(),
+                    ) {
+                        StageStart::Passed(completions) => {
+                            self.substituted = completions;
+                            self.phase = ExpansionPhase::PureStages;
+                        }
+                        StageStart::Failed(result) => {
+                            self.result = result;
+                            self.phase = ExpansionPhase::Completed;
+                            return ExpansionStep::Completed;
+                        }
+                        StageStart::Traversal(traversal) => {
+                            assert!(
+                                ctx.has_parser(),
+                                "Must have a parser when expanding command substitutions"
+                            );
+                            self.traversal = Some(traversal);
+                        }
+                    }
+                }
+                ExpansionPhase::PureStages => {
+                    let completions = std::mem::take(&mut self.substituted);
+                    let mut errors = std::mem::take(&mut self.errors);
+                    self.result = Expander::expand_pure_stages(
+                        &self.input,
+                        completions,
+                        self.flags,
+                        ctx,
+                        &mut errors,
+                        &mut self.output,
+                    );
+                    self.errors = errors;
+                    self.phase = ExpansionPhase::Completed;
+                    return ExpansionStep::Completed;
+                }
+                ExpansionPhase::Completed => return ExpansionStep::Completed,
             }
         }
     }
 
-    ExpandResult::ok()
+    /// Return the result the expansion reports.
+    pub(crate) fn result(&self) -> ExpandResult {
+        self.result
+    }
+
+    /// Take the completions the expansion produced.
+    pub(crate) fn take_output(&mut self) -> Vec<Completion> {
+        self.output.take()
+    }
+
+    /// Take the errors the expansion reported.
+    pub(crate) fn take_errors(&mut self) -> ParseErrorList {
+        std::mem::take(&mut self.errors)
+    }
 }
 
 // Given that input[0] is HOME_DIRECTORY or tilde (ugh), return the user's name. Return the empty
@@ -1291,25 +1876,19 @@ impl<'a, 'b, 'c> Expander<'a, 'b, 'c> {
         Self { ctx, flags, errors }
     }
 
-    fn expand_string(
-        input: WString,
-        out_completions: &'a mut CompletionReceiver,
+    /// Apply the expansion stages after command substitution to `completions`.
+    ///
+    /// The command-substitution stage is the traversal a task's frames evaluate; these stages never
+    /// wait, so a site runs them synchronously when the traversal completes.
+    pub(crate) fn expand_pure_stages(
+        input: &WString,
+        mut completions: Vec<Completion>,
         flags: ExpandFlags,
-        ctx: &'a mut OperationContext<'b>,
-        mut errors: Option<&'a mut ParseErrorList>,
+        ctx: &mut OperationContext<'_>,
+        errors: &mut ParseErrorList,
+        out_completions: &mut CompletionReceiver,
     ) -> ExpandResult {
-        assert!(
-            flags.cmdsubst == CmdsubstMode::Fail || flags.cmdsubst.is_skip() || ctx.has_parser(),
-            "Must have a parser when expanding command substitutions"
-        );
-        // Early out. If we're not completing, and there's no magic in the input, we're done.
-        if !flags.for_completions && expand_is_clean(&input) {
-            if out_completions.add(input).is_err() {
-                return append_overflow_error(&mut errors, None);
-            }
-            return ExpandResult::ok();
-        }
-
+        let mut errors = Some(errors);
         let mut expand = Expander::new(ctx, flags, &mut errors);
 
         // Our expansion stages.
@@ -1317,15 +1896,11 @@ impl<'a, 'b, 'c> Expander<'a, 'b, 'c> {
         // It accepts the input string (transferring ownership) and returns the list of output
         // completions by reference. It may return an error, which halts expansion.
         let stages = [
-            Expander::stage_cmdsubst,
             Expander::stage_variables,
             Expander::stage_braces,
             Expander::stage_home_and_self,
             Expander::stage_wildcards,
         ];
-
-        // Load up our single initial completion.
-        let mut completions = vec![Completion::from_completion(input.clone())];
 
         let mut total_result = ExpandResult::ok();
         let mut output_storage = out_completions.subreceiver();
@@ -1362,7 +1937,7 @@ impl<'a, 'b, 'c> Expander<'a, 'b, 'c> {
         if total_result == ExpandResultCode::Ok {
             // Unexpand tildes if we want to preserve them (see #647).
             if flags.preserve_home_tildes {
-                expand.unexpand_tildes(&input, &mut completions);
+                expand.unexpand_tildes(input, &mut completions);
             }
             if out_completions.extend(completions).is_err() {
                 total_result = append_overflow_error(expand.errors, None);
@@ -1370,46 +1945,6 @@ impl<'a, 'b, 'c> Expander<'a, 'b, 'c> {
         }
 
         total_result
-    }
-
-    fn stage_cmdsubst(&mut self, input: WString, out: &mut CompletionReceiver) -> ExpandResult {
-        if matches!(
-            self.flags.cmdsubst,
-            CmdsubstMode::Fail | CmdsubstMode::DollarOnly { .. }
-        ) {
-            let mut cursor = 0;
-            let mut is_quoted = false;
-            loop {
-                let cmdsub =
-                    match locate_cmdsubst_range(&input, &mut cursor, true, Some(&mut is_quoted)) {
-                        Err(()) => return ExpandResult::make_error(STATUS_EXPAND_ERROR),
-                        Ok(None) => break,
-                        Ok(Some(cmdsub)) => cmdsub,
-                    };
-                if self.flags.cmdsubst == CmdsubstMode::Fail || !cmdsub.has_dollar(&input) {
-                    append_cmdsub_error!(
-                        self.errors,
-                        cmdsub.opening_paren_offset(),
-                        cmdsub.end() - 1,
-                        WString::from_str(&localize!(
-                            "command-substitution-in-command-position" = "Only `$()` command substitutions are allowed in command position. Try `$(your-cmd) ...`"
-                        ))
-                    );
-                    return ExpandResult::make_error(STATUS_EXPAND_ERROR);
-                }
-            }
-        }
-        if self.flags.cmdsubst.is_skip() || self.flags.cmdsubst == CmdsubstMode::Fail {
-            if out.add(input).is_err() {
-                return append_overflow_error(self.errors, None);
-            }
-            return ExpandResult::ok();
-        }
-        assert!(
-            self.ctx.has_parser(),
-            "Must have a parser to expand command substitutions"
-        );
-        expand_cmdsubst(input, self.ctx, out, self.errors)
     }
 
     // We pass by value to match other stages. NOLINTNEXTLINE(performance-unnecessary-value-param)
@@ -1647,7 +2182,7 @@ pub enum ExpandResultCode {
 
 /// These are the possible return values for expand_string.
 #[must_use]
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct ExpandResult {
     /// The result of expansion.
     pub result: ExpandResultCode,

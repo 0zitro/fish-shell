@@ -13,7 +13,7 @@ use crate::{
     },
     byte_transfer::{ByteTransfer, TransferFailure, TransferStep},
     common::{get_program_name, valid_func_name, valid_var_name},
-    complete::CompletionList,
+    complete::CompletionReceiver,
     env::{
         EnvMode, EnvStackSetResult, EnvVar, Environment as _, READ_BYTE_LIMIT, Statuses,
         handle_env_return,
@@ -24,12 +24,14 @@ use crate::{
         PartialPipes, PendingStage, StageOperation, TaskBuiltinOutput, TaskReadOperation,
         TaskWriteOperation, TerminalReadOperation, abort_pipeline_from,
         allow_exec_with_background_jobs, exec_builtin_process_for_task, exec_external_command,
-        function_prepare_environment, function_restore_environment, get_deferred_process,
-        internal_exec, launch_stage, pop_assignment_block, push_assignment_block,
-        run_internal_process_or_short_circuit,
+        finish_subshell_capture, function_prepare_environment, function_restore_environment,
+        get_deferred_process, internal_exec, launch_stage, pop_assignment_block,
+        push_assignment_block, run_internal_process_or_short_circuit,
     },
     expand::{
-        self, ExpandFlags, ExpandResultCode, expand_one, expand_string, expand_to_command_and_args,
+        self, AwaitingSource, CommandSubstitutionHost, ExpandFlags, ExpandResultCode, Expansion,
+        ExpansionStep, SourceFinish, SourceStart, SubstitutionCapture, expand_one,
+        expand_to_command_and_args,
     },
     fd_ready_set::{Readiness, poll_fd_ready_or_hangup},
     fds::{PIPE_ERROR, make_autoclose_pipes},
@@ -45,9 +47,9 @@ use crate::{
         CALL_STACK_LIMIT_EXCEEDED_ERR_MSG, ERROR_TIME_BACKGROUND,
         FAILED_EXPANSION_VARIABLE_NAME_ERR_MSG, ILLEGAL_FD_ERR_MSG,
         INFINITE_FUNC_RECURSION_ERR_MSG, ParseError, ParseErrorCode, ParseErrorList, ParseKeyword,
-        ParseTokenType, StatementDecoration, parse_error_offset_source_start,
+        ParseTokenType, ParseTreeFlags, StatementDecoration, parse_error_offset_source_start,
     },
-    parse_tree::{NodeRef, ParsedSourceRef},
+    parse_tree::{NodeRef, ParsedSourceRef, parse_source},
     parse_util::{locate_cmdsubst_range, unescape_wildcards},
     parser::{
         Block, BlockData, BlockId, BlockType, LoopStatus, Parser, ParserEnvSetMode, ProfileItem,
@@ -65,9 +67,10 @@ use crate::{
     signal::RawSignal,
     task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
-        AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, ForFrame, Frame, FrameStack,
-        FunctionCallFrame, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, ProfileItemFinish,
-        SimpleBlockJobFrame, StageFrame, StatementFrame, SwitchFrame, WhileFrame, WhileStage,
+        AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, ForFrame, ForHeaderExpansion,
+        ForHeaderPhase, Frame, FrameStack, FunctionCallFrame, IfFrame, IfStage, JobFrame,
+        JobListFrame, JobPhase, ProfileItemFinish, SimpleBlockJobFrame, StageFrame, StatementFrame,
+        SwitchFrame, WhileFrame, WhileStage,
     },
     timer::push_timer,
     tokenizer::{PipeOrRedir, TokenType, variable_assignment_equals_pos},
@@ -78,7 +81,9 @@ use fish_common::{ScopeGuard, escape, help_section, truncate_at_nul};
 use fish_widestring::WExt as _;
 use libc::{EXIT_SUCCESS, STDERR_FILENO, STDOUT_FILENO, c_int};
 use nix::errno::Errno;
+use std::collections::VecDeque;
 use std::os::fd::RawFd;
+use std::sync::atomic::Ordering;
 use std::{io::ErrorKind, rc::Rc, sync::Arc};
 
 /// An eval_result represents evaluation errors including wildcards which failed to match, syntax
@@ -944,6 +949,7 @@ impl ExecutionContext {
                 statement: statement.clone(),
                 associated_block: None,
                 started: false,
+                header_expansion: None,
             })),
             _ => unreachable!("a pending stage is a shell-evaluated stage"),
         }
@@ -1170,6 +1176,7 @@ impl ExecutionContext {
                     statement,
                     associated_block,
                     started: false,
+                    assignments: None,
                     assignment_block: None,
                     scoped_data_before: ScopedData::default(),
                     node_before: None,
@@ -1188,49 +1195,75 @@ impl ExecutionContext {
         frame: &mut SimpleBlockJobFrame,
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
-        if let Some(reason) = child_result {
-            return self.finish_simple_block_job(ctx, frame, reason);
-        }
-        if frame.started {
-            return FrameAction::Done(EndExecutionReason::Ok);
-        }
-        frame.started = true;
+        if frame.assignments.is_none() {
+            if let Some(reason) = child_result {
+                return self.finish_simple_block_job(ctx, frame, reason);
+            }
+            if frame.started {
+                return FrameAction::Done(EndExecutionReason::Ok);
+            }
+            frame.started = true;
 
-        frame.scoped_data_before = ctx.parser().scope();
-        let mut scope = frame.scoped_data_before;
-        scope.eval_level += 1;
-        ctx.parser().set_scope(scope);
-        frame.node_before = ctx
-            .parser()
-            .current_node()
-            .replace(Some(frame.job_node.clone()));
+            frame.scoped_data_before = ctx.parser().scope();
+            let mut scope = frame.scoped_data_before;
+            scope.eval_level += 1;
+            ctx.parser().set_scope(scope);
+            frame.node_before = ctx
+                .parser()
+                .current_node()
+                .replace(Some(frame.job_node.clone()));
 
-        if let Some(item_id) = ctx.parser().create_profile_item() {
-            frame.profile_item = Some(ProfileItemFinish {
-                item_id,
-                start_time: ProfileItem::now(),
-                level: ctx.parser().scope().eval_level,
-                skipped: false,
-                command: profiling_cmd_name_for_redirectable_block(&frame.statement, self.pstree()),
-            });
-        }
-        if job_node_wants_timing(&frame.job_node) {
-            frame.timer = Some(push_timer());
-        }
+            if let Some(item_id) = ctx.parser().create_profile_item() {
+                frame.profile_item = Some(ProfileItemFinish {
+                    item_id,
+                    start_time: ProfileItem::now(),
+                    level: ctx.parser().scope().eval_level,
+                    skipped: false,
+                    command: profiling_cmd_name_for_redirectable_block(
+                        &frame.statement,
+                        self.pstree(),
+                    ),
+                });
+            }
+            if job_node_wants_timing(&frame.job_node) {
+                frame.timer = Some(push_timer());
+            }
 
-        let mut block = None;
-        let result =
-            self.apply_variable_assignments(ctx, None, &frame.job_node.variables, &mut block);
-        frame.assignment_block = block;
-        if result != EndExecutionReason::Ok {
-            return self.finish_simple_block_job(ctx, frame, result);
+            let assignments = self.owned_variable_assignments(&frame.job_node.variables);
+            frame.assignments = Some(AssignmentExpansion::new(assignments, ctx.expansion_limit));
         }
-
-        push_frame(Frame::Statement(StatementFrame {
-            statement: frame.statement.clone(),
-            associated_block: frame.associated_block,
-            started: false,
-        }))
+        let step = {
+            let assignments = frame
+                .assignments
+                .as_mut()
+                .expect("the assignment expansion is recorded");
+            self.step_assignment_expansion(
+                ctx,
+                assignments,
+                None,
+                child_result,
+                ExpansionRun::Frames,
+            )
+        };
+        match step {
+            AssignmentExpansionStep::Await(child) => FrameAction::Push(child),
+            AssignmentExpansionStep::Completed(reason) => {
+                let assignments = frame
+                    .assignments
+                    .take()
+                    .expect("the assignment expansion is recorded");
+                frame.assignment_block = assignments.block;
+                if reason != EndExecutionReason::Ok {
+                    return self.finish_simple_block_job(ctx, frame, reason);
+                }
+                push_frame(Frame::Statement(StatementFrame {
+                    statement: frame.statement.clone(),
+                    associated_block: frame.associated_block,
+                    started: false,
+                    header_expansion: None,
+                }))
+            }
+        }
     }
 
     /// Finish a simple block job after its statement completes.
@@ -1260,6 +1293,19 @@ impl ExecutionContext {
         frame: &mut StatementFrame,
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
+        if let Statement::Block(block_statement) = &*frame.statement
+            && let BlockStatementHeader::Function(header) = &block_statement.header
+        {
+            let block_statement = self.owned_node(block_statement.as_ref());
+            let header = self.owned_node(header);
+            return self.step_function_statement(
+                ctx,
+                frame,
+                &block_statement,
+                &header,
+                child_result,
+            );
+        }
         if let Some(reason) = child_result {
             return FrameAction::Done(reason);
         }
@@ -1289,6 +1335,7 @@ impl ExecutionContext {
                     push_frame(Frame::For(ForFrame {
                         header,
                         contents,
+                        header_expansion: None,
                         var_name: None,
                         arguments: Vec::new(),
                         event: None,
@@ -1315,9 +1362,9 @@ impl ExecutionContext {
                         result: EndExecutionReason::Ok,
                     }))
                 }
-                BlockStatementHeader::Function(header) => FrameAction::Done(
-                    self.run_function_statement(ctx, block_statement.as_ref(), header),
-                ),
+                BlockStatementHeader::Function(_) => {
+                    unreachable!("a function definition's header is expanded before the statement")
+                }
                 BlockStatementHeader::Begin(_) => {
                     trace_if_enabled(ctx.parser(), L!("begin"));
                     let block_id = ctx
@@ -1348,12 +1395,57 @@ impl ExecutionContext {
                 push_frame(Frame::Switch(SwitchFrame {
                     statement,
                     block_id: None,
-                    searched: false,
+                    value_expansion: None,
+                    value: None,
+                    case_expansion: None,
+                    case_index: 0,
                     result: EndExecutionReason::Ok,
                     awaiting_child: false,
                 }))
             }
             Statement::Decorated(_) | Statement::Not(_) => panic!(),
+        }
+    }
+
+    /// Advance a function definition's header expansion.
+    fn step_function_statement(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut StatementFrame,
+        block_statement: &NodeRef<ast::BlockStatement>,
+        header: &NodeRef<ast::FunctionHeader>,
+        child_result: Option<EndExecutionReason>,
+    ) -> FrameAction {
+        if frame.header_expansion.is_none() {
+            let mut argument_nodes = vec![self.owned_node(&header.first_arg)];
+            argument_nodes
+                .extend(self.owned_argument_nodes(&Self::get_argument_nodes(&header.args)));
+            frame.header_expansion = Some(ArgumentExpansion::new(
+                argument_nodes,
+                WildcardNoMatchBehavior::Fail,
+                ctx.expansion_limit,
+            ));
+        }
+        let step = {
+            let expansion = frame
+                .header_expansion
+                .as_mut()
+                .expect("the header expansion is recorded");
+            self.step_argument_expansion(ctx, expansion, child_result, ExpansionRun::Frames)
+        };
+        match step {
+            ArgumentExpansionStep::Await(child) => FrameAction::Push(child),
+            ArgumentExpansionStep::Completed(reason) => {
+                let mut expansion = frame
+                    .header_expansion
+                    .take()
+                    .expect("the header expansion is recorded");
+                if reason != EndExecutionReason::Ok {
+                    return FrameAction::Done(reason);
+                }
+                let arguments = expansion.take_words();
+                FrameAction::Done(self.define_function(ctx, block_statement, header, arguments))
+            }
         }
     }
 
@@ -1686,6 +1778,9 @@ impl ExecutionContext {
         frame: &mut ForFrame,
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
+        if frame.header_expansion.is_some() {
+            return self.step_for_header(ctx, frame, child_result);
+        }
         if let Some(_reason) = child_result {
             if let Some(block) = frame.body_block.take() {
                 ctx.parser().pop_block(block);
@@ -1703,46 +1798,159 @@ impl ExecutionContext {
         }
         if !frame.started {
             frame.started = true;
-            return self.start_for(ctx, frame);
+            frame.header_expansion = Some(ForHeaderExpansion {
+                phase: ForHeaderPhase::VariableName,
+                variable_name: None,
+                arguments: None,
+            });
+            return self.step_for_header(ctx, frame, None);
         }
         self.start_for_iteration(ctx, frame)
     }
 
-    /// Expand a for loop's variable name and values, then start its first iteration.
-    fn start_for(&mut self, ctx: &mut OperationContext<'_>, frame: &mut ForFrame) -> FrameAction {
-        let mut var_name = self.node_source_owned(&frame.header.var_name);
-        if !expand_one(&mut var_name, ExpandFlags::default(), ctx, None) {
-            return FrameAction::Done(report_error!(
-                self,
-                ctx,
-                STATUS_EXPAND_ERROR,
-                &frame.header.var_name,
-                FAILED_EXPANSION_VARIABLE_NAME_ERR_MSG,
-                var_name
+    /// Advance a for statement's header expansion.
+    fn step_for_header(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut ForFrame,
+        child_result: Option<EndExecutionReason>,
+    ) -> FrameAction {
+        let mut child_result = child_result;
+        let variable_name_phase = frame
+            .header_expansion
+            .as_ref()
+            .is_some_and(|state| state.phase == ForHeaderPhase::VariableName);
+        if variable_name_phase {
+            if frame
+                .header_expansion
+                .as_ref()
+                .is_some_and(|state| state.variable_name.is_none())
+            {
+                let source = self.node_source_owned(&frame.header.var_name);
+                let state = frame
+                    .header_expansion
+                    .as_mut()
+                    .expect("the header expansion is recorded");
+                state.variable_name = Some(Expansion::new(
+                    source,
+                    ExpandFlags::default(),
+                    CompletionReceiver::new(ctx.expansion_limit),
+                ));
+            }
+            let step = {
+                let state = frame
+                    .header_expansion
+                    .as_mut()
+                    .expect("the header expansion is recorded");
+                let expansion = state
+                    .variable_name
+                    .as_mut()
+                    .expect("the variable-name expansion is recorded");
+                self.step_string_expansion(
+                    ctx,
+                    expansion,
+                    child_result.take(),
+                    ExpansionRun::Frames,
+                )
+            };
+            if let StringExpansionStep::Await(child) = step {
+                return FrameAction::Push(child);
+            }
+            let mut expansion = frame
+                .header_expansion
+                .as_mut()
+                .expect("the header expansion is recorded")
+                .variable_name
+                .take()
+                .expect("the variable-name expansion is recorded");
+            let result = expansion.result();
+            let mut completions = expansion.take_output();
+            if result.result == ExpandResultCode::Ok && completions.len() == 1 {
+                frame.var_name = Some(completions.remove(0).completion);
+            } else {
+                let var_name = self.node_source_owned(&frame.header.var_name);
+                frame.header_expansion = None;
+                return FrameAction::Done(report_error!(
+                    self,
+                    ctx,
+                    STATUS_EXPAND_ERROR,
+                    &frame.header.var_name,
+                    FAILED_EXPANSION_VARIABLE_NAME_ERR_MSG,
+                    var_name
+                ));
+            }
+            frame
+                .header_expansion
+                .as_mut()
+                .expect("the header expansion is recorded")
+                .phase = ForHeaderPhase::Arguments;
+        }
+        if frame
+            .header_expansion
+            .as_ref()
+            .is_some_and(|state| state.arguments.is_none())
+        {
+            let argument_nodes =
+                self.owned_argument_nodes(&Self::get_argument_nodes(&frame.header.args));
+            let state = frame
+                .header_expansion
+                .as_mut()
+                .expect("the header expansion is recorded");
+            state.arguments = Some(ArgumentExpansion::new(
+                argument_nodes,
+                WildcardNoMatchBehavior::Allow,
+                ctx.expansion_limit,
             ));
         }
-        if !valid_var_name(&var_name) {
+        let step = {
+            let state = frame
+                .header_expansion
+                .as_mut()
+                .expect("the header expansion is recorded");
+            let expansion = state
+                .arguments
+                .as_mut()
+                .expect("the argument expansion is recorded");
+            self.step_argument_expansion(ctx, expansion, child_result, ExpansionRun::Frames)
+        };
+        match step {
+            ArgumentExpansionStep::Await(child) => FrameAction::Push(child),
+            ArgumentExpansionStep::Completed(reason) => {
+                let state = frame
+                    .header_expansion
+                    .take()
+                    .expect("the header expansion is recorded");
+                let mut expansion = state.arguments.expect("the argument expansion is recorded");
+                if reason != EndExecutionReason::Ok {
+                    return FrameAction::Done(reason);
+                }
+                frame.arguments = expansion.take_words();
+                self.finish_for_header(ctx, frame)
+            }
+        }
+    }
+
+    /// Validate a for statement's expanded header and start its first iteration.
+    fn finish_for_header(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut ForFrame,
+    ) -> FrameAction {
+        let var_name = frame
+            .var_name
+            .as_ref()
+            .expect("the header expands the loop variable");
+        if !valid_var_name(var_name) {
             return FrameAction::Done(report_error!(
                 self,
                 ctx,
                 STATUS_INVALID_ARGS,
                 frame.header.var_name,
                 "%s",
-                &varname_error(L!("for"), &var_name).to_string()
+                &varname_error(L!("for"), var_name).to_string()
             ));
         }
-        let mut arguments = vec![];
-        let arg_nodes = Self::get_argument_nodes(&frame.header.args);
-        let result = self.expand_arguments_from_nodes(
-            ctx,
-            &arg_nodes,
-            &mut arguments,
-            WildcardNoMatchBehavior::Allow,
-        );
-        if result != EndExecutionReason::Ok {
-            return FrameAction::Done(result);
-        }
-        if EnvVar::flags_for(&var_name).read_only {
+        if EnvVar::flags_for(var_name).read_only {
             return FrameAction::Done(report_error!(
                 self,
                 ctx,
@@ -1753,17 +1961,15 @@ impl ExecutionContext {
                 var_name
             ));
         }
-        let existing = ctx.parser().vars().get(&var_name);
+        let existing = ctx.parser().vars().get(var_name);
         let set_result = ctx.parser().set_var(
-            &var_name,
+            var_name,
             ParserEnvSetMode::user(EnvMode::LOCAL),
             existing.map_or(vec![], |var| var.as_list().to_owned()),
         );
         assert_eq!(set_result, EnvStackSetResult::Ok);
-        trace_if_enabled_with_args(ctx.parser(), L!("for"), &arguments);
+        trace_if_enabled_with_args(ctx.parser(), L!("for"), &frame.arguments);
         frame.event = Some(Event::variable_set(var_name.clone()));
-        frame.var_name = Some(var_name);
-        frame.arguments = arguments;
         self.start_for_iteration(ctx, frame)
     }
 
@@ -1812,121 +2018,165 @@ impl ExecutionContext {
         frame: &mut SwitchFrame,
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
-        if let Some(reason) = child_result {
+        let mut child_result = child_result;
+        if frame.awaiting_child {
+            let Some(reason) = child_result else {
+                return FrameAction::Done(frame.result);
+            };
             if let Some(block) = frame.block_id.take() {
                 ctx.parser().pop_block(block);
             }
             trace_if_enabled(ctx.parser(), L!("end switch"));
             return FrameAction::Done(reason);
         }
-        if frame.searched {
-            return FrameAction::Done(frame.result);
-        }
-        frame.searched = true;
-
-        // Expand the switch argument.
-        let switch_value = self.node_source_owned(&frame.statement.argument);
-        let mut switch_values_expanded = vec![];
-        let mut errors = ParseErrorList::new();
-        let expand_ret = expand_string(
-            switch_value,
-            &mut switch_values_expanded,
-            ExpandFlags::default(),
-            ctx,
-            Some(&mut errors),
-        );
-        parse_error_offset_source_start(
-            &mut errors,
-            frame.statement.argument.range().unwrap().start(),
-        );
-        match expand_ret.result {
-            ExpandResultCode::Error | ExpandResultCode::Overflow => {
-                return FrameAction::Done(self.report_errors(ctx, expand_ret.status, &errors));
+        if frame.value.is_none() {
+            if frame.value_expansion.is_none() {
+                let source = self.node_source_owned(&frame.statement.argument);
+                frame.value_expansion = Some(Expansion::new(
+                    source,
+                    ExpandFlags::default(),
+                    CompletionReceiver::new(ctx.expansion_limit),
+                ));
             }
-            ExpandResultCode::Cancel => {
-                return FrameAction::Done(EndExecutionReason::Cancelled);
+            let step = {
+                let expansion = frame
+                    .value_expansion
+                    .as_mut()
+                    .expect("the switch value expansion is recorded");
+                self.step_string_expansion(
+                    ctx,
+                    expansion,
+                    child_result.take(),
+                    ExpansionRun::Frames,
+                )
+            };
+            if let StringExpansionStep::Await(child) = step {
+                return FrameAction::Push(child);
             }
-            ExpandResultCode::WildcardNoMatch => {
-                return FrameAction::Done(
-                    self.report_wildcard_error(ctx, &frame.statement.argument),
-                );
-            }
-            ExpandResultCode::Ok => {
-                if switch_values_expanded.len() > 1 {
-                    let mut error = wgettext_fmt!(
-                        "switch: Expected at most one argument, got %u",
-                        switch_values_expanded.len()
-                    );
-                    error.push('\n');
-                    return FrameAction::Done(report_error_formatted!(
-                        self,
-                        ctx,
-                        STATUS_INVALID_ARGS,
-                        &frame.statement.argument,
-                        error
-                    ));
-                }
-            }
-        }
-        let switch_value_expanded = if switch_values_expanded.is_empty() {
-            WString::new()
-        } else {
-            switch_values_expanded.remove(0).completion
-        };
-
-        trace_if_enabled_with_args(ctx.parser(), L!("switch"), &[&switch_value_expanded]);
-        let block_id = ctx.parser().push_block(Block::switch_block());
-        frame.block_id = Some(block_id);
-
-        let mut result = EndExecutionReason::Ok;
-        let mut matching_case_item = None;
-        for case_item in &frame.statement.cases {
-            if let Some(reason) = self.check_end_execution(ctx) {
-                result = reason;
-                break;
-            }
-            let arg_nodes = Self::get_argument_nodes(&case_item.arguments);
-            let mut case_args = vec![];
-            let case_result = self.expand_arguments_from_nodes(
-                ctx,
-                &arg_nodes,
-                &mut case_args,
-                WildcardNoMatchBehavior::Fail,
+            let mut expansion = frame
+                .value_expansion
+                .take()
+                .expect("the switch value expansion is recorded");
+            let result = expansion.result();
+            let mut errors = expansion.take_errors();
+            parse_error_offset_source_start(
+                &mut errors,
+                frame.statement.argument.range().unwrap().start(),
             );
-            if case_result == EndExecutionReason::Ok {
-                for arg in case_args {
-                    let unescaped_arg = unescape_wildcards(&arg);
-                    if wildcard_match(&switch_value_expanded, &unescaped_arg, false) {
-                        matching_case_item = Some(case_item);
-                        break;
+            match result.result {
+                ExpandResultCode::Error | ExpandResultCode::Overflow => {
+                    return FrameAction::Done(self.report_errors(ctx, result.status, &errors));
+                }
+                ExpandResultCode::Cancel => {
+                    return FrameAction::Done(EndExecutionReason::Cancelled);
+                }
+                ExpandResultCode::WildcardNoMatch => {
+                    return FrameAction::Done(
+                        self.report_wildcard_error(ctx, &frame.statement.argument),
+                    );
+                }
+                ExpandResultCode::Ok => {
+                    let mut values = expansion.take_output();
+                    if values.len() > 1 {
+                        let mut error = wgettext_fmt!(
+                            "switch: Expected at most one argument, got %u",
+                            values.len()
+                        );
+                        error.push('\n');
+                        return FrameAction::Done(report_error_formatted!(
+                            self,
+                            ctx,
+                            STATUS_INVALID_ARGS,
+                            &frame.statement.argument,
+                            error
+                        ));
                     }
+                    let value = if values.is_empty() {
+                        WString::new()
+                    } else {
+                        values.remove(0).completion
+                    };
+                    frame.value = Some(value);
                 }
             }
-            if matching_case_item.is_some() {
-                break;
+            let value = frame.value.as_ref().expect("the switch value is expanded");
+            trace_if_enabled_with_args(ctx.parser(), L!("switch"), &[value]);
+            frame.block_id = Some(ctx.parser().push_block(Block::switch_block()));
+        }
+        let value = frame
+            .value
+            .as_ref()
+            .expect("the switch value is expanded")
+            .clone();
+        loop {
+            if frame.case_index >= frame.statement.cases.len() {
+                if let Some(block) = frame.block_id.take() {
+                    ctx.parser().pop_block(block);
+                }
+                trace_if_enabled(ctx.parser(), L!("end switch"));
+                return FrameAction::Done(EndExecutionReason::Ok);
+            }
+            if frame.case_expansion.is_none() {
+                if let Some(reason) = self.check_end_execution(ctx) {
+                    if let Some(block) = frame.block_id.take() {
+                        ctx.parser().pop_block(block);
+                    }
+                    trace_if_enabled(ctx.parser(), L!("end switch"));
+                    return FrameAction::Done(reason);
+                }
+                let case_item = &frame.statement.cases[frame.case_index];
+                let argument_nodes =
+                    self.owned_argument_nodes(&Self::get_argument_nodes(&case_item.arguments));
+                frame.case_expansion = Some(ArgumentExpansion::new(
+                    argument_nodes,
+                    WildcardNoMatchBehavior::Fail,
+                    ctx.expansion_limit,
+                ));
+            }
+            let step = {
+                let expansion = frame
+                    .case_expansion
+                    .as_mut()
+                    .expect("the case expansion is recorded");
+                self.step_argument_expansion(
+                    ctx,
+                    expansion,
+                    child_result.take(),
+                    ExpansionRun::Frames,
+                )
+            };
+            match step {
+                ArgumentExpansionStep::Await(child) => return FrameAction::Push(child),
+                ArgumentExpansionStep::Completed(reason) => {
+                    let mut expansion = frame
+                        .case_expansion
+                        .take()
+                        .expect("the case expansion is recorded");
+                    let matched = reason == EndExecutionReason::Ok && {
+                        let case_args = expansion.take_words();
+                        case_args.iter().any(|arg| {
+                            let unescaped_arg = unescape_wildcards(arg);
+                            wildcard_match(&value, &unescaped_arg, false)
+                        })
+                    };
+                    if matched {
+                        let case_item = &frame.statement.cases[frame.case_index];
+                        let body = node_ref_of(&frame.statement, &case_item.body);
+                        let block_id = frame.block_id.expect("the switch block is pushed");
+                        frame.result = EndExecutionReason::Ok;
+                        frame.awaiting_child = true;
+                        return push_frame(Frame::JobList(JobListFrame {
+                            jobs: body,
+                            next_conjunction: 0,
+                            associated_block: Some(block_id),
+                            checked: false,
+                            result: EndExecutionReason::Ok,
+                        }));
+                    }
+                    frame.case_index += 1;
+                }
             }
         }
-
-        if result != EndExecutionReason::Ok {
-            ctx.parser().pop_block(block_id);
-            trace_if_enabled(ctx.parser(), L!("end switch"));
-            return FrameAction::Done(result);
-        }
-        let Some(case_item) = matching_case_item else {
-            ctx.parser().pop_block(block_id);
-            trace_if_enabled(ctx.parser(), L!("end switch"));
-            return FrameAction::Done(EndExecutionReason::Ok);
-        };
-        let body = node_ref_of(&frame.statement, &case_item.body);
-        frame.result = EndExecutionReason::Ok;
-        frame.awaiting_child = true;
-        push_frame(Frame::JobList(JobListFrame {
-            jobs: body,
-            next_conjunction: 0,
-            associated_block: Some(block_id),
-            checked: false,
-            result: EndExecutionReason::Ok,
-        }))
     }
 
     // Check to see if we should end execution.
@@ -2336,68 +2586,37 @@ impl ExecutionContext {
     fn apply_variable_assignments(
         &mut self,
         ctx: &mut OperationContext<'_>,
-        mut proc: Option<&mut Process>,
+        proc: Option<&mut Process>,
         variable_assignment_list: &ast::VariableAssignmentList,
         block: &mut Option<BlockId>,
     ) -> EndExecutionReason {
-        if variable_assignment_list.is_empty() {
-            return EndExecutionReason::Ok;
-        }
-        *block = Some(ctx.parser().push_block(Block::variable_assignment_block()));
-        for variable_assignment in variable_assignment_list {
-            let source = self.node_source(variable_assignment);
-            let equals_pos = variable_assignment_equals_pos(source).unwrap();
-            let variable_name = &source[..equals_pos];
-            let expression = &source[equals_pos + 1..];
-            let mut expression_expanded = vec![];
-            let mut errors = ParseErrorList::new();
-            // TODO this is mostly copied from expand_arguments_from_nodes, maybe extract to function
-            let expand_ret = expand_string(
-                expression.to_owned(),
-                &mut expression_expanded,
-                ExpandFlags::default(),
-                ctx,
-                Some(&mut errors),
-            );
-            parse_error_offset_source_start(
-                &mut errors,
-                variable_assignment.range().unwrap().start() + equals_pos + 1,
-            );
-            match expand_ret.result {
-                ExpandResultCode::Error|ExpandResultCode::Overflow => {
-                    return self.report_errors(ctx, expand_ret.status, &errors);
-                }
-                ExpandResultCode::Cancel => {
-                    return EndExecutionReason::Cancelled;
-                }
-                ExpandResultCode::WildcardNoMatch // nullglob (equivalent to set)
-                    | ExpandResultCode::Ok => {}
+        let assignments = self.owned_variable_assignments(variable_assignment_list);
+        let mut expansion = AssignmentExpansion::new(assignments, ctx.expansion_limit);
+        let reason = match self.step_assignment_expansion(
+            ctx,
+            &mut expansion,
+            proc,
+            None,
+            ExpansionRun::Native,
+        ) {
+            AssignmentExpansionStep::Await(_) => {
+                unreachable!("a native assignment expansion evaluates every substitution source")
             }
-            let vals: Vec<_> = expression_expanded
-                .into_iter()
-                .map(|comp| comp.completion)
-                .collect();
-            if let Some(proc) = &mut proc {
-                proc.variable_assignments.push(ConcreteAssignment::new(
-                    variable_name.to_owned(),
-                    vals.clone(),
-                ));
-            }
-            let set_result = ctx.parser().set_var_and_fire(
-                variable_name,
-                ParserEnvSetMode::new(EnvMode::LOCAL_EXPORTED),
-                vals,
-            );
-            // TODO Do we really want to create `IoStreams` here?
-            let mut outs = OutputStream::Fd(FdOutputStream::new(STDOUT_FILENO));
-            let mut errs = OutputStream::Fd(FdOutputStream::new(STDERR_FILENO));
-            let mut streams = IoStreams::new(&mut outs, &mut errs, &self.block_io);
-            handle_env_return(set_result, get_program_name(), variable_name, &mut streams);
-            if set_result != EnvStackSetResult::Ok {
-                return EndExecutionReason::Error;
-            }
-        }
-        EndExecutionReason::Ok
+            AssignmentExpansionStep::Completed(reason) => reason,
+        };
+        *block = expansion.block;
+        reason
+    }
+
+    /// Return owned references to the assignments of `variable_assignment_list`.
+    fn owned_variable_assignments(
+        &self,
+        variable_assignment_list: &ast::VariableAssignmentList,
+    ) -> Vec<NodeRef<ast::VariableAssignment>> {
+        variable_assignment_list
+            .iter()
+            .map(|assignment| self.owned_node(assignment))
+            .collect()
     }
 
     // These create process_t structures from statements.
@@ -2615,27 +2834,13 @@ impl ExecutionContext {
     }
 
     // Define a function.
-    fn run_function_statement(
+    fn define_function(
         &mut self,
         ctx: &mut OperationContext<'_>,
-        statement: &ast::BlockStatement,
-        header: &ast::FunctionHeader,
+        statement: &NodeRef<ast::BlockStatement>,
+        header: &NodeRef<ast::FunctionHeader>,
+        arguments: Vec<WString>,
     ) -> EndExecutionReason {
-        // Get arguments.
-        let mut arguments = vec![];
-        let mut arg_nodes = Self::get_argument_nodes(&header.args);
-        arg_nodes.insert(0, &header.first_arg);
-        let result = self.expand_arguments_from_nodes(
-            ctx,
-            &arg_nodes,
-            &mut arguments,
-            WildcardNoMatchBehavior::Fail,
-        );
-
-        if result != EndExecutionReason::Ok {
-            return result;
-        }
-
         trace_if_enabled_with_args(ctx.parser(), L!("function"), &arguments);
         let mut outs = OutputStream::Null;
         let mut errs = OutputStream::String(StringOutputStream::new());
@@ -2649,8 +2854,7 @@ impl ExecutionContext {
             ctx.parser(),
             &mut streams,
             &mut shim_arguments,
-            // SAFETY: `statement` must be a descendant of the `eval_node()`'s node, which is owned by our parsed source.
-            unsafe { NodeRef::new(Arc::clone(self.pstree()), statement) },
+            statement.clone(),
         )
         .err()
         .unwrap_or(STATUS_CMD_OK);
@@ -2662,7 +2866,7 @@ impl ExecutionContext {
         if !errtext.is_empty() {
             report_error!(self, ctx, err_code, header, "%s", errtext);
         }
-        result
+        EndExecutionReason::Ok
     }
 
     fn get_argument_nodes(args: &ast::ArgumentList) -> AstArgsList<'_> {
@@ -2693,58 +2897,20 @@ impl ExecutionContext {
         // Get all argument nodes underneath the statement. We guess we'll have that many arguments (but
         // may have more or fewer, if there are wildcards involved).
         out_arguments.reserve(argument_nodes.len());
-        for &arg_node in argument_nodes {
-            // Expect all arguments to have source.
-            assert!(arg_node.has_source(), "Argument should have source");
-
-            // Expand this string.
-            let mut errors = ParseErrorList::new();
-            let mut arg_expanded = CompletionList::new();
-            let expand_ret = expand_string(
-                self.node_source_owned(arg_node),
-                &mut arg_expanded,
-                ExpandFlags::default(),
-                ctx,
-                Some(&mut errors),
-            );
-            parse_error_offset_source_start(&mut errors, arg_node.range().unwrap().start());
-            match expand_ret.result {
-                ExpandResultCode::Error | ExpandResultCode::Overflow => {
-                    return self.report_errors(ctx, expand_ret.status, &errors);
-                }
-                ExpandResultCode::Cancel => {
-                    return EndExecutionReason::Cancelled;
-                }
-                ExpandResultCode::WildcardNoMatch => {
-                    if glob_behavior == WildcardNoMatchBehavior::Fail {
-                        // For no_exec, ignore the error - this might work at runtime.
-                        if no_exec() {
-                            return EndExecutionReason::Ok;
-                        }
-                        // Report the unmatched wildcard error and stop processing.
-                        return self.report_wildcard_error(ctx, arg_node);
-                    }
-                }
-                ExpandResultCode::Ok => {}
+        let nodes = self.owned_argument_nodes(argument_nodes);
+        let mut expansion = ArgumentExpansion::new(nodes, glob_behavior, ctx.expansion_limit);
+        match self.step_argument_expansion(ctx, &mut expansion, None, ExpansionRun::Native) {
+            ArgumentExpansionStep::Await(_) => {
+                unreachable!("a native argument expansion evaluates every substitution source")
             }
-
-            // Now copy over any expanded arguments.
-            if let Some(additional) =
-                (out_arguments.len() + arg_expanded.len()).checked_sub(out_arguments.capacity())
-            {
-                out_arguments.reserve(additional);
-            }
-            for new_arg in arg_expanded {
-                out_arguments.push(new_arg.completion);
+            ArgumentExpansionStep::Completed(reason) => {
+                if reason == EndExecutionReason::Ok {
+                    let words = expansion.take_words();
+                    out_arguments.extend(words);
+                }
+                reason
             }
         }
-
-        // We may have received a cancellation during this expansion.
-        if let Some(ret) = self.check_end_execution(ctx) {
-            return ret;
-        }
-
-        EndExecutionReason::Ok
     }
 
     // Determines the list of redirections for a node.
@@ -3138,8 +3304,8 @@ impl ExecutionContext {
     }
 }
 
-#[derive(PartialEq)]
-enum WildcardNoMatchBehavior {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum WildcardNoMatchBehavior {
     /// failglob
     Fail,
     /// nullglob
@@ -3558,6 +3724,449 @@ pub(crate) fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
         }
     }
     false
+}
+
+/// The host of a substitution traversal whose sources the task's frames evaluate.
+struct FrameSubstitutionHost<'a> {
+    execution_ctx: &'a mut ExecutionContext,
+}
+
+impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
+    fn begin_source(&mut self, ctx: &mut OperationContext<'_>, source: WString) -> SourceStart {
+        // The source is a subshell with the read limit a command substitution applies.
+        let scoped_data_before = ctx.parser().scope();
+        let mut scope = scoped_data_before;
+        scope.is_subshell = true;
+        scope.read_limit = READ_BYTE_LIMIT.load(Ordering::Relaxed);
+        ctx.parser().set_scope(scope);
+        let split = ctx.parser().vars().get_unless_empty(L!("IFS")).is_some();
+        let Ok(capture) = IoBufferfill::create_opts(scope.read_limit, STDOUT_FILENO) else {
+            ctx.parser().set_scope(scoped_data_before);
+            return SourceStart::Break(STATUS_CMD_ERROR);
+        };
+        let block_io_before = self.execution_ctx.block_io.clone();
+        let mut io_chain = IoChain::new();
+        io_chain.push(capture.clone());
+        self.execution_ctx.set_block_io(ctx, io_chain);
+
+        // The source is parsed where the native path parses it: before its evaluation starts.
+        let mut parse_errors = ParseErrorList::new();
+        let parsed = parse_source(
+            source.clone(),
+            ParseTreeFlags::default(),
+            Some(&mut parse_errors),
+        );
+        let Some(parsed) = parsed else {
+            self.execution_ctx.set_block_io(ctx, block_io_before);
+            ctx.parser().set_scope(scoped_data_before);
+            if !ctx.parser().test_only_suppress_stderr() {
+                eprintf!("%s\n", ctx.parser().get_backtrace(&source, &parse_errors));
+            }
+            ctx.parser()
+                .set_last_statuses(Statuses::just(STATUS_ILLEGAL_CMD));
+            _ = IoBufferfill::finish(capture);
+            return SourceStart::Break(STATUS_ILLEGAL_CMD);
+        };
+        SourceStart::Deferred {
+            awaiting: Box::new(AwaitingSource {
+                capture: SubstitutionCapture::new(capture),
+                block_io_before,
+                scoped_data_before,
+                split,
+            }),
+            frame: Box::new(Frame::Eval(EvalFrame {
+                jobs: parsed.top_job_list(),
+                block_type: BlockType::Subst,
+                block_id: None,
+            })),
+        }
+    }
+
+    fn finish_source(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        awaiting: AwaitingSource,
+        reason: EndExecutionReason,
+    ) -> SourceFinish {
+        let AwaitingSource {
+            capture,
+            block_io_before,
+            scoped_data_before,
+            split,
+        } = awaiting;
+        self.execution_ctx.set_block_io(ctx, block_io_before);
+        ctx.parser().set_scope(scoped_data_before);
+        let status = ctx.parser().last_status();
+        let break_expand = reason == EndExecutionReason::Error;
+        let Some(capture) = capture.take() else {
+            // Another copy of this evaluation state finished the capture, so this expansion
+            // contributes no words.
+            return SourceFinish::Words(Vec::new());
+        };
+        match finish_subshell_capture(capture, split, break_expand, status) {
+            Err(status) => SourceFinish::Break(status),
+            Ok(evaluation) => {
+                if evaluation.break_expand {
+                    return match evaluation.status {
+                        0 => SourceFinish::Words(Vec::new()),
+                        status => SourceFinish::Break(status),
+                    };
+                }
+                SourceFinish::Words(evaluation.words)
+            }
+        }
+    }
+}
+
+impl ExecutionContext {
+    /// Advance the expansion `expansion` by one step.
+    fn step_expansion(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        expansion: &mut Expansion,
+        child_result: Option<EndExecutionReason>,
+    ) -> ExpansionStep {
+        let mut host = FrameSubstitutionHost {
+            execution_ctx: self,
+        };
+        expansion.step(ctx, &mut host, child_result)
+    }
+}
+
+/// Which evaluator runs the substitution sources an expansion reaches.
+#[derive(Clone, Copy, PartialEq)]
+enum ExpansionRun {
+    /// The task's frames evaluate a source the expansion awaits.
+    Frames,
+    /// The synchronous host evaluates every source before the expansion continues.
+    Native,
+}
+
+impl ExpansionRun {
+    fn is_native(self) -> bool {
+        matches!(self, ExpansionRun::Native)
+    }
+}
+
+/// The step one string expansion takes.
+enum StringExpansionStep {
+    /// Push this child frame, then step again with its outcome.
+    Await(Box<Frame>),
+    /// The expansion completed.
+    Completed,
+}
+
+/// The frame-held expansion of one argument list.
+#[derive(Clone)]
+pub(crate) struct ArgumentExpansion {
+    /// The argument nodes left to expand.
+    pub(crate) pending: VecDeque<NodeRef<ast::Argument>>,
+    /// The argument being expanded, with its node.
+    pub(crate) active: Option<ActiveArgumentExpansion>,
+    /// The words the arguments produced.
+    pub(crate) words: Vec<WString>,
+    /// The wildcard behavior the site asks for.
+    pub(crate) glob_behavior: WildcardNoMatchBehavior,
+    /// The completions limit each argument expands under.
+    pub(crate) limit: usize,
+}
+
+/// One argument whose expansion is in progress.
+#[derive(Clone)]
+pub(crate) struct ActiveArgumentExpansion {
+    /// The argument node being expanded.
+    pub(crate) node: NodeRef<ast::Argument>,
+    /// The expansion of the node's source.
+    pub(crate) expansion: Expansion,
+}
+
+impl ArgumentExpansion {
+    /// Return an expansion of `argument_nodes` under `glob_behavior`.
+    pub(crate) fn new(
+        argument_nodes: Vec<NodeRef<ast::Argument>>,
+        glob_behavior: WildcardNoMatchBehavior,
+        limit: usize,
+    ) -> Self {
+        ArgumentExpansion {
+            pending: argument_nodes.into(),
+            active: None,
+            words: Vec::new(),
+            glob_behavior,
+            limit,
+        }
+    }
+
+    /// Take the words the arguments produced.
+    pub(crate) fn take_words(&mut self) -> Vec<WString> {
+        std::mem::take(&mut self.words)
+    }
+}
+
+/// The step one argument-list expansion takes.
+enum ArgumentExpansionStep {
+    /// Push this child frame, then step again with its outcome.
+    Await(Box<Frame>),
+    /// The expansion completed with this outcome.
+    Completed(EndExecutionReason),
+}
+
+/// The frame-held expansion of one variable-assignment list.
+#[derive(Clone)]
+pub(crate) struct AssignmentExpansion {
+    /// The assignments left to apply.
+    pub(crate) pending: VecDeque<NodeRef<ast::VariableAssignment>>,
+    /// The assignment being expanded, with its node.
+    pub(crate) active: Option<ActiveAssignmentExpansion>,
+    /// The block the assignments are set in.
+    pub(crate) block: Option<BlockId>,
+    /// The completions limit each expression expands under.
+    pub(crate) limit: usize,
+}
+
+/// One variable assignment whose expression expansion is in progress.
+#[derive(Clone)]
+pub(crate) struct ActiveAssignmentExpansion {
+    /// The assignment node being expanded.
+    pub(crate) node: NodeRef<ast::VariableAssignment>,
+    /// The offset of the expression within the assignment's source.
+    pub(crate) expression_start: usize,
+    /// The expansion of the expression.
+    pub(crate) expansion: Expansion,
+}
+
+impl AssignmentExpansion {
+    /// Return an expansion of `assignments`.
+    pub(crate) fn new(assignments: Vec<NodeRef<ast::VariableAssignment>>, limit: usize) -> Self {
+        AssignmentExpansion {
+            pending: assignments.into(),
+            active: None,
+            block: None,
+            limit,
+        }
+    }
+}
+
+/// The step one variable-assignment expansion takes.
+enum AssignmentExpansionStep {
+    /// Push this child frame, then step again with its outcome.
+    Await(Box<Frame>),
+    /// The expansion completed with this outcome.
+    Completed(EndExecutionReason),
+}
+
+impl ExecutionContext {
+    /// Return owned references to the argument nodes of `argument_nodes`.
+    fn owned_argument_nodes(
+        &self,
+        argument_nodes: &AstArgsList<'_>,
+    ) -> Vec<NodeRef<ast::Argument>> {
+        argument_nodes
+            .iter()
+            .map(|argument| {
+                // SAFETY: the argument is part of the parsed source the execution context holds.
+                unsafe { NodeRef::new(Arc::clone(self.pstree()), *argument) }
+            })
+            .collect()
+    }
+
+    /// Return an owned reference to `node`, which is part of this context's parsed source.
+    fn owned_node<T: ast::Node>(&self, node: &T) -> NodeRef<T> {
+        // SAFETY: the caller states the node is part of the parsed source the context holds.
+        unsafe { NodeRef::new(Arc::clone(self.pstree()), node) }
+    }
+
+    /// Advance `expansion` by one step.
+    fn step_string_expansion(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        expansion: &mut Expansion,
+        child_result: Option<EndExecutionReason>,
+        run: ExpansionRun,
+    ) -> StringExpansionStep {
+        if run.is_native() {
+            crate::expand::expand_native(ctx, expansion);
+            return StringExpansionStep::Completed;
+        }
+        match self.step_expansion(ctx, expansion, child_result) {
+            ExpansionStep::Await(frame) => StringExpansionStep::Await(frame),
+            ExpansionStep::Completed => StringExpansionStep::Completed,
+        }
+    }
+
+    /// Advance the argument-list expansion `state` by one step.
+    fn step_argument_expansion(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        state: &mut ArgumentExpansion,
+        child_result: Option<EndExecutionReason>,
+        run: ExpansionRun,
+    ) -> ArgumentExpansionStep {
+        let mut child_result = child_result;
+        loop {
+            if state.active.is_some() {
+                let step = {
+                    let active = state
+                        .active
+                        .as_mut()
+                        .expect("the argument expansion is recorded");
+                    self.step_string_expansion(ctx, &mut active.expansion, child_result.take(), run)
+                };
+                if let StringExpansionStep::Await(frame) = step {
+                    return ArgumentExpansionStep::Await(frame);
+                }
+                let mut active = state
+                    .active
+                    .take()
+                    .expect("the argument expansion is recorded");
+                let result = active.expansion.result();
+                let completions = active.expansion.take_output();
+                let mut errors = active.expansion.take_errors();
+                parse_error_offset_source_start(&mut errors, active.node.range().unwrap().start());
+                match result.result {
+                    ExpandResultCode::Error | ExpandResultCode::Overflow => {
+                        return ArgumentExpansionStep::Completed(self.report_errors(
+                            ctx,
+                            result.status,
+                            &errors,
+                        ));
+                    }
+                    ExpandResultCode::Cancel => {
+                        return ArgumentExpansionStep::Completed(EndExecutionReason::Cancelled);
+                    }
+                    ExpandResultCode::WildcardNoMatch => {
+                        if state.glob_behavior == WildcardNoMatchBehavior::Fail {
+                            // For no_exec, ignore the error - this might work at runtime.
+                            if no_exec() {
+                                return ArgumentExpansionStep::Completed(EndExecutionReason::Ok);
+                            }
+                            return ArgumentExpansionStep::Completed(
+                                self.report_wildcard_error(ctx, &*active.node),
+                            );
+                        }
+                    }
+                    ExpandResultCode::Ok => {}
+                }
+                state.words.extend(
+                    completions
+                        .into_iter()
+                        .map(|completion| completion.completion),
+                );
+            }
+            let Some(node) = state.pending.pop_front() else {
+                if let Some(reason) = self.check_end_execution(ctx) {
+                    return ArgumentExpansionStep::Completed(reason);
+                }
+                return ArgumentExpansionStep::Completed(EndExecutionReason::Ok);
+            };
+            let source = self.node_source_owned(&*node);
+            state.active = Some(ActiveArgumentExpansion {
+                node,
+                expansion: Expansion::new(
+                    source,
+                    ExpandFlags::default(),
+                    CompletionReceiver::new(state.limit),
+                ),
+            });
+        }
+    }
+
+    /// Advance the variable-assignment expansion `state` by one step.
+    fn step_assignment_expansion(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        state: &mut AssignmentExpansion,
+        mut proc: Option<&mut Process>,
+        child_result: Option<EndExecutionReason>,
+        run: ExpansionRun,
+    ) -> AssignmentExpansionStep {
+        let mut child_result = child_result;
+        loop {
+            if state.pending.is_empty() && state.active.is_none() {
+                return AssignmentExpansionStep::Completed(EndExecutionReason::Ok);
+            }
+            if state.block.is_none() {
+                state.block = Some(ctx.parser().push_block(Block::variable_assignment_block()));
+            }
+            if state.active.is_some() {
+                let step = {
+                    let active = state
+                        .active
+                        .as_mut()
+                        .expect("the assignment expansion is recorded");
+                    self.step_string_expansion(ctx, &mut active.expansion, child_result.take(), run)
+                };
+                if let StringExpansionStep::Await(frame) = step {
+                    return AssignmentExpansionStep::Await(frame);
+                }
+                let mut active = state
+                    .active
+                    .take()
+                    .expect("the assignment expansion is recorded");
+                let result = active.expansion.result();
+                let mut errors = active.expansion.take_errors();
+                let source = self.node_source(&*active.node).to_owned();
+                let equals_pos = variable_assignment_equals_pos(&source).unwrap();
+                parse_error_offset_source_start(
+                    &mut errors,
+                    active.node.range().unwrap().start() + active.expression_start,
+                );
+                match result.result {
+                    ExpandResultCode::Error | ExpandResultCode::Overflow => {
+                        return AssignmentExpansionStep::Completed(self.report_errors(
+                            ctx,
+                            result.status,
+                            &errors,
+                        ));
+                    }
+                    ExpandResultCode::Cancel => {
+                        return AssignmentExpansionStep::Completed(EndExecutionReason::Cancelled);
+                    }
+                    ExpandResultCode::WildcardNoMatch // nullglob (equivalent to set)
+                    | ExpandResultCode::Ok => {}
+                }
+                let variable_name = &source[..equals_pos];
+                let vals: Vec<WString> = active
+                    .expansion
+                    .take_output()
+                    .into_iter()
+                    .map(|completion| completion.completion)
+                    .collect();
+                if let Some(proc) = proc.as_mut() {
+                    proc.variable_assignments.push(ConcreteAssignment::new(
+                        variable_name.to_owned(),
+                        vals.clone(),
+                    ));
+                }
+                let set_result = ctx.parser().set_var_and_fire(
+                    variable_name,
+                    ParserEnvSetMode::new(EnvMode::LOCAL_EXPORTED),
+                    vals,
+                );
+                let mut outs = OutputStream::Fd(FdOutputStream::new(STDOUT_FILENO));
+                let mut errs = OutputStream::Fd(FdOutputStream::new(STDERR_FILENO));
+                let mut streams = IoStreams::new(&mut outs, &mut errs, &self.block_io);
+                handle_env_return(set_result, get_program_name(), variable_name, &mut streams);
+                if set_result != EnvStackSetResult::Ok {
+                    return AssignmentExpansionStep::Completed(EndExecutionReason::Error);
+                }
+            }
+            let Some(node) = state.pending.pop_front() else {
+                return AssignmentExpansionStep::Completed(EndExecutionReason::Ok);
+            };
+            let source = self.node_source(&*node);
+            let equals_pos = variable_assignment_equals_pos(source).unwrap();
+            let expression_start = equals_pos + 1;
+            state.active = Some(ActiveAssignmentExpansion {
+                expansion: Expansion::new(
+                    source[expression_start..].to_owned(),
+                    ExpandFlags::default(),
+                    CompletionReceiver::new(state.limit),
+                ),
+                node,
+                expression_start,
+            });
+        }
+    }
 }
 
 impl Parser {

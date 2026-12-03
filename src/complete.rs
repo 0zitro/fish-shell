@@ -353,6 +353,7 @@ impl CompletionRequestOptions {
 
 /// A completion receiver accepts completions. It is essentially a wrapper around `Vec` with
 /// some conveniences.
+#[derive(Clone)]
 pub struct CompletionReceiver {
     /// Our list of completions.
     completions: Vec<Completion>,

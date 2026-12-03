@@ -782,6 +782,7 @@ fn exec_task_process(parser: &mut Parser, j: &Job, p: &Process, io_chain: IoChai
                 statement: statement.clone(),
                 associated_block: None,
                 started: false,
+                header_expansion: None,
             }));
             (frames, statement.parsed_source_ref())
         }
@@ -1417,6 +1418,41 @@ fn populate_subshell_output(lst: &mut Vec<WString>, buffer: &SeparatedBuffer, sp
     }
 }
 
+/// What finishing one command substitution's capture produced.
+pub(crate) struct SubshellEvaluation {
+    /// The words the source's output produced, when the evaluation did not break expansion.
+    pub(crate) words: Vec<WString>,
+    /// Whether the evaluation breaks expansion.
+    pub(crate) break_expand: bool,
+    /// The status the evaluation reports.
+    pub(crate) status: c_int,
+}
+
+/// Finish a command substitution's capture, applying the discard and split policy.
+///
+/// Return `Err` when the substitution breaks expansion with that status: its output exceeded the
+/// read limit, or its capture could not be taken.
+pub(crate) fn finish_subshell_capture(
+    capture: Arc<IoBufferfill>,
+    split_output: bool,
+    break_expand: bool,
+    status: c_int,
+) -> Result<SubshellEvaluation, c_int> {
+    let buffer = IoBufferfill::finish(capture);
+    if buffer.discarded() {
+        return Err(STATUS_READ_TOO_MUCH);
+    }
+    let mut words = vec![];
+    if !break_expand {
+        populate_subshell_output(&mut words, &buffer, split_output);
+    }
+    Ok(SubshellEvaluation {
+        words,
+        break_expand,
+        status,
+    })
+}
+
 /// Execute `cmd` in a subshell in `parser`. If `lst` is not null, populate it with the output.
 /// Return $status in `out_status`.
 /// If `job_group` is set, any spawned commands should join that job group.
@@ -1462,25 +1498,32 @@ fn exec_subshell_internal(
     let mut io_chain = IoChain::new();
     io_chain.push(bufferfill.clone());
     let eval_res = parser.eval_with(cmd, &io_chain, job_group, BlockType::Subst);
-    let buffer = IoBufferfill::finish(bufferfill);
-    if buffer.discarded() {
-        *break_expand = true;
-        return Err(STATUS_READ_TOO_MUCH);
-    }
+    let evaluation = match finish_subshell_capture(
+        bufferfill,
+        split_output,
+        eval_res.break_expand,
+        eval_res.status.status_value(),
+    ) {
+        Err(status) => {
+            *break_expand = true;
+            return Err(status);
+        }
+        Ok(evaluation) => evaluation,
+    };
 
-    if eval_res.break_expand {
+    if evaluation.break_expand {
         *break_expand = true;
-        match eval_res.status.status_value() {
+        match evaluation.status {
             0 => return Ok(()),
             code => return Err(code),
         }
     }
 
     if let Some(lst) = lst {
-        populate_subshell_output(lst, &buffer, split_output);
+        *lst = evaluation.words;
     }
     *break_expand = false;
-    match eval_res.status.status_value() {
+    match evaluation.status {
         0 => Ok(()),
         code => Err(code),
     }

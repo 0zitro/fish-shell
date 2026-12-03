@@ -10,9 +10,10 @@ use crate::ast;
 use crate::env::Statuses;
 use crate::event::Event;
 use crate::exec::{PartialPipes, PendingStage};
+use crate::expand::Expansion;
 use crate::function::FunctionProperties;
 use crate::io::{IoBufferfill, IoChain};
-use crate::parse_execution::EndExecutionReason;
+use crate::parse_execution::{ArgumentExpansion, AssignmentExpansion, EndExecutionReason};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{BlockId, BlockType, ScopedData};
 use crate::proc::Job;
@@ -180,6 +181,9 @@ pub(crate) struct StatementFrame {
 
     /// Whether the selected construct has been pushed.
     pub(crate) started: bool,
+
+    /// The expansion of a function definition's header, while it runs.
+    pub(crate) header_expansion: Option<ArgumentExpansion>,
 }
 
 /// One simple block job, awaiting the block statement it evaluates.
@@ -196,6 +200,9 @@ pub(crate) struct SimpleBlockJobFrame {
 
     /// Whether the job's setup has run.
     pub(crate) started: bool,
+
+    /// The expansion of the job's variable assignments, while it runs.
+    pub(crate) assignments: Option<AssignmentExpansion>,
 
     /// The variable-assignment block to pop when the statement completes.
     pub(crate) assignment_block: Option<BlockId>,
@@ -528,6 +535,29 @@ pub(crate) struct WhileFrame {
     pub(crate) result: EndExecutionReason,
 }
 
+/// The phase of a for statement's header expansion.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ForHeaderPhase {
+    /// The variable name is expanded.
+    VariableName,
+
+    /// The loop values are expanded.
+    Arguments,
+}
+
+/// The header expansion of a for statement, while it runs.
+#[derive(Clone)]
+pub(crate) struct ForHeaderExpansion {
+    /// The phase the expansion is in.
+    pub(crate) phase: ForHeaderPhase,
+
+    /// The variable-name expansion.
+    pub(crate) variable_name: Option<Expansion>,
+
+    /// The argument expansion.
+    pub(crate) arguments: Option<ArgumentExpansion>,
+}
+
 /// One for statement, at its current iteration.
 #[derive(Clone)]
 pub(crate) struct ForFrame {
@@ -536,6 +566,9 @@ pub(crate) struct ForFrame {
 
     /// The loop body.
     pub(crate) contents: NodeRef<ast::JobList>,
+
+    /// The header expansion, while it runs.
+    pub(crate) header_expansion: Option<ForHeaderExpansion>,
 
     /// The loop variable, set when the frame starts.
     pub(crate) var_name: Option<WString>,
@@ -568,8 +601,17 @@ pub(crate) struct SwitchFrame {
     /// The block pushed for the case body.
     pub(crate) block_id: Option<BlockId>,
 
-    /// Whether the case search has run.
-    pub(crate) searched: bool,
+    /// The expansion of the switch value, while it runs.
+    pub(crate) value_expansion: Option<Expansion>,
+
+    /// The value the cases match, once the switch value is expanded.
+    pub(crate) value: Option<WString>,
+
+    /// The expansion of the current case's patterns, while it runs.
+    pub(crate) case_expansion: Option<ArgumentExpansion>,
+
+    /// The index of the case whose patterns are being matched.
+    pub(crate) case_index: usize,
 
     /// The outcome of the case search, or of the case body.
     pub(crate) result: EndExecutionReason,

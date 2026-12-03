@@ -42,8 +42,7 @@ use crate::{
 };
 use assert_matches::assert_matches;
 use fish_common::{
-    EscapeFlags, EscapeStringStyle, FilenameRef, ScopeGuard, ScopedRefCell,
-    escape_string,
+    EscapeFlags, EscapeStringStyle, FilenameRef, ScopeGuard, ScopedRefCell, escape_string,
 };
 use fish_util::get_time;
 use fish_widestring::{WExt as _, wcs2bytes};
@@ -848,6 +847,7 @@ impl Parser {
                     statement: node_ref_of(node, statement),
                     associated_block: Some(scope_block),
                     started: false,
+                    header_expansion: None,
                 }),
                 JobList(jobs) => Frame::JobList(JobListFrame {
                     jobs: node_ref_of(node, jobs),
@@ -1064,7 +1064,10 @@ impl Parser {
 
     /// Returns the current line number, indexed from 1.
     pub fn lineno(&self) -> Option<NonZeroU32> {
-        self.current_node().borrow().as_ref().and_then(|n| n.lineno())
+        self.current_node()
+            .borrow()
+            .as_ref()
+            .and_then(|n| n.lineno())
     }
 
     /// Returns the current line number, indexed from 1, or zero if not sourced.
