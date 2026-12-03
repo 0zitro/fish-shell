@@ -12,7 +12,7 @@ use crate::{
         read::{ReadRecordBoundary, ReadSessionStep},
     },
     byte_transfer::{ByteTransfer, TransferFailure, TransferStep},
-    common::{get_program_name, valid_func_name, valid_var_name},
+    common::{get_program_name, valid_var_name},
     complete::CompletionReceiver,
     env::{
         EnvMode, EnvStackSetResult, EnvVar, Environment as _, READ_BYTE_LIMIT, Statuses,
@@ -31,7 +31,6 @@ use crate::{
     expand::{
         self, AwaitingSource, CommandSubstitutionHost, ExpandFlags, ExpandResultCode, Expansion,
         ExpansionStep, SourceFinish, SourceStart, SubstitutionCapture, expand_one,
-        expand_to_command_and_args,
     },
     fd_ready_set::{Readiness, poll_fd_ready_or_hangup},
     fds::{PIPE_ERROR, make_autoclose_pipes},
@@ -67,17 +66,18 @@ use crate::{
     signal::RawSignal,
     task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
-        AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, ForFrame, ForHeaderExpansion,
-        ForHeaderPhase, Frame, FrameStack, FunctionCallFrame, IfFrame, IfStage, JobFrame,
-        JobListFrame, JobPhase, ProfileItemFinish, SimpleBlockJobFrame, StageFrame, StatementFrame,
-        SwitchFrame, WhileFrame, WhileStage,
+        AndorJobListFrame, AutoloadFileEval, BeginFrame, ConjunctionFrame, EvalFrame, EvalKind,
+        ForFrame, ForHeaderExpansion, ForHeaderPhase, Frame, FrameStack, FunctionCallFrame,
+        FunctionResolution, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, NotFoundState,
+        NotFoundStep, PopulateFrame, PopulateLevel, PopulatePhase, ProfileItemFinish,
+        SimpleBlockJobFrame, StageFrame, StatementFrame, SwitchFrame, WhileFrame, WhileStage,
     },
     timer::push_timer,
     tokenizer::{PipeOrRedir, TokenType, variable_assignment_equals_pos},
     trace::{trace_if_enabled, trace_if_enabled_with_args},
     wildcard::wildcard_match,
 };
-use fish_common::{ScopeGuard, escape, help_section, truncate_at_nul};
+use fish_common::{escape, help_section, truncate_at_nul};
 use fish_widestring::WExt as _;
 use libc::{EXIT_SUCCESS, STDERR_FILENO, STDOUT_FILENO, c_int};
 use nix::errno::Errno;
@@ -295,6 +295,7 @@ impl ExecutionContext {
             Frame::AndorJobList(frame) => self.step_andor_job_list(ctx, frame, child_result),
             Frame::Conjunction(frame) => self.step_conjunction(ctx, frame, child_result),
             Frame::Statement(frame) => self.step_statement(ctx, frame, child_result),
+            Frame::Populate(frame) => self.step_populate_frame(ctx, frame, child_result),
             Frame::SimpleBlockJob(frame) => self.step_simple_block_job(ctx, frame, child_result),
             Frame::FunctionCall(frame) => self.step_function_call(ctx, frame, child_result),
             Frame::Job(frame) => self.step_job_frame(ctx, frame, child_result),
@@ -917,7 +918,9 @@ impl ExecutionContext {
                     frame.eval_source_exec_count = Some(ctx.parser().libdata().exec_count);
                     return FrameAction::Push(Box::new(Frame::Eval(EvalFrame {
                         jobs: parsed.top_job_list(),
-                        block_type: BlockType::Top,
+                        kind: EvalKind::Source {
+                            block_type: BlockType::Top,
+                        },
                         block_id: None,
                     })));
                 }
@@ -979,12 +982,107 @@ impl ExecutionContext {
             if let Some(block) = frame.block_id.take() {
                 ctx.parser().pop_block(block);
             }
-            return FrameAction::Done(reason);
+            match &mut frame.kind {
+                EvalKind::Source { .. } => return FrameAction::Done(reason),
+                EvalKind::NotFound {
+                    io_before,
+                    statuses,
+                    ..
+                } => {
+                    if let Some(io) = io_before.take() {
+                        self.block_io = io;
+                        let block_io = self.block_io.clone();
+                        let job_group = self.job_group.clone();
+                        ctx.parser()
+                            .set_current_task_evaluation_context(block_io, job_group);
+                    }
+                    ctx.parser().set_last_statuses(statuses.clone());
+                    return FrameAction::Done(EndExecutionReason::Ok);
+                }
+                EvalKind::Autoload {
+                    functions_before,
+                    file,
+                    ..
+                } => {
+                    if let Some(store) = functions_before.take() {
+                        *ctx.parser().functions_mut() = store;
+                    }
+                    if let Some(file) = file.take() {
+                        ctx.parser().leave_file_evaluation();
+                        ctx.parser().current_filename.replace(file.filename_before);
+                        ctx.parser().set_scope(file.scoped_before);
+                        // A file evaluation ends the file, not the task that evaluates it.
+                        ctx.parser().libdata_mut().exit_current_script = false;
+                    }
+                    let kind = std::mem::replace(
+                        &mut frame.kind,
+                        EvalKind::Source {
+                            block_type: BlockType::Top,
+                        },
+                    );
+                    let EvalKind::Autoload { autoload, .. } = kind else {
+                        unreachable!("the kind is the autoload the frame started with")
+                    };
+                    autoload.finish(ctx.parser());
+                    return FrameAction::Done(EndExecutionReason::Ok);
+                }
+            }
         }
-        let block = ctx
-            .parser()
-            .push_block(Block::scope_block(frame.block_type));
-        frame.block_id = Some(block);
+        match &mut frame.kind {
+            EvalKind::Source { block_type } => {
+                let block = ctx.parser().push_block(Block::scope_block(*block_type));
+                frame.block_id = Some(block);
+            }
+            EvalKind::NotFound {
+                event,
+                io_before,
+                statuses,
+            } => {
+                let io = self.not_found_io();
+                let previous = std::mem::replace(&mut self.block_io, io);
+                *io_before = Some(previous);
+                let block_io = self.block_io.clone();
+                let job_group = self.job_group.clone();
+                ctx.parser()
+                    .set_current_task_evaluation_context(block_io, job_group);
+                let block = ctx.parser().push_block(Block::event_block(event.clone()));
+                frame.block_id = Some(block);
+                ctx.parser().set_last_statuses(statuses.clone());
+            }
+            EvalKind::Autoload {
+                autoload,
+                functions_before,
+                file,
+            } => {
+                let saved = std::mem::replace(
+                    ctx.parser().functions_mut(),
+                    function::FunctionStore::shell(),
+                );
+                *functions_before = Some(saved);
+                match &autoload.source {
+                    function::AutoloadSource::Command(_) => {
+                        let block = ctx.parser().push_block(Block::scope_block(BlockType::Top));
+                        frame.block_id = Some(block);
+                    }
+                    function::AutoloadSource::File { filename, .. } => {
+                        let filename = std::sync::Arc::clone(filename);
+                        let block = ctx.parser().push_block(Block::source_block(
+                            fish_common::FilenameRef::new((*filename).clone()),
+                        ));
+                        frame.block_id = Some(block);
+                        let scoped_before = ctx.parser().scope();
+                        let filename_before = ctx.parser().current_filename.replace(Some(filename));
+                        ctx.parser().push_scope(|s| s.is_interactive = false);
+                        ctx.parser().enter_file_evaluation();
+                        *file = Some(AutoloadFileEval {
+                            filename_before,
+                            scoped_before,
+                        });
+                    }
+                }
+            }
+        }
+        let block = frame.block_id.expect("the eval source pushed its block");
         FrameAction::Push(Box::new(Frame::JobList(JobListFrame {
             jobs: frame.jobs.clone(),
             next_conjunction: 0,
@@ -1237,13 +1335,7 @@ impl ExecutionContext {
                 .assignments
                 .as_mut()
                 .expect("the assignment expansion is recorded");
-            self.step_assignment_expansion(
-                ctx,
-                assignments,
-                None,
-                child_result,
-                ExpansionRun::Frames,
-            )
+            self.step_assignment_expansion(ctx, assignments, None, child_result)
         };
         match step {
             AssignmentExpansionStep::Await(child) => FrameAction::Push(child),
@@ -1431,7 +1523,7 @@ impl ExecutionContext {
                 .header_expansion
                 .as_mut()
                 .expect("the header expansion is recorded");
-            self.step_argument_expansion(ctx, expansion, child_result, ExpansionRun::Frames)
+            self.step_argument_expansion(ctx, expansion, child_result)
         };
         match step {
             ArgumentExpansionStep::Await(child) => FrameAction::Push(child),
@@ -1846,12 +1938,7 @@ impl ExecutionContext {
                     .variable_name
                     .as_mut()
                     .expect("the variable-name expansion is recorded");
-                self.step_string_expansion(
-                    ctx,
-                    expansion,
-                    child_result.take(),
-                    ExpansionRun::Frames,
-                )
+                self.step_string_expansion(ctx, expansion, child_result.take())
             };
             if let StringExpansionStep::Await(child) = step {
                 return FrameAction::Push(child);
@@ -1868,7 +1955,6 @@ impl ExecutionContext {
             if result.result == ExpandResultCode::Ok && completions.len() == 1 {
                 frame.var_name = Some(completions.remove(0).completion);
             } else {
-                let var_name = self.node_source_owned(&frame.header.var_name);
                 frame.header_expansion = None;
                 return FrameAction::Done(report_error!(
                     self,
@@ -1876,7 +1962,9 @@ impl ExecutionContext {
                     STATUS_EXPAND_ERROR,
                     &frame.header.var_name,
                     FAILED_EXPANSION_VARIABLE_NAME_ERR_MSG,
-                    var_name
+                    // `expand_one` takes the source it expands, so the failed expansion reports
+                    // an empty name.
+                    WString::new()
                 ));
             }
             frame
@@ -1911,7 +1999,7 @@ impl ExecutionContext {
                 .arguments
                 .as_mut()
                 .expect("the argument expansion is recorded");
-            self.step_argument_expansion(ctx, expansion, child_result, ExpansionRun::Frames)
+            self.step_argument_expansion(ctx, expansion, child_result)
         };
         match step {
             ArgumentExpansionStep::Await(child) => FrameAction::Push(child),
@@ -2043,12 +2131,7 @@ impl ExecutionContext {
                     .value_expansion
                     .as_mut()
                     .expect("the switch value expansion is recorded");
-                self.step_string_expansion(
-                    ctx,
-                    expansion,
-                    child_result.take(),
-                    ExpansionRun::Frames,
-                )
+                self.step_string_expansion(ctx, expansion, child_result.take())
             };
             if let StringExpansionStep::Await(child) = step {
                 return FrameAction::Push(child);
@@ -2138,12 +2221,7 @@ impl ExecutionContext {
                     .case_expansion
                     .as_mut()
                     .expect("the case expansion is recorded");
-                self.step_argument_expansion(
-                    ctx,
-                    expansion,
-                    child_result.take(),
-                    ExpansionRun::Frames,
-                )
+                self.step_argument_expansion(ctx, expansion, child_result.take())
             };
             match step {
                 ArgumentExpansionStep::Await(child) => return FrameAction::Push(child),
@@ -2231,114 +2309,6 @@ impl ExecutionContext {
     }
 
     /// Command not found support.
-    fn handle_command_not_found(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        cmd: &wstr,
-        statement: &ast::DecoratedStatement,
-        err: std::io::Error,
-    ) -> EndExecutionReason {
-        // We couldn't find the specified command. This is a non-fatal error. We want to set the exit
-        // status to 127, which is the standard number used by other shells like bash and zsh.
-
-        if err.kind() != ErrorKind::NotFound {
-            // TODO: We currently handle all errors here the same,
-            // but this mainly applies to EACCES. We could also feasibly get:
-            // ELOOP
-            // ENAMETOOLONG
-            if matches!(Errno::try_from(err), Ok(Errno::ENOTDIR)) {
-                // If the original command did not include a "/", assume we found it via $PATH.
-                let src = self.node_source(&statement.command);
-                if !src.contains('/') {
-                    return report_error!(
-                        self,
-                        ctx,
-                        STATUS_NOT_EXECUTABLE,
-                        &statement.command,
-                        "Unknown command. A component of '%s' is not a directory. Check your $PATH.",
-                        cmd
-                    );
-                } else {
-                    return report_error!(
-                        self,
-                        ctx,
-                        STATUS_NOT_EXECUTABLE,
-                        &statement.command,
-                        "Unknown command. A component of '%s' is not a directory.",
-                        cmd
-                    );
-                }
-            }
-
-            return report_error!(
-                self,
-                ctx,
-                STATUS_NOT_EXECUTABLE,
-                &statement.command,
-                "Unknown command. '%s' exists but is not an executable file.",
-                cmd
-            );
-        }
-
-        // Handle unrecognized commands with standard command not found handler that can make better
-        // error messages.
-        let mut event_args = vec![];
-        {
-            let args = Self::get_argument_nodes_no_redirs(&statement.args_or_redirs);
-            let arg_result = self.expand_arguments_from_nodes(
-                ctx,
-                &args,
-                &mut event_args,
-                WildcardNoMatchBehavior::Fail,
-            );
-            if arg_result != EndExecutionReason::Ok {
-                return arg_result;
-            }
-
-            event_args.insert(0, cmd.to_owned());
-        }
-
-        let mut error = WString::new();
-
-        // Redirect to stderr
-        let mut io = IoChain::new();
-        let mut list = RedirectionSpecList::new();
-        list.push(RedirectionSpec::new(
-            STDOUT_FILENO,
-            RedirectionMode::Fd,
-            L!("2").to_owned(),
-        ));
-        io.append_from_specs(&list, L!(""));
-
-        let function_name = L!("fish_command_not_found");
-        if function::exists(function_name, ctx.parser()) {
-            let mut buffer = function_name.to_owned();
-            for arg in &event_args {
-                buffer.push(' ');
-                buffer.push_utfstr(&escape(arg));
-            }
-            let parser = ctx.parser();
-            let prev_statuses = parser.last_statuses();
-
-            let event = Event::generic(function_name.to_owned());
-            let b = parser.push_block(Block::event_block(event));
-            parser.eval(&buffer, &io);
-            parser.pop_block(b);
-            parser.set_last_statuses(prev_statuses);
-        } else {
-            // If we have no handler, just print it as a normal error.
-            error = wgettext!("Unknown command:").to_owned();
-            if !event_args.is_empty() {
-                error.push(' ');
-                error.push_utfstr(&escape(&event_args[0]));
-            }
-        }
-
-        // Here we want to report an error (so it shows a backtrace).
-        // If the handler printed text, that's already shown, so error will be empty.
-        report_error_formatted!(self, ctx, STATUS_CMD_UNKNOWN, &statement.command, error)
-    }
-
     // Utilities.
     // Return the source for a node.
     fn node_source<'b>(&'b self, node: &dyn ast::Node) -> &'b wstr {
@@ -2450,83 +2420,6 @@ impl ExecutionContext {
         )
     }
 
-    // Expand a command which may contain variables, producing an expand command and possibly
-    // arguments. Prints an error message on error.
-    fn expand_command(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        statement: &ast::DecoratedStatement,
-        out_cmd: &mut WString,
-        out_args: &mut Vec<WString>,
-    ) -> EndExecutionReason {
-        // Here we're expanding a command, for example $HOME/bin/stuff or $randomthing. The first
-        // completion becomes the command itself, everything after becomes arguments. Command
-        // substitutions with the `$()` form can produce the command and its arguments.
-        let mut errors = ParseErrorList::new();
-
-        // Get the unexpanded command string. We expect to always get it here.
-        let unexp_cmd = self.node_source(&statement.command);
-        let pos_of_command_token = statement.command.range().unwrap().start();
-
-        // Expand the string to produce completions, and report errors.
-        let expand_err = expand_to_command_and_args(
-            unexp_cmd,
-            ctx,
-            out_cmd,
-            Some(out_args),
-            Some(&mut errors),
-            /*skip_cmdsubs=*/ false,
-            /*skip_wildcards=*/ false,
-        );
-        match expand_err.result {
-            ExpandResultCode::Error | ExpandResultCode::Overflow => {
-                // Issue #5812 - the expansions were done on the command token,
-                // excluding prefixes such as " " or "if ".
-                // This means that the error positions are relative to the beginning
-                // of the token; we need to make them relative to the original source.
-                parse_error_offset_source_start(&mut errors, pos_of_command_token);
-                return self.report_errors(ctx, STATUS_ILLEGAL_CMD, &errors);
-            }
-            ExpandResultCode::WildcardNoMatch => {
-                return self.report_wildcard_error(ctx, statement);
-            }
-            ExpandResultCode::Cancel => {
-                return EndExecutionReason::Cancelled;
-            }
-            ExpandResultCode::Ok => {}
-        }
-
-        // Complain if the resulting expansion was empty, or expanded to an empty string.
-        // For no-exec it's okay, as we can't really perform the expansion.
-        if out_cmd.is_empty() && !no_exec() {
-            return report_error!(
-                self,
-                ctx,
-                STATUS_ILLEGAL_CMD,
-                &statement.command,
-                "The expanded command was empty."
-            );
-        }
-        // Complain if we've expanded to a subcommand keyword like "command" or "if",
-        // because these will call the corresponding *builtin*,
-        // which won't be doing what the user asks for
-        //
-        // (skipping in no-exec because we don't have the actual variable value)
-        if !no_exec()
-            && &unescape_keyword(TokenType::String, unexp_cmd) != out_cmd
-            && parser_keywords_is_subcommand(out_cmd)
-        {
-            return report_error!(
-                self,
-                ctx,
-                STATUS_ILLEGAL_CMD,
-                &statement.command,
-                "The expanded command is a keyword."
-            );
-        }
-        EndExecutionReason::Ok
-    }
-
     /// Indicates whether a job is a simple block (one block, no redirections).
     fn job_is_simple_block(&self, job: &ast::JobPipeline) -> bool {
         // Must be no pipes.
@@ -2551,14 +2444,6 @@ impl ExecutionContext {
         }
     }
 
-    fn resolve_function(cmd: &wstr, parser: &mut Parser) -> Option<ProcessType> {
-        if !valid_func_name(cmd) {
-            return None;
-        }
-        let props = function::get_props_autoload(cmd, parser)?;
-        Some(ProcessType::Function { props: Some(props) })
-    }
-
     fn process_type_for_command(
         &self,
         ctx: &mut OperationContext<'_>,
@@ -2572,7 +2457,7 @@ impl ExecutionContext {
             StatementDecoration::Command => ProcessType::External,
             StatementDecoration::Builtin => ProcessType::Builtin,
             StatementDecoration::None => {
-                if function::exists(cmd, ctx.parser()) {
+                if ctx.parser().functions().get_props(cmd).is_some() {
                     ProcessType::Function { props: None }
                 } else if builtin_exists(cmd) {
                     ProcessType::Builtin
@@ -2581,31 +2466,6 @@ impl ExecutionContext {
                 }
             }
         }
-    }
-
-    fn apply_variable_assignments(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        proc: Option<&mut Process>,
-        variable_assignment_list: &ast::VariableAssignmentList,
-        block: &mut Option<BlockId>,
-    ) -> EndExecutionReason {
-        let assignments = self.owned_variable_assignments(variable_assignment_list);
-        let mut expansion = AssignmentExpansion::new(assignments, ctx.expansion_limit);
-        let reason = match self.step_assignment_expansion(
-            ctx,
-            &mut expansion,
-            proc,
-            None,
-            ExpansionRun::Native,
-        ) {
-            AssignmentExpansionStep::Await(_) => {
-                unreachable!("a native assignment expansion evaluates every substitution source")
-            }
-            AssignmentExpansionStep::Completed(reason) => reason,
-        };
-        *block = expansion.block;
-        reason
     }
 
     /// Return owned references to the assignments of `variable_assignment_list`.
@@ -2619,218 +2479,16 @@ impl ExecutionContext {
             .collect()
     }
 
-    // These create process_t structures from statements.
-    fn populate_job_process(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        job: &mut Job,
-        proc: &mut Process,
-        statement: &ast::Statement,
-        variable_assignments: &ast::VariableAssignmentList,
-    ) -> EndExecutionReason {
-        let mut block = None;
-        let result =
-            self.apply_variable_assignments(ctx, Some(proc), variable_assignments, &mut block);
-        let ctx = &mut **ScopeGuard::new(ctx, |ctx| {
-            if let Some(block) = block {
-                ctx.parser().pop_block(block);
-            }
-        });
-        if result != EndExecutionReason::Ok {
-            return result;
-        }
-
-        match &statement {
-            Statement::Not(not_statement) => {
-                self.populate_not_process(ctx, job, proc, not_statement)
-            }
-            Statement::Block(_) | Statement::Brace(_) | Statement::If(_) | Statement::Switch(_) => {
-                self.populate_block_process(ctx, proc, statement)
-            }
-            Statement::Decorated(decorated_statement) => {
-                self.populate_plain_process(ctx, proc, decorated_statement)
-            }
-        }
-    }
-
-    fn populate_not_process(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        job: &mut Job,
-        proc: &mut Process,
-        not_statement: &ast::NotStatement,
-    ) -> EndExecutionReason {
-        {
-            let mut flags = job.flags_mut();
-            flags.negate = !flags.negate;
-        }
-        self.populate_job_process(
-            ctx,
-            job,
-            proc,
-            &not_statement.contents,
-            &not_statement.variables,
+    /// Return the assignments of a level as an expansion.
+    fn level_assignments(
+        &self,
+        variable_assignment_list: &ast::VariableAssignmentList,
+        limit: usize,
+    ) -> AssignmentExpansion {
+        AssignmentExpansion::new(
+            self.owned_variable_assignments(variable_assignment_list),
+            limit,
         )
-    }
-
-    /// Creates a 'normal' (non-block) process.
-    fn populate_plain_process(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        proc: &mut Process,
-        statement: &ast::DecoratedStatement,
-    ) -> EndExecutionReason {
-        // We may decide that a command should be an implicit cd.
-        let mut use_implicit_cd = false;
-
-        // Get the command and any arguments due to expanding the command.
-        let mut cmd = WString::new();
-        let mut args_from_cmd_expansion = vec![];
-        let ret = self.expand_command(ctx, statement, &mut cmd, &mut args_from_cmd_expansion);
-        if ret != EndExecutionReason::Ok {
-            return ret;
-        }
-
-        // For no-exec, having an empty command is okay. We can't do anything more with it tho.
-        if no_exec() {
-            return EndExecutionReason::Ok;
-        }
-
-        assert!(
-            !cmd.is_empty(),
-            "expand_command should not produce an empty command",
-        );
-
-        // Determine the process type.
-        let mut process_type = self.process_type_for_command(ctx, statement, &cmd);
-        let external_cmd = if matches!(process_type, ProcessType::External | ProcessType::Exec) {
-            let parser = ctx.parser();
-            // Determine the actual command. This may be an implicit cd.
-            let external_cmd = path_try_get_path(&cmd, parser.vars());
-            let has_command = external_cmd.err.is_none();
-
-            let mut path = WString::new();
-            if has_command {
-                path = external_cmd.path;
-            } else {
-                // If the specified command does not exist, and is undecorated, try using an implicit cd.
-                if statement.decoration() == StatementDecoration::None {
-                    // Implicit cd requires an empty argument and redirection list.
-                    if statement.args_or_redirs.is_empty() {
-                        // Ok, no arguments or redirections; check to see if the command is a directory.
-                        use_implicit_cd = path_as_implicit_cd(
-                            &cmd,
-                            &parser.vars().get_pwd_slash(),
-                            parser.vars(),
-                        )
-                        .is_some();
-                    }
-                }
-
-                if !use_implicit_cd {
-                    return self.handle_command_not_found(
-                        ctx,
-                        if external_cmd.path.is_empty() {
-                            &cmd
-                        } else {
-                            &external_cmd.path
-                        },
-                        statement,
-                        std::io::Error::from(external_cmd.err.unwrap()),
-                    );
-                }
-            }
-            path
-        } else {
-            WString::new()
-        };
-
-        // Produce the full argument list and the set of IO redirections.
-        let mut cmd_args = vec![];
-        let mut redirections = RedirectionSpecList::new();
-        if use_implicit_cd {
-            // Implicit cd is simple.
-            cmd_args = vec![L!("cd").to_owned(), L!("--").to_owned(), cmd];
-
-            // If we have defined a wrapper around cd, use it, otherwise use the cd builtin.
-            process_type = if function::exists(L!("cd"), ctx.parser()) {
-                ProcessType::Function { props: None }
-            } else {
-                ProcessType::Builtin
-            };
-        } else {
-            // Not implicit cd.
-            let glob_behavior = if [L!("set"), L!("count"), L!("path")].contains(&&cmd[..]) {
-                WildcardNoMatchBehavior::Allow
-            } else {
-                WildcardNoMatchBehavior::Fail
-            };
-            // Form the list of arguments. The command is the first argument, followed by any arguments
-            // from expanding the command, followed by the argument nodes themselves. E.g. if the
-            // command is '$gco foo' and $gco is git checkout.
-            cmd_args.push(cmd);
-            cmd_args.extend_from_slice(&args_from_cmd_expansion);
-            let arg_nodes = Self::get_argument_nodes_no_redirs(&statement.args_or_redirs);
-            let arg_result =
-                self.expand_arguments_from_nodes(ctx, &arg_nodes, &mut cmd_args, glob_behavior);
-            if arg_result != EndExecutionReason::Ok {
-                return arg_result;
-            }
-
-            // The set of IO redirections that we construct for the process.
-            let reason =
-                self.determine_redirections(ctx, &statement.args_or_redirs, &mut redirections);
-            if reason != EndExecutionReason::Ok {
-                return reason;
-            }
-        }
-
-        // Populate the process.
-        if let ProcessType::Function { props } = &mut process_type {
-            let Some(ProcessType::Function {
-                props: resolved_props,
-            }) = Self::resolve_function(&cmd_args[0], ctx.parser())
-            else {
-                flog!(error, wgettext_fmt!("Unknown function '%s'", &cmd_args[0]));
-                return EndExecutionReason::Error;
-            };
-            *props = resolved_props;
-        }
-        proc.typ = process_type;
-        proc.set_argv(cmd_args);
-        proc.set_redirection_specs(redirections);
-        proc.actual_cmd = external_cmd;
-        EndExecutionReason::Ok
-    }
-
-    fn populate_block_process(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        proc: &mut Process,
-        statement: &ast::Statement,
-    ) -> EndExecutionReason {
-        // We handle block statements by creating ProcessType::block_node, that will bounce back to
-        // us when it's time to execute them.
-        // Get the argument or redirections list.
-        // TODO: args_or_redirs should be available without resolving the statement type.
-        let args_or_redirs = match statement {
-            Statement::Block(block_statement) => &block_statement.args_or_redirs,
-            Statement::Brace(brace_statement) => &brace_statement.args_or_redirs,
-            Statement::If(if_statement) => &if_statement.args_or_redirs,
-            Statement::Switch(switch_statement) => &switch_statement.args_or_redirs,
-            _ => panic!("Unexpected block node type"),
-        };
-
-        let mut redirections = RedirectionSpecList::new();
-        let reason = self.determine_redirections(ctx, args_or_redirs, &mut redirections);
-        if reason == EndExecutionReason::Ok {
-            proc.typ = ProcessType::BlockNode(
-                // SAFETY: `statement` must be a descendant of the `eval_node()`'s node, which is owned by our parsed source.
-                unsafe { NodeRef::new(Arc::clone(self.pstree()), statement) },
-            );
-            proc.set_redirection_specs(redirections);
-        }
-        reason
     }
 
     // Define a function.
@@ -2887,138 +2545,11 @@ impl ExecutionContext {
         result
     }
 
-    fn expand_arguments_from_nodes(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        argument_nodes: &AstArgsList<'_>,
-        out_arguments: &mut Vec<WString>,
-        glob_behavior: WildcardNoMatchBehavior,
-    ) -> EndExecutionReason {
-        // Get all argument nodes underneath the statement. We guess we'll have that many arguments (but
-        // may have more or fewer, if there are wildcards involved).
-        out_arguments.reserve(argument_nodes.len());
-        let nodes = self.owned_argument_nodes(argument_nodes);
-        let mut expansion = ArgumentExpansion::new(nodes, glob_behavior, ctx.expansion_limit);
-        match self.step_argument_expansion(ctx, &mut expansion, None, ExpansionRun::Native) {
-            ArgumentExpansionStep::Await(_) => {
-                unreachable!("a native argument expansion evaluates every substitution source")
-            }
-            ArgumentExpansionStep::Completed(reason) => {
-                if reason == EndExecutionReason::Ok {
-                    let words = expansion.take_words();
-                    out_arguments.extend(words);
-                }
-                reason
-            }
-        }
-    }
-
-    // Determines the list of redirections for a node.
-    fn determine_redirections(
-        &self,
-        ctx: &mut OperationContext<'_>,
-        list: &ast::ArgumentOrRedirectionList,
-        out_redirections: &mut RedirectionSpecList,
-    ) -> EndExecutionReason {
-        // Get all redirection nodes underneath the statement.
-        for arg_or_redir in list {
-            if !arg_or_redir.is_redirection() {
-                continue;
-            }
-            let redir_node = arg_or_redir.redirection();
-
-            let oper = match PipeOrRedir::try_from(self.node_source(&redir_node.oper)) {
-                Ok(oper) if oper.is_valid() => oper,
-                _ => {
-                    // TODO: figure out if this can ever happen. If so, improve this error message.
-                    return report_error!(
-                        self,
-                        ctx,
-                        STATUS_INVALID_ARGS,
-                        redir_node,
-                        "Invalid redirection: %s",
-                        self.node_source(redir_node)
-                    );
-                }
-            };
-
-            // PCA: I can't justify this skip_variables flag. It was like this when I got here.
-            let mut target = self.node_source_owned(&redir_node.target);
-            let target_expanded = expand_one(
-                &mut target,
-                if no_exec() {
-                    ExpandFlags {
-                        skip_variables: true,
-                        ..Default::default()
-                    }
-                } else {
-                    ExpandFlags::default()
-                },
-                ctx,
-                None,
-            );
-
-            if !target_expanded || target.is_empty() {
-                // TODO: Improve this error message.
-                let error_ret = report_error!(
-                    self,
-                    ctx,
-                    STATUS_INVALID_ARGS,
-                    redir_node,
-                    "Invalid redirection target: %s",
-                    target
-                );
-                if oper.mode == RedirectionMode::Input && {
-                    let redir_unexpanded = self.node_source(redir_node);
-                    redir_unexpanded.starts_with(L!("<("))
-                        && match locate_cmdsubst_range(&redir_unexpanded[1..], &mut 0, false, None)
-                        {
-                            Ok(Some(cmdsub)) => cmdsub.opening_paren_offset() == 0,
-                            _ => false,
-                        }
-                } {
-                    eprintf!(
-                        "If you wish to use process substitution, consider the psub command, see: `help %s`\n",
-                        help_section!("cmds/psub")
-                    );
-                }
-                return error_ret;
-            }
-
-            // Make a redirection spec from the redirect token.
-            assert!(oper.is_valid(), "expected to have a valid redirection");
-            let spec = RedirectionSpec::new(oper.fd, oper.mode, target);
-
-            // Validate this spec.
-            if spec.mode == RedirectionMode::Fd
-                && !spec.is_close()
-                && spec.get_target_as_fd().is_none()
-            {
-                return report_error!(
-                    self,
-                    ctx,
-                    STATUS_INVALID_ARGS,
-                    redir_node,
-                    "Requested redirection to '%s', which is not a valid file descriptor",
-                    &spec.target
-                );
-            }
-            out_redirections.push(spec);
-
-            if oper.stderr_merge {
-                // This was a redirect like &> which also modifies stderr.
-                // Also redirect stderr to stdout.
-                out_redirections.push(get_stderr_merge());
-            }
-        }
-        EndExecutionReason::Ok
-    }
-
     fn run_job_leaf(
         &mut self,
         ctx: &mut OperationContext<'_>,
         job_node: &ast::JobPipeline,
-        associated_block: Option<BlockId>,
+        _associated_block: Option<BlockId>,
         background_next_job: bool,
     ) -> JobStep {
         if let Some(ret) = self.check_end_execution(ctx) {
@@ -3030,44 +2561,18 @@ impl ExecutionContext {
             return JobStep::Completed(EndExecutionReason::Ok);
         }
 
-        // Increment the eval_level for the duration of this command.
-        let _saved_eval_level = ctx.parser().push_scope(|s| s.eval_level += 1);
-
-        // Save the executing node.
-        // SAFETY: `job_node` must be a descendant of the `eval_node()`'s node, which is owned by our parsed source.
-        let executing_node = unsafe { NodeRef::new(Arc::clone(self.pstree()), job_node) };
-        let _saved_node = ctx
-            .parser()
-            .current_node()
-            .scoped_replace(Some(executing_node));
-
-        // Profiling support.
-        let profile_item = {
-            let profile_item_id = ctx.parser().create_profile_item();
-            profile_item_id.map(|item_id| ProfileItemFinish {
-                item_id,
-                start_time: ProfileItem::now(),
-                level: ctx.parser().scope().eval_level,
-                skipped: false,
-                command: WString::new(),
-            })
-        };
-
         let job_is_background = job_node.bg.is_some() || background_next_job;
-        let _timer = {
-            let wants_timing = job_node_wants_timing(job_node);
-            // It's an error to have 'time' in a background job.
-            if wants_timing && job_is_background {
-                return JobStep::Completed(report_error!(
-                    self,
-                    ctx,
-                    STATUS_INVALID_ARGS,
-                    job_node,
-                    ERROR_TIME_BACKGROUND
-                ));
-            }
-            wants_timing.then(push_timer)
-        };
+        let wants_timing = job_node_wants_timing(job_node);
+        // It's an error to have 'time' in a background job.
+        if wants_timing && job_is_background {
+            return JobStep::Completed(report_error!(
+                self,
+                ctx,
+                STATUS_INVALID_ARGS,
+                job_node,
+                ERROR_TIME_BACKGROUND
+            ));
+        }
 
         let mut props = JobProperties {
             initial_background: job_is_background,
@@ -3084,51 +2589,1125 @@ impl ExecutionContext {
         let mut job = Job::new(props, self.node_source_owned(job_node));
         job.set_parsed_source(self.pstree().clone());
 
+        // Increment the eval_level for the duration of this command.
+        let scope_before = ctx.parser().scope();
+        let mut scope = scope_before;
+        scope.eval_level += 1;
+        ctx.parser().set_scope(scope);
+        // Save the executing node.
+        // SAFETY: `job_node` must be a descendant of the `eval_node()`'s node, which is owned by our parsed source.
+        let executing_node = unsafe { NodeRef::new(Arc::clone(self.pstree()), job_node) };
+        let node_before = ctx.parser().current_node().replace(Some(executing_node));
+
+        // Profiling support.
+        let profile_item = ctx
+            .parser()
+            .create_profile_item()
+            .map(|item_id| ProfileItemFinish {
+                item_id,
+                start_time: ProfileItem::now(),
+                level: ctx.parser().scope().eval_level,
+                skipped: false,
+                command: WString::new(),
+            });
+        let timer = wants_timing.then(push_timer);
+
         // We are about to populate a job. One possible argument to the job is a command substitution
         // which may be interested in the job that's populating it, via '--on-job-exit caller'. Record
         // the job ID here.
-        let _caller_id = ctx
-            .parser()
-            .push_scope(move |s| s.caller_id = job.internal_job_id);
+        let mut scope = ctx.parser().scope();
+        scope.caller_id = job.internal_job_id;
+        ctx.parser().set_scope(scope);
 
+        // We are going to construct Process structures for every statement in the job.
+        // Create processes. Each one may fail.
+        let mut frame = PopulateFrame {
+            job,
+            node: unsafe { NodeRef::new(Arc::clone(self.pstree()), job_node) },
+            parsed_source: self.pstree().clone(),
+            processes: vec![Process::new()],
+            stage_index: 0,
+            levels: Vec::new(),
+            phase: PopulatePhase::Assignments,
+            cmd: WString::new(),
+            args_from_cmd_expansion: Vec::new(),
+            cmd_args: Vec::new(),
+            redirections: RedirectionSpecList::new(),
+            process_type: ProcessType::External,
+            actual_cmd: WString::new(),
+            use_implicit_cd: false,
+            command_expansion: None,
+            argument_expansion: None,
+            redirection_index: 0,
+            redirection_expansion: None,
+            redirection_node: None,
+            not_found: None,
+            function: None,
+            function_probed: false,
+            awaiting_job: false,
+            profile_item,
+            timer,
+            scope_before,
+            node_before,
+            background: job_is_background,
+            block_io: self.block_io.clone(),
+        };
+        let assignments = self.level_assignments(&job_node.variables, ctx.expansion_limit);
+        frame.levels.push(PopulateLevel {
+            statement: self.owned_node(&job_node.statement),
+            assignments,
+            block: None,
+        });
         // Populate the job. This may fail for reasons like command_not_found. If this fails, an error
         // will have been printed.
-        let pop_result = self.populate_job_from_job_node(ctx, &mut job, job_node, associated_block);
-        drop(_caller_id);
+        JobStep::Frame(Box::new(Frame::Populate(Box::new(frame))))
+    }
 
-        // Clean up the job on failure or cancellation.
-        if pop_result == EndExecutionReason::Ok {
-            self.setup_group(ctx, &mut job);
-            assert!(job.group.is_some(), "Should have a group");
+    /// Advance a population frame by one step.
+    fn step_populate_frame(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut PopulateFrame,
+        child_result: Option<EndExecutionReason>,
+    ) -> FrameAction {
+        if frame.awaiting_job {
+            // Return what happened.
+            return FrameAction::Done(child_result.unwrap_or(EndExecutionReason::Ok));
         }
+        let mut child_result = child_result;
+        loop {
+            match frame.phase {
+                PopulatePhase::Assignments => {
+                    let step = {
+                        let PopulateFrame {
+                            levels,
+                            processes,
+                            stage_index,
+                            ..
+                        } = &mut *frame;
+                        let level = levels.last_mut().expect("a population level");
+                        self.step_assignment_expansion(
+                            ctx,
+                            &mut level.assignments,
+                            Some(&mut processes[*stage_index]),
+                            child_result.take(),
+                        )
+                    };
+                    match step {
+                        AssignmentExpansionStep::Await(child) => return FrameAction::Push(child),
+                        AssignmentExpansionStep::Completed(reason) => {
+                            let level = frame.levels.last_mut().expect("a population level");
+                            level.block = level.assignments.block;
+                            if reason != EndExecutionReason::Ok {
+                                return self.finish_populate_frame(ctx, frame, reason);
+                            }
+                            let statement = level.statement.clone();
+                            if let Statement::Not(not_statement) = &*statement {
+                                {
+                                    let mut flags = frame.job.flags_mut();
+                                    flags.negate = !flags.negate;
+                                }
+                                let assignments = self.level_assignments(
+                                    &not_statement.variables,
+                                    ctx.expansion_limit,
+                                );
+                                frame.levels.push(PopulateLevel {
+                                    statement: self.owned_node(&not_statement.contents),
+                                    assignments,
+                                    block: None,
+                                });
+                                frame.phase = PopulatePhase::Assignments;
+                                continue;
+                            }
+                            frame.phase = if Self::statement_is_block(&statement) {
+                                PopulatePhase::Redirections
+                            } else {
+                                PopulatePhase::Command
+                            };
+                            continue;
+                        }
+                    }
+                }
+                PopulatePhase::Command => {
+                    let statement = frame
+                        .levels
+                        .last()
+                        .expect("a population level")
+                        .statement
+                        .clone();
+                    let Statement::Decorated(decorated) = &*statement else {
+                        unreachable!("a command-word expansion belongs to a decorated statement")
+                    };
+                    // Get the command and any arguments due to expanding the command.
+                    // Here we're expanding a command, for example $HOME/bin/stuff or $randomthing. The first
+                    // completion becomes the command itself, everything after becomes arguments. Command
+                    // substitutions with the `$()` form can produce the command and its arguments.
+                    if frame.command_expansion.is_none() {
+                        // Get the unexpanded command string. We expect to always get it here.
+                        let source = self.node_source_owned(&decorated.command);
+                        // Expand the string to produce completions, and report errors.
+                        frame.command_expansion = Some(Expansion::new(
+                            source,
+                            ExpandFlags {
+                                cmdsubst: expand::CmdsubstMode::DollarOnly {
+                                    skip_expansion: false,
+                                },
+                                ..Default::default()
+                            },
+                            CompletionReceiver::new(ctx.expansion_limit),
+                        ));
+                    }
+                    let step = {
+                        let expansion = frame
+                            .command_expansion
+                            .as_mut()
+                            .expect("the command-word expansion is recorded");
+                        self.step_string_expansion(ctx, expansion, child_result.take())
+                    };
+                    if let StringExpansionStep::Await(child) = step {
+                        return FrameAction::Push(child);
+                    }
+                    let mut expansion = frame
+                        .command_expansion
+                        .take()
+                        .expect("the command-word expansion is recorded");
+                    let result = expansion.result();
+                    let mut errors = expansion.take_errors();
+                    // Issue #5812 - the expansions were done on the command token,
+                    // excluding prefixes such as " " or "if ".
+                    // This means that the error positions are relative to the beginning
+                    // of the token; we need to make them relative to the original source.
+                    let pos_of_command_token = decorated.command.range().unwrap().start();
+                    parse_error_offset_source_start(&mut errors, pos_of_command_token);
+                    match result.result {
+                        ExpandResultCode::Error | ExpandResultCode::Overflow => {
+                            let reason = self.report_errors(ctx, STATUS_ILLEGAL_CMD, &errors);
+                            return self.finish_populate_frame(ctx, frame, reason);
+                        }
+                        ExpandResultCode::WildcardNoMatch => {
+                            let reason = self.report_wildcard_error(ctx, decorated);
+                            return self.finish_populate_frame(ctx, frame, reason);
+                        }
+                        ExpandResultCode::Cancel => {
+                            return self.finish_populate_frame(
+                                ctx,
+                                frame,
+                                EndExecutionReason::Cancelled,
+                            );
+                        }
+                        ExpandResultCode::Ok => {}
+                    }
+                    let (cmd, args) = expand::command_and_args(expansion.take_output());
+                    frame.cmd = cmd;
+                    frame.args_from_cmd_expansion = args;
+                    // For no-exec, having an empty command is okay. We can't do anything more with it tho.
+                    if no_exec() {
+                        frame.phase = PopulatePhase::Populated;
+                        continue;
+                    }
+
+                    // Complain if the resulting expansion was empty, or expanded to an empty string.
+                    // For no-exec it's okay, as we can't really perform the expansion.
+                    if frame.cmd.is_empty() && !no_exec() {
+                        let reason = report_error!(
+                            self,
+                            ctx,
+                            STATUS_ILLEGAL_CMD,
+                            &decorated.command,
+                            "The expanded command was empty."
+                        );
+                        return self.finish_populate_frame(ctx, frame, reason);
+                    }
+                    assert!(
+                        !frame.cmd.is_empty(),
+                        "expand_command should not produce an empty command",
+                    );
+                    // Complain if we've expanded to a subcommand keyword like "command" or "if",
+                    // because these will call the corresponding *builtin*,
+                    // which won't be doing what the user asks for
+                    //
+                    // (skipping in no-exec because we don't have the actual variable value)
+                    if !no_exec()
+                        && unescape_keyword(TokenType::String, self.node_source(&decorated.command))
+                            != frame.cmd
+                        && parser_keywords_is_subcommand(&frame.cmd)
+                    {
+                        let reason = report_error!(
+                            self,
+                            ctx,
+                            STATUS_ILLEGAL_CMD,
+                            &decorated.command,
+                            "The expanded command is a keyword."
+                        );
+                        return self.finish_populate_frame(ctx, frame, reason);
+                    }
+                    frame.phase = PopulatePhase::Resolve;
+                    continue;
+                }
+                PopulatePhase::Resolve => {
+                    let statement = frame
+                        .levels
+                        .last()
+                        .expect("a population level")
+                        .statement
+                        .clone();
+                    let Statement::Decorated(decorated) = &*statement else {
+                        unreachable!("a command resolution belongs to a decorated statement")
+                    };
+                    if !frame.function_probed {
+                        frame.function_probed = true;
+                        if decorated.decoration() == StatementDecoration::None
+                            && ctx.parser().functions().get_props(&frame.cmd).is_none()
+                            && let Some(autoload) =
+                                function::prepare_autoload(&frame.cmd, ctx.parser())
+                            && let Some(action) = self.push_autoload_eval(ctx, autoload)
+                        {
+                            return action;
+                        }
+                    }
+                    let _ = child_result.take();
+                    // Determine the process type.
+                    let process_type = self.process_type_for_command(ctx, decorated, &frame.cmd);
+                    frame.process_type = process_type;
+                    // We may decide that a command should be an implicit cd.
+                    if matches!(
+                        frame.process_type,
+                        ProcessType::External | ProcessType::Exec
+                    ) {
+                        match self.resolve_external_command(ctx, decorated, &frame.cmd) {
+                            CommandResolution::Found {
+                                actual_cmd,
+                                use_implicit_cd,
+                            } => {
+                                frame.actual_cmd = actual_cmd;
+                                frame.use_implicit_cd = use_implicit_cd;
+                            }
+                            CommandResolution::NotFound {
+                                path,
+                                kind,
+                                not_a_directory,
+                            } => {
+                                // We couldn't find the specified command. This is a non-fatal error. We want to set the exit
+                                // status to 127, which is the standard number used by other shells like bash and zsh.
+                                if kind != ErrorKind::NotFound {
+                                    // TODO: We currently handle all errors here the same,
+                                    // but this mainly applies to EACCES. We could also feasibly get:
+                                    // ELOOP
+                                    // ENAMETOOLONG
+                                    let reason = if not_a_directory {
+                                        // If the original command did not include a "/", assume we found it via $PATH.
+                                        let src = self.node_source(&decorated.command);
+                                        if !src.contains('/') {
+                                            report_error!(
+                                                self,
+                                                ctx,
+                                                STATUS_NOT_EXECUTABLE,
+                                                &decorated.command,
+                                                "Unknown command. A component of '%s' is not a directory. Check your $PATH.",
+                                                path
+                                            )
+                                        } else {
+                                            report_error!(
+                                                self,
+                                                ctx,
+                                                STATUS_NOT_EXECUTABLE,
+                                                &decorated.command,
+                                                "Unknown command. A component of '%s' is not a directory.",
+                                                path
+                                            )
+                                        }
+                                    } else {
+                                        report_error!(
+                                            self,
+                                            ctx,
+                                            STATUS_NOT_EXECUTABLE,
+                                            &decorated.command,
+                                            "Unknown command. '%s' exists but is not an executable file.",
+                                            path
+                                        )
+                                    };
+                                    return self.finish_populate_frame(ctx, frame, reason);
+                                }
+                                frame.not_found = Some(NotFoundState {
+                                    command: path,
+                                    event_args: Vec::new(),
+                                    step: NotFoundStep::Arguments,
+                                    autoloaded: false,
+                                    handler_ran: false,
+                                });
+                                frame.argument_expansion = None;
+                                frame.phase = PopulatePhase::NotFound;
+                                continue;
+                            }
+                        }
+                    }
+                    // Produce the full argument list.
+                    if frame.use_implicit_cd {
+                        // Implicit cd is simple.
+                        frame.cmd_args = vec![
+                            L!("cd").to_owned(),
+                            L!("--").to_owned(),
+                            std::mem::take(&mut frame.cmd),
+                        ];
+                        frame.function = Some(FunctionResolution {
+                            name: L!("cd").to_owned(),
+                            implicit_cd: true,
+                            autoloaded: false,
+                        });
+                        frame.phase = PopulatePhase::FunctionProps;
+                        continue;
+                    }
+                    // Not implicit cd.
+                    let glob_behavior =
+                        if [L!("set"), L!("count"), L!("path")].contains(&&frame.cmd[..]) {
+                            WildcardNoMatchBehavior::Allow
+                        } else {
+                            WildcardNoMatchBehavior::Fail
+                        };
+                    // Form the list of arguments. The command is the first argument, followed by any arguments
+                    // from expanding the command, followed by the argument nodes themselves. E.g. if the
+                    // command is '$gco foo' and $gco is git checkout.
+                    frame.cmd_args = vec![std::mem::take(&mut frame.cmd)];
+                    frame
+                        .cmd_args
+                        .append(&mut std::mem::take(&mut frame.args_from_cmd_expansion));
+                    // Get all argument nodes underneath the statement; the words they produce may be
+                    // more or fewer, if there are wildcards involved.
+                    let argument_nodes = self.owned_argument_nodes(
+                        &Self::get_argument_nodes_no_redirs(&decorated.args_or_redirs),
+                    );
+                    frame.argument_expansion = Some(ArgumentExpansion::new(
+                        argument_nodes,
+                        glob_behavior,
+                        ctx.expansion_limit,
+                    ));
+                    frame.phase = PopulatePhase::Arguments;
+                    continue;
+                }
+                PopulatePhase::NotFound => {
+                    let step = frame
+                        .not_found
+                        .as_ref()
+                        .expect("the not-found effect is recorded")
+                        .step;
+                    match step {
+                        NotFoundStep::Arguments => {
+                            if frame.argument_expansion.is_none() {
+                                let statement = frame
+                                    .levels
+                                    .last()
+                                    .expect("a population level")
+                                    .statement
+                                    .clone();
+                                let Statement::Decorated(decorated) = &*statement else {
+                                    unreachable!(
+                                        "a command-not-found effect belongs to a decorated statement"
+                                    )
+                                };
+                                // Get all argument nodes underneath the statement; the words they
+                                // produce may be more or fewer, if there are wildcards involved.
+                                let argument_nodes = self.owned_argument_nodes(
+                                    &Self::get_argument_nodes_no_redirs(&decorated.args_or_redirs),
+                                );
+                                frame.argument_expansion = Some(ArgumentExpansion::new(
+                                    argument_nodes,
+                                    WildcardNoMatchBehavior::Fail,
+                                    ctx.expansion_limit,
+                                ));
+                            }
+                            let step = {
+                                let expansion = frame
+                                    .argument_expansion
+                                    .as_mut()
+                                    .expect("the handler argument expansion is recorded");
+                                self.step_argument_expansion(ctx, expansion, child_result.take())
+                            };
+                            match step {
+                                ArgumentExpansionStep::Await(child) => {
+                                    return FrameAction::Push(child);
+                                }
+                                ArgumentExpansionStep::Completed(reason) => {
+                                    let mut expansion = frame
+                                        .argument_expansion
+                                        .take()
+                                        .expect("the handler argument expansion is recorded");
+                                    if reason != EndExecutionReason::Ok {
+                                        return self.finish_populate_frame(ctx, frame, reason);
+                                    }
+                                    let mut event_args = expansion.take_words();
+                                    let state = frame
+                                        .not_found
+                                        .as_mut()
+                                        .expect("the not-found effect is recorded");
+                                    event_args.insert(0, state.command.clone());
+                                    state.event_args = event_args;
+                                    state.step = NotFoundStep::Autoload;
+                                    continue;
+                                }
+                            }
+                        }
+                        NotFoundStep::Autoload => {
+                            let _ = child_result.take();
+                            // Handle unrecognized commands with standard command not found handler that can make better
+                            // error messages.
+                            let function_name = L!("fish_command_not_found");
+                            let handler = ctx.parser().functions().get_props(function_name);
+                            let found = if handler.is_some() {
+                                true
+                            } else {
+                                let state = frame
+                                    .not_found
+                                    .as_mut()
+                                    .expect("the not-found effect is recorded");
+                                if !state.autoloaded {
+                                    state.autoloaded = true;
+                                    if let Some(autoload) =
+                                        function::prepare_autoload(function_name, ctx.parser())
+                                        && let Some(action) = self.push_autoload_eval(ctx, autoload)
+                                    {
+                                        return action;
+                                    }
+                                }
+                                ctx.parser().functions().get_props(function_name).is_some()
+                            };
+                            let state = frame
+                                .not_found
+                                .as_mut()
+                                .expect("the not-found effect is recorded");
+                            state.step = NotFoundStep::Handler;
+                            if !found {
+                                state.handler_ran = false;
+                                continue;
+                            }
+                            let mut buffer = function_name.to_owned();
+                            for arg in &state.event_args {
+                                buffer.push(' ');
+                                buffer.push_utfstr(&escape(arg));
+                            }
+                            state.handler_ran = true;
+                            match ctx.parser().parse_eval_source(&buffer) {
+                                Some(parsed) => {
+                                    let statuses = ctx.parser().last_statuses();
+                                    return FrameAction::Push(Box::new(Frame::Eval(EvalFrame {
+                                        jobs: parsed.top_job_list(),
+                                        kind: EvalKind::NotFound {
+                                            event: Event::generic(function_name.to_owned()),
+                                            io_before: None,
+                                            statuses,
+                                        },
+                                        block_id: None,
+                                    })));
+                                }
+                                None => {
+                                    state.handler_ran = false;
+                                    continue;
+                                }
+                            }
+                        }
+                        NotFoundStep::Handler => {
+                            let state = frame
+                                .not_found
+                                .take()
+                                .expect("the not-found effect is recorded");
+                            let statement = frame
+                                .levels
+                                .last()
+                                .expect("a population level")
+                                .statement
+                                .clone();
+                            let Statement::Decorated(decorated) = &*statement else {
+                                unreachable!(
+                                    "a command-not-found effect belongs to a decorated statement"
+                                )
+                            };
+                            let error = if state.handler_ran {
+                                WString::new()
+                            } else {
+                                // If we have no handler, just print it as a normal error.
+                                let mut error = wgettext!("Unknown command:").to_owned();
+                                if let Some(arg) = state.event_args.first() {
+                                    error.push(' ');
+                                    error.push_utfstr(&escape(arg));
+                                }
+                                error
+                            };
+                            // Here we want to report an error (so it shows a backtrace).
+                            // If the handler printed text, that's already shown, so error will be empty.
+                            let reason = report_error_formatted!(
+                                self,
+                                ctx,
+                                STATUS_CMD_UNKNOWN,
+                                &decorated.command,
+                                error
+                            );
+                            return self.finish_populate_frame(ctx, frame, reason);
+                        }
+                    }
+                }
+                PopulatePhase::Arguments => {
+                    let step = {
+                        let expansion = frame
+                            .argument_expansion
+                            .as_mut()
+                            .expect("the argument expansion is recorded");
+                        self.step_argument_expansion(ctx, expansion, child_result.take())
+                    };
+                    match step {
+                        ArgumentExpansionStep::Await(child) => return FrameAction::Push(child),
+                        ArgumentExpansionStep::Completed(reason) => {
+                            let mut expansion = frame
+                                .argument_expansion
+                                .take()
+                                .expect("the argument expansion is recorded");
+                            if reason != EndExecutionReason::Ok {
+                                return self.finish_populate_frame(ctx, frame, reason);
+                            }
+                            let words = expansion.take_words();
+                            frame.cmd_args.extend(words);
+                            frame.phase = PopulatePhase::Redirections;
+                            continue;
+                        }
+                    }
+                }
+                PopulatePhase::Redirections => {
+                    // The set of IO redirections that we construct for the process.
+                    if frame.redirection_expansion.is_none() {
+                        let statement = frame
+                            .levels
+                            .last()
+                            .expect("a population level")
+                            .statement
+                            .clone();
+                        let Some(list) = Self::statement_args_or_redirs(&statement) else {
+                            frame.phase = PopulatePhase::Populated;
+                            continue;
+                        };
+                        // Get all redirection nodes underneath the statement.
+                        let mut next = None;
+                        while frame.redirection_index < list.len() {
+                            let item = &list[frame.redirection_index];
+                            frame.redirection_index += 1;
+                            if item.is_redirection() {
+                                next = Some(self.owned_node(item.redirection()));
+                                break;
+                            }
+                        }
+                        let Some(node) = next else {
+                            frame.phase = if matches!(
+                                &frame.process_type,
+                                ProcessType::Function { props: None }
+                            ) {
+                                frame.function = Some(FunctionResolution {
+                                    name: frame.cmd_args.first().cloned().unwrap_or_default(),
+                                    implicit_cd: false,
+                                    autoloaded: false,
+                                });
+                                PopulatePhase::FunctionProps
+                            } else {
+                                PopulatePhase::Populated
+                            };
+                            continue;
+                        };
+                        let redir_node: &ast::Redirection = &node;
+                        let oper = match PipeOrRedir::try_from(self.node_source(&redir_node.oper)) {
+                            Ok(oper) if oper.is_valid() => oper,
+                            _ => {
+                                // TODO: figure out if this can ever happen. If so, improve this error message.
+                                let reason = report_error!(
+                                    self,
+                                    ctx,
+                                    STATUS_INVALID_ARGS,
+                                    redir_node,
+                                    "Invalid redirection: %s",
+                                    self.node_source(redir_node)
+                                );
+                                return self.finish_populate_frame(ctx, frame, reason);
+                            }
+                        };
+                        let _ = oper;
+                        // PCA: I can't justify this skip_variables flag. It was like this when I got here.
+                        let source = self.node_source_owned(&redir_node.target);
+                        let flags = if no_exec() {
+                            ExpandFlags {
+                                skip_variables: true,
+                                ..Default::default()
+                            }
+                        } else {
+                            ExpandFlags::default()
+                        };
+                        frame.redirection_node = Some(node);
+                        frame.redirection_expansion = Some(Expansion::new(
+                            source,
+                            flags,
+                            CompletionReceiver::new(ctx.expansion_limit),
+                        ));
+                    }
+                    let step = {
+                        let expansion = frame
+                            .redirection_expansion
+                            .as_mut()
+                            .expect("the redirection target expansion is recorded");
+                        self.step_string_expansion(ctx, expansion, child_result.take())
+                    };
+                    if let StringExpansionStep::Await(child) = step {
+                        return FrameAction::Push(child);
+                    }
+                    let mut expansion = frame
+                        .redirection_expansion
+                        .take()
+                        .expect("the redirection target expansion is recorded");
+                    let node = frame
+                        .redirection_node
+                        .take()
+                        .expect("the redirection item is recorded");
+                    let target = if expansion.result() == ExpandResultCode::Ok {
+                        let mut completions = expansion.take_output();
+                        if completions.len() == 1 {
+                            completions.remove(0).completion
+                        } else {
+                            WString::new()
+                        }
+                    } else {
+                        WString::new()
+                    };
+                    let redir_node: &ast::Redirection = &node;
+                    match self.redirection_specs(ctx, redir_node, target) {
+                        Ok(specs) => frame.redirections.extend(specs),
+                        Err(reason) => return self.finish_populate_frame(ctx, frame, reason),
+                    }
+                    continue;
+                }
+                PopulatePhase::FunctionProps => {
+                    let _ = child_result.take();
+                    let resolution = frame
+                        .function
+                        .as_ref()
+                        .expect("the function resolution is recorded");
+                    if let Some(props) = ctx.parser().functions().get_props(&resolution.name) {
+                        frame.process_type = ProcessType::Function { props: Some(props) };
+                        frame.function = None;
+                        frame.phase = PopulatePhase::Populated;
+                        continue;
+                    }
+                    if !resolution.autoloaded {
+                        let name = resolution.name.clone();
+                        frame
+                            .function
+                            .as_mut()
+                            .expect("the function resolution is recorded")
+                            .autoloaded = true;
+                        if let Some(autoload) = function::prepare_autoload(&name, ctx.parser())
+                            && let Some(action) = self.push_autoload_eval(ctx, autoload)
+                        {
+                            return action;
+                        }
+                    }
+                    let resolution = frame
+                        .function
+                        .take()
+                        .expect("the function resolution is recorded");
+                    if resolution.implicit_cd {
+                        // If we have defined a wrapper around cd, use it, otherwise use the cd builtin.
+                        frame.process_type = ProcessType::Builtin;
+                        frame.phase = PopulatePhase::Populated;
+                        continue;
+                    }
+                    let reason = self.report_unknown_function(ctx, &resolution.name);
+                    return self.finish_populate_frame(ctx, frame, reason);
+                }
+                PopulatePhase::Populated => {
+                    let statement = frame
+                        .levels
+                        .last()
+                        .expect("a population level")
+                        .statement
+                        .clone();
+                    let index = frame.stage_index;
+                    // Populate the process.
+                    {
+                        let is_block = Self::statement_is_block(&statement);
+                        let proc = &mut frame.processes[index];
+                        if is_block {
+                            // We handle block statements by creating ProcessType::block_node, that will bounce back to
+                            // us when it's time to execute them.
+                            proc.typ = ProcessType::BlockNode(statement.clone());
+                            proc.set_redirection_specs(std::mem::take(&mut frame.redirections));
+                        } else {
+                            proc.typ =
+                                std::mem::replace(&mut frame.process_type, ProcessType::External);
+                            proc.set_argv(std::mem::take(&mut frame.cmd_args));
+                            proc.set_redirection_specs(std::mem::take(&mut frame.redirections));
+                            proc.actual_cmd = std::mem::take(&mut frame.actual_cmd);
+                        }
+                    }
+                    self.end_population_levels(ctx, frame);
+                    let stage_count = 1 + frame.node.continuation.len();
+                    if index + 1 < stage_count {
+                        // Handle the pipe, whose fd may not be the obvious stdout.
+                        let jc = &frame.node.continuation[index];
+                        let parsed_pipe = PipeOrRedir::try_from(self.node_source(&jc.pipe))
+                            .expect("Failed to parse valid pipe");
+                        if !parsed_pipe.is_valid() {
+                            let reason = report_error!(
+                                self,
+                                ctx,
+                                STATUS_INVALID_ARGS,
+                                &jc.pipe,
+                                ILLEGAL_FD_ERR_MSG,
+                                self.node_source(&jc.pipe)
+                            );
+                            return self.finish_populate_frame(ctx, frame, reason);
+                        }
+                        // Construct Processes for job continuations (pipelines).
+                        {
+                            let proc = frame.processes.last_mut().expect("a process");
+                            proc.pipe_write_fd = parsed_pipe.fd;
+                            if parsed_pipe.stderr_merge {
+                                // This was a pipe like &| which redirects both stdout and stderr.
+                                // Also redirect stderr to stdout.
+                                proc.redirection_specs_mut().push(get_stderr_merge());
+                            }
+                        }
+                        // Store the new process (and maybe with an error).
+                        frame.processes.push(Process::new());
+                        frame.stage_index += 1;
+                        let statement = self.owned_node(&jc.statement);
+                        let assignments =
+                            self.level_assignments(&jc.variables, ctx.expansion_limit);
+                        frame.cmd.clear();
+                        frame.args_from_cmd_expansion.clear();
+                        frame.cmd_args.clear();
+                        frame.redirections.clear();
+                        frame.process_type = ProcessType::External;
+                        frame.actual_cmd.clear();
+                        frame.use_implicit_cd = false;
+                        frame.command_expansion = None;
+                        frame.argument_expansion = None;
+                        frame.redirection_index = 0;
+                        frame.redirection_expansion = None;
+                        frame.redirection_node = None;
+                        frame.not_found = None;
+                        frame.function = None;
+                        frame.function_probed = false;
+                        frame.levels.push(PopulateLevel {
+                            statement,
+                            assignments,
+                            block: None,
+                        });
+                        frame.phase = PopulatePhase::Assignments;
+                        continue;
+                    }
+                    return self.launch_populated_job(ctx, frame);
+                }
+            }
+        }
+    }
+
+    /// Return whether `statement` is a block-family statement.
+    fn statement_is_block(statement: &ast::Statement) -> bool {
+        matches!(
+            statement,
+            Statement::Block(_) | Statement::Brace(_) | Statement::If(_) | Statement::Switch(_)
+        )
+    }
+
+    /// Return the argument-or-redirection list of a statement, if it has one.
+    fn statement_args_or_redirs<'a>(
+        statement: &'a ast::Statement,
+    ) -> Option<&'a ast::ArgumentOrRedirectionList> {
+        // TODO: args_or_redirs should be available without resolving the statement type.
+        match statement {
+            Statement::Block(block_statement) => Some(&block_statement.args_or_redirs),
+            Statement::Brace(brace_statement) => Some(&brace_statement.args_or_redirs),
+            Statement::If(if_statement) => Some(&if_statement.args_or_redirs),
+            Statement::Switch(switch_statement) => Some(&switch_statement.args_or_redirs),
+            Statement::Decorated(decorated_statement) => Some(&decorated_statement.args_or_redirs),
+            Statement::Not(_) => None,
+        }
+    }
+
+    /// Pop the assignment blocks of the frame's levels.
+    fn end_population_levels(&self, ctx: &mut OperationContext<'_>, frame: &mut PopulateFrame) {
+        for level in frame.levels.iter_mut().rev() {
+            let block = level
+                .block
+                .take()
+                .or_else(|| level.assignments.block.take());
+            if let Some(block) = block {
+                ctx.parser().pop_block(block);
+            }
+        }
+        frame.levels.clear();
+    }
+
+    /// Return the io chain the command-not-found handler runs over: its output goes to stderr.
+    fn not_found_io(&self) -> IoChain {
+        // Redirect to stderr
+        let mut io = IoChain::new();
+        let mut list = RedirectionSpecList::new();
+        list.push(RedirectionSpec::new(
+            STDOUT_FILENO,
+            RedirectionMode::Fd,
+            L!("2").to_owned(),
+        ));
+        io.append_from_specs(&list, L!(""));
+        io
+    }
+
+    /// Push the evaluation of the source an autoload names, or finish an autoload that cannot run.
+    fn push_autoload_eval(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        autoload: function::PendingAutoload,
+    ) -> Option<FrameAction> {
+        let parsed = match &autoload.source {
+            function::AutoloadSource::Command(command) => {
+                match ctx.parser().parse_eval_source(command) {
+                    Some(parsed) => parsed,
+                    None => {
+                        autoload.finish(ctx.parser());
+                        return None;
+                    }
+                }
+            }
+            function::AutoloadSource::File { content, .. } => {
+                match ctx.parser().parse_file_source(content) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => {
+                        eprintf!("%s", msg);
+                        autoload.finish(ctx.parser());
+                        return None;
+                    }
+                }
+            }
+        };
+        Some(FrameAction::Push(Box::new(Frame::Eval(EvalFrame {
+            jobs: parsed.top_job_list(),
+            kind: EvalKind::Autoload {
+                autoload,
+                functions_before: None,
+                file: None,
+            },
+            block_id: None,
+        }))))
+    }
+
+    /// Report a function whose source did not define it.
+    fn report_unknown_function(
+        &self,
+        _ctx: &mut OperationContext<'_>,
+        name: &wstr,
+    ) -> EndExecutionReason {
+        flog!(error, wgettext_fmt!("Unknown function '%s'", name));
+        EndExecutionReason::Error
+    }
+
+    /// Determines the list of redirections for a node, or the reason the node fails.
+    fn redirection_specs(
+        &self,
+        ctx: &mut OperationContext<'_>,
+        redir_node: &ast::Redirection,
+        target: WString,
+    ) -> Result<Vec<RedirectionSpec>, EndExecutionReason> {
+        let oper = match PipeOrRedir::try_from(self.node_source(&redir_node.oper)) {
+            Ok(oper) if oper.is_valid() => oper,
+            _ => {
+                // TODO: figure out if this can ever happen. If so, improve this error message.
+                return Err(report_error!(
+                    self,
+                    ctx,
+                    STATUS_INVALID_ARGS,
+                    redir_node,
+                    "Invalid redirection: %s",
+                    self.node_source(redir_node)
+                ));
+            }
+        };
+
+        if target.is_empty() {
+            // TODO: Improve this error message.
+            let error_ret = report_error!(
+                self,
+                ctx,
+                STATUS_INVALID_ARGS,
+                redir_node,
+                "Invalid redirection target: %s",
+                target
+            );
+            if oper.mode == RedirectionMode::Input && {
+                let redir_unexpanded = self.node_source(redir_node);
+                redir_unexpanded.starts_with(L!("<("))
+                    && match locate_cmdsubst_range(&redir_unexpanded[1..], &mut 0, false, None) {
+                        Ok(Some(cmdsub)) => cmdsub.opening_paren_offset() == 0,
+                        _ => false,
+                    }
+            } {
+                eprintf!(
+                    "If you wish to use process substitution, consider the psub command, see: `help %s`\n",
+                    help_section!("cmds/psub")
+                );
+            }
+            return Err(error_ret);
+        }
+
+        // Make a redirection spec from the redirect token.
+        assert!(oper.is_valid(), "expected to have a valid redirection");
+        let spec = RedirectionSpec::new(oper.fd, oper.mode, target);
+
+        // Validate this spec.
+        if spec.mode == RedirectionMode::Fd && !spec.is_close() && spec.get_target_as_fd().is_none()
+        {
+            return Err(report_error!(
+                self,
+                ctx,
+                STATUS_INVALID_ARGS,
+                redir_node,
+                "Requested redirection to '%s', which is not a valid file descriptor",
+                &spec.target
+            ));
+        }
+        let mut specs = vec![spec];
+        if oper.stderr_merge {
+            // This was a redirect like &> which also modifies stderr.
+            // Also redirect stderr to stdout.
+            specs.push(get_stderr_merge());
+        }
+        Ok(specs)
+    }
+
+    /// Return the path an external command resolves to, or why it does not resolve.
+    fn resolve_external_command(
+        &self,
+        ctx: &mut OperationContext<'_>,
+        statement: &ast::DecoratedStatement,
+        cmd: &wstr,
+    ) -> CommandResolution {
+        let parser = ctx.parser();
+        // Determine the actual command. This may be an implicit cd.
+        let external_cmd = path_try_get_path(cmd, parser.vars());
+        if external_cmd.err.is_none() {
+            return CommandResolution::Found {
+                actual_cmd: external_cmd.path,
+                use_implicit_cd: false,
+            };
+        }
+
+        let mut use_implicit_cd = false;
+        // If the specified command does not exist, and is undecorated, try using an implicit cd.
+        if statement.decoration() == StatementDecoration::None {
+            // Implicit cd requires an empty argument and redirection list.
+            if statement.args_or_redirs.is_empty() {
+                // Ok, no arguments or redirections; check to see if the command is a directory.
+                use_implicit_cd =
+                    path_as_implicit_cd(cmd, &parser.vars().get_pwd_slash(), parser.vars())
+                        .is_some();
+            }
+        }
+        if use_implicit_cd {
+            return CommandResolution::Found {
+                actual_cmd: WString::new(),
+                use_implicit_cd: true,
+            };
+        }
+
+        let err = std::io::Error::from(external_cmd.err.unwrap());
+        let kind = err.kind();
+        let not_a_directory = matches!(Errno::try_from(err), Ok(Errno::ENOTDIR));
+        CommandResolution::NotFound {
+            path: if external_cmd.path.is_empty() {
+                cmd.to_owned()
+            } else {
+                external_cmd.path
+            },
+            kind,
+            not_a_directory,
+        }
+    }
+
+    /// Restore the context the population frame replaced and abandon its job.
+    fn finish_populate_frame(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut PopulateFrame,
+        reason: EndExecutionReason,
+    ) -> FrameAction {
+        // Clean up the job on failure or cancellation.
+        self.end_population_levels(ctx, frame);
+        ctx.parser().set_scope(frame.scope_before);
+        if let Some(node) = frame.node_before.take() {
+            ctx.parser().current_node().replace(Some(node));
+        }
+        frame.timer.take();
+        if let Some(mut profile_item) = frame.profile_item.take() {
+            profile_item.command = frame.job.command().to_owned();
+            profile_item.skipped = true;
+            finish_profile_item(ctx.parser(), profile_item);
+        }
+        FrameAction::Done(reason)
+    }
+
+    /// Complete the population, post the job, and push the frame that launches it.
+    fn launch_populated_job(
+        &mut self,
+        ctx: &mut OperationContext<'_>,
+        frame: &mut PopulateFrame,
+    ) -> FrameAction {
+        // Inform our processes of who is first and last
+        if let Some(first) = frame.processes.first_mut() {
+            first.is_first_in_job = true;
+        }
+        if let Some(last) = frame.processes.last_mut() {
+            last.is_last_in_job = true;
+        }
+        // A function or block stage before the last stage of a pipeline records a task, as does
+        // every shell-evaluated stage of a background job. The last stage and every builtin
+        // stage of a foreground pipeline stay in the task that evaluates them, because their
+        // variable and function writes belong to that task; a single-stage foreground job stays
+        // there for the same reason.
+        let job_is_background = frame.background;
+        let pipeline_has_multiple_stages = frame.processes.len() > 1;
+        let last_process_index = frame.processes.len() - 1;
+        for (index, proc) in frame.processes.iter_mut().enumerate() {
+            let before_last_stage = index < last_process_index;
+            proc.is_task_stage = matches!(
+                &proc.typ,
+                ProcessType::Function { props: Some(_) }
+                    | ProcessType::BlockNode(_)
+                    | ProcessType::Builtin
+                    if job_is_background
+                        || (pipeline_has_multiple_stages && before_last_stage)
+            );
+        }
+        // Link up the processes.
+        *frame.job.processes_mut() = std::mem::take(&mut frame.processes).into_boxed_slice();
+
+        // The population ends: the context the frame replaced is restored and the timer stops.
+        ctx.parser().set_scope(frame.scope_before);
+        if let Some(node) = frame.node_before.take() {
+            ctx.parser().current_node().replace(Some(node));
+        }
+        frame.timer.take();
+
+        self.setup_group(ctx, &mut frame.job);
+        assert!(frame.job.group.is_some(), "Should have a group");
 
         // Now that we're done mutating the Job, we can stick it in an Arc
-        let job = Rc::new(job);
-
-        if pop_result != EndExecutionReason::Ok {
-            if let Some(mut profile_item) = profile_item {
-                profile_item.command = job.command().to_owned();
-                profile_item.skipped = true;
-                finish_profile_item(ctx.parser(), profile_item);
-            }
-            return JobStep::Completed(pop_result);
-        }
-
+        let job = Rc::new(std::mem::take(&mut frame.job));
         let job_block_io = if job_is_background {
-            crate::exec::background_job_io(&self.block_io)
+            crate::exec::background_job_io(&frame.block_io)
         } else {
-            self.block_io.clone()
+            frame.block_io.clone()
         };
         // A task's recorded descriptors are the base of every process it starts; the block's and
         // the command's redirections apply over them.
         let mut job_base_io = ctx.parser().descriptor_table().to_io_chain();
         job_base_io.append(&job_block_io);
-        let frame = JobFrame {
+        let job_frame = JobFrame {
             job: Rc::clone(&job),
-            node: unsafe { NodeRef::new(Arc::clone(self.pstree()), job_node) },
+            node: frame.node.clone(),
             block_io: job_base_io,
-            parsed_source: self.pstree().clone(),
-            profile_item,
+            parsed_source: frame.parsed_source.clone(),
+            profile_item: frame.profile_item.take(),
             suspended_at: None,
             handoff: crate::tty_handoff::TtyHandoff::new(|| {}),
             stage_launch_index: 0,
@@ -3150,101 +3729,8 @@ impl ExecutionContext {
             ctx.parser()
                 .record_started_background_job(job.internal_job_id);
         }
-        JobStep::Frame(Box::new(Frame::Job(Box::new(frame))))
-    }
-
-    fn populate_job_from_job_node(
-        &mut self,
-        ctx: &mut OperationContext<'_>,
-        j: &mut Job,
-        job_node: &ast::JobPipeline,
-        _associated_block: Option<BlockId>,
-    ) -> EndExecutionReason {
-        // We are going to construct Process structures for every statement in the job.
-        // Create processes. Each one may fail. We know how many there are.
-        let mut processes: Vec<Process> = Vec::new();
-        processes.reserve_exact(1 + job_node.continuation.len());
-        processes.push(Process::new());
-        let mut result = self.populate_job_process(
-            ctx,
-            j,
-            &mut processes[0],
-            &job_node.statement,
-            &job_node.variables,
-        );
-
-        // Construct Processes for job continuations (pipelines).
-        for jc in &job_node.continuation {
-            if result != EndExecutionReason::Ok {
-                break;
-            }
-            // Handle the pipe, whose fd may not be the obvious stdout.
-            let parsed_pipe = PipeOrRedir::try_from(self.node_source(&jc.pipe))
-                .expect("Failed to parse valid pipe");
-            if !parsed_pipe.is_valid() {
-                result = report_error!(
-                    self,
-                    ctx,
-                    STATUS_INVALID_ARGS,
-                    &jc.pipe,
-                    ILLEGAL_FD_ERR_MSG,
-                    self.node_source(&jc.pipe)
-                );
-                break;
-            }
-            {
-                let proc = processes.last_mut().unwrap();
-                proc.pipe_write_fd = parsed_pipe.fd;
-                if parsed_pipe.stderr_merge {
-                    // This was a pipe like &| which redirects both stdout and stderr.
-                    // Also redirect stderr to stdout.
-                    let specs = proc.redirection_specs_mut();
-                    specs.push(get_stderr_merge());
-                }
-            }
-
-            // Store the new process (and maybe with an error).
-            processes.push(Process::new());
-            result = self.populate_job_process(
-                ctx,
-                j,
-                processes.last_mut().unwrap(),
-                &jc.statement,
-                &jc.variables,
-            );
-        }
-
-        // Inform our processes of who is first and last
-        processes.first_mut().unwrap().is_first_in_job = true;
-        processes.last_mut().unwrap().is_last_in_job = true;
-
-        // Return what happened.
-        if result == EndExecutionReason::Ok {
-            // A function or block stage before the last stage of a pipeline records a task, as does
-            // every shell-evaluated stage of a background job. The last stage and every builtin
-            // stage of a foreground pipeline stay in the task that evaluates them, because their
-            // variable and function writes belong to that task; a single-stage foreground job stays
-            // there for the same reason.
-            let job_is_background = j.is_initially_background();
-            let pipeline_has_multiple_stages = processes.len() > 1;
-            let last_process_index = processes.len() - 1;
-            for (index, proc) in processes.iter_mut().enumerate() {
-                let before_last_stage = index < last_process_index;
-                proc.is_task_stage = matches!(
-                    &proc.typ,
-                    ProcessType::Function { props: Some(_) }
-                        | ProcessType::BlockNode(_)
-                        | ProcessType::Builtin
-                        if job_is_background
-                            || (pipeline_has_multiple_stages && before_last_stage)
-                );
-            }
-
-            // Link up the processes.
-            assert!(!processes.is_empty());
-            *j.processes_mut() = processes.into_boxed_slice();
-        }
-        result
+        frame.awaiting_job = true;
+        FrameAction::Push(Box::new(Frame::Job(Box::new(job_frame))))
     }
 
     // Assign a job group to the given job.
@@ -3311,6 +3797,27 @@ pub(crate) enum WildcardNoMatchBehavior {
     /// nullglob
     Allow,
 }
+
+/// The path an external command resolves to, or why it does not resolve.
+enum CommandResolution {
+    /// The command resolves to this path, or to an implicit cd.
+    Found {
+        /// The actual path passed to `exec`, or empty for an implicit cd.
+        actual_cmd: WString,
+        /// Whether the command is an implicit cd.
+        use_implicit_cd: bool,
+    },
+
+    /// The command does not resolve.
+    NotFound {
+        /// The path the command-not-found handler reports.
+        path: WString,
+        /// The kind of the lookup error.
+        kind: ErrorKind,
+        /// Whether a path component is not a directory.
+        not_a_directory: bool,
+    },
+}
 type AstArgsList<'a> = Vec<&'a ast::Argument>;
 
 /// Return the clause at `index`: 0 is the `if` clause, and `i` is `elseif_clauses[i - 1]`.
@@ -3352,6 +3859,32 @@ fn finish_job_frame_record(
 /// Finish a job frame whose evaluation a cancellation discarded.
 pub(crate) fn finish_abandoned_job_frame(parser: &mut Parser, frame: &mut JobFrame) {
     let _ = finish_job_frame_record(parser, frame, None);
+}
+
+/// Finish a population frame whose evaluation a cancellation discarded.
+///
+/// The job was never posted, so it leaves no entry and no process to reap; the profile item is
+/// finished as the failed population finishes it.
+pub(crate) fn abandon_populate_frame(parser: &mut Parser, frame: &mut PopulateFrame) {
+    for level in frame.levels.iter_mut().rev() {
+        let block = level
+            .block
+            .take()
+            .or_else(|| level.assignments.block.take());
+        if let Some(block) = block {
+            parser.pop_block(block);
+        }
+    }
+    if let Some(mut profile_item) = frame.profile_item.take() {
+        profile_item.command = frame.job.command().to_owned();
+        profile_item.skipped = true;
+        finish_profile_item(parser, profile_item);
+    }
+    frame.timer.take();
+    parser.set_scope(frame.scope_before);
+    if let Some(node) = frame.node_before.take() {
+        parser.current_node().replace(Some(node));
+    }
 }
 
 /// Complete the process of a shell-evaluated stage whose evaluation a cancellation discarded.
@@ -3727,6 +4260,8 @@ pub(crate) fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
 }
 
 /// The host of a substitution traversal whose sources the task's frames evaluate.
+///
+/// The task's frames evaluate a source the expansion awaits.
 struct FrameSubstitutionHost<'a> {
     execution_ctx: &'a mut ExecutionContext,
 }
@@ -3776,7 +4311,9 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
             }),
             frame: Box::new(Frame::Eval(EvalFrame {
                 jobs: parsed.top_job_list(),
-                block_type: BlockType::Subst,
+                kind: EvalKind::Source {
+                    block_type: BlockType::Subst,
+                },
                 block_id: None,
             })),
         }
@@ -3830,21 +4367,6 @@ impl ExecutionContext {
             execution_ctx: self,
         };
         expansion.step(ctx, &mut host, child_result)
-    }
-}
-
-/// Which evaluator runs the substitution sources an expansion reaches.
-#[derive(Clone, Copy, PartialEq)]
-enum ExpansionRun {
-    /// The task's frames evaluate a source the expansion awaits.
-    Frames,
-    /// The synchronous host evaluates every source before the expansion continues.
-    Native,
-}
-
-impl ExpansionRun {
-    fn is_native(self) -> bool {
-        matches!(self, ExpansionRun::Native)
     }
 }
 
@@ -3981,12 +4503,7 @@ impl ExecutionContext {
         ctx: &mut OperationContext<'_>,
         expansion: &mut Expansion,
         child_result: Option<EndExecutionReason>,
-        run: ExpansionRun,
     ) -> StringExpansionStep {
-        if run.is_native() {
-            crate::expand::expand_native(ctx, expansion);
-            return StringExpansionStep::Completed;
-        }
         match self.step_expansion(ctx, expansion, child_result) {
             ExpansionStep::Await(frame) => StringExpansionStep::Await(frame),
             ExpansionStep::Completed => StringExpansionStep::Completed,
@@ -3999,7 +4516,6 @@ impl ExecutionContext {
         ctx: &mut OperationContext<'_>,
         state: &mut ArgumentExpansion,
         child_result: Option<EndExecutionReason>,
-        run: ExpansionRun,
     ) -> ArgumentExpansionStep {
         let mut child_result = child_result;
         loop {
@@ -4009,7 +4525,7 @@ impl ExecutionContext {
                         .active
                         .as_mut()
                         .expect("the argument expansion is recorded");
-                    self.step_string_expansion(ctx, &mut active.expansion, child_result.take(), run)
+                    self.step_string_expansion(ctx, &mut active.expansion, child_result.take())
                 };
                 if let StringExpansionStep::Await(frame) = step {
                     return ArgumentExpansionStep::Await(frame);
@@ -4077,7 +4593,6 @@ impl ExecutionContext {
         state: &mut AssignmentExpansion,
         mut proc: Option<&mut Process>,
         child_result: Option<EndExecutionReason>,
-        run: ExpansionRun,
     ) -> AssignmentExpansionStep {
         let mut child_result = child_result;
         loop {
@@ -4093,7 +4608,7 @@ impl ExecutionContext {
                         .active
                         .as_mut()
                         .expect("the assignment expansion is recorded");
-                    self.step_string_expansion(ctx, &mut active.expansion, child_result.take(), run)
+                    self.step_string_expansion(ctx, &mut active.expansion, child_result.take())
                 };
                 if let StringExpansionStep::Await(frame) = step {
                     return AssignmentExpansionStep::Await(frame);
@@ -4302,7 +4817,9 @@ impl Parser {
                 }
                 frames.push(Frame::Eval(EvalFrame {
                     jobs: parsed.top_job_list(),
-                    block_type: BlockType::Top,
+                    kind: EvalKind::Source {
+                        block_type: BlockType::Top,
+                    },
                     block_id: None,
                 }));
             } else {

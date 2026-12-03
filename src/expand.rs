@@ -259,6 +259,8 @@ pub(crate) fn expand_native(ctx: &mut OperationContext<'_>, expansion: &mut Expa
 }
 
 /// The substitution host of an expansion that runs outside a task's frames.
+///
+/// The synchronous host evaluates every source before the expansion continues.
 struct NativeSubstitutionHost;
 
 impl CommandSubstitutionHost for NativeSubstitutionHost {
@@ -313,6 +315,20 @@ pub fn expand_one(
     false
 }
 
+/// Split the completions of a command-word expansion into the command and its arguments.
+///
+/// The first completion is the command, any remaining are arguments.
+pub(crate) fn command_and_args(completions: Vec<Completion>) -> (WString, Vec<WString>) {
+    let mut completions = completions.into_iter();
+    let cmd = completions
+        .next()
+        .map_or_else(WString::new, |completion| completion.completion);
+    let args = completions
+        .map(|completion| completion.completion)
+        .collect();
+    (cmd, args)
+}
+
 /// Expand a command string like $HOME/bin/cmd into a command and list of arguments.
 /// Return the command and arguments by reference.
 /// If the expansion resulted in no or an empty command, the command will be an empty string. Note
@@ -346,15 +362,10 @@ pub fn expand_to_command_and_args(
     let mut completions = CompletionList::new();
     let expand_err = expand_string(instr.to_owned(), &mut completions, eflags, ctx, errors);
     if expand_err == ExpandResultCode::Ok {
-        // The first completion is the command, any remaining are arguments.
-        let mut completions = completions.into_iter();
-        if let Some(comp) = completions.next() {
-            *out_cmd = comp.completion;
-        }
+        let (cmd, args) = command_and_args(completions);
+        *out_cmd = cmd;
         if let Some(ref mut out_args) = out_args {
-            for comp in completions {
-                out_args.push(comp.completion);
-            }
+            out_args.extend(args);
         }
     }
 

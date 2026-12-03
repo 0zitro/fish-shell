@@ -617,17 +617,33 @@ impl Parser {
         block_type: BlockType,
     ) -> EvalRes {
         // Parse the source into a tree, if we can.
-        let mut error_list = ParseErrorList::new();
-        if let Some(ps) = parse_source(
-            cmd.to_owned(),
-            ParseTreeFlags::default(),
-            Some(&mut error_list),
-        ) {
+        if let Some(ps) = self.parse_eval_source(cmd) {
             return self.eval_parsed_source(&ps, io, job_group, block_type);
         }
 
+        let break_expand = true;
+        EvalRes {
+            status: ProcStatus::from_exit_code(STATUS_ILLEGAL_CMD),
+            break_expand,
+            ..Default::default()
+        }
+    }
+
+    /// Parse `source` for evaluation, reporting a syntax error as `eval` does.
+    ///
+    /// Return the parsed source, or `None` after the error has been reported and the status set.
+    pub(crate) fn parse_eval_source(&mut self, source: &wstr) -> Option<ParsedSourceRef> {
+        let mut error_list = ParseErrorList::new();
+        if let Some(ps) = parse_source(
+            source.to_owned(),
+            ParseTreeFlags::default(),
+            Some(&mut error_list),
+        ) {
+            return Some(ps);
+        }
+
         // Get a backtrace. This includes the message.
-        let backtrace_and_desc = self.get_backtrace(cmd, &error_list);
+        let backtrace_and_desc = self.get_backtrace(source, &error_list);
 
         if !self.test_only_suppress_stderr() {
             // Print it.
@@ -636,12 +652,29 @@ impl Parser {
 
         // Set a valid status.
         self.set_last_statuses(Statuses::just(STATUS_ILLEGAL_CMD));
-        let break_expand = true;
-        EvalRes {
-            status: ProcStatus::from_exit_code(STATUS_ILLEGAL_CMD),
-            break_expand,
-            ..Default::default()
+        None
+    }
+
+    /// Parse `source` for a file evaluation.
+    ///
+    /// Return the parsed source, or the error text `eval_file_wstr` reports.
+    pub(crate) fn parse_file_source(&mut self, source: &wstr) -> Result<ParsedSourceRef, WString> {
+        use crate::parse_tree::ParsedSource;
+        use crate::parse_util::detect_parse_errors_in_ast;
+        let mut errors = vec![];
+        let ast = ast::parse(source, ParseTreeFlags::default(), Some(&mut errors));
+        let mut errored = ast.errored();
+        if !errored {
+            errored = detect_parse_errors_in_ast(&ast, source, Some(&mut errors)).is_err();
         }
+        if errored {
+            let sb = self.get_backtrace(source, &errors);
+            return Err(sb);
+        }
+
+        // Construct a parsed source ref.
+        // Be careful to transfer ownership, this could be a very large string.
+        Ok(Arc::new(ParsedSource::new(source.to_owned(), ast)))
     }
 
     /// Evaluate the parsed source ps.
@@ -706,23 +739,18 @@ impl Parser {
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> Result<EvalRes, WString> {
-        use crate::parse_tree::ParsedSource;
-        use crate::parse_util::detect_parse_errors_in_ast;
-        let mut errors = vec![];
-        let ast = ast::parse(&src, ParseTreeFlags::default(), Some(&mut errors));
-        let mut errored = ast.errored();
-        if !errored {
-            errored = detect_parse_errors_in_ast(&ast, &src, Some(&mut errors)).is_err();
-        }
-        if errored {
-            let sb = self.get_backtrace(&src, &errors);
-            return Err(sb);
-        }
-
-        // Construct a parsed source ref.
-        // Be careful to transfer ownership, this could be a very large string.
-        let ps = Arc::new(ParsedSource::new(src, ast));
+        let ps = self.parse_file_source(&src)?;
         Ok(self.eval_parsed_source(&ps, io, job_group, block_type))
+    }
+
+    /// Record that a file evaluation started.
+    pub(crate) fn enter_file_evaluation(&mut self) {
+        self.file_evaluation_depth += 1;
+    }
+
+    /// Record that a file evaluation completed.
+    pub(crate) fn leave_file_evaluation(&mut self) {
+        self.file_evaluation_depth -= 1;
     }
 
     pub fn eval_file_wstr(
@@ -736,9 +764,9 @@ impl Parser {
         let sb = self.push_block(Block::source_block(filename.clone()));
         let _filename_push = self.current_filename.scoped_replace(Some(filename));
 
-        self.file_evaluation_depth += 1;
+        self.enter_file_evaluation();
         let ret = self.eval_wstr(src, io, job_group, BlockType::Top);
-        self.file_evaluation_depth -= 1;
+        self.leave_file_evaluation();
 
         self.pop_block(sb);
         self.libdata_mut().exit_current_script = false;
@@ -1523,12 +1551,17 @@ impl Parser {
     /// Discard the frames of a discarded evaluation, together with the jobs they were evaluating.
     fn discard_frames(&mut self, mut frames: FrameStack, signal: Option<RawSignal>) {
         while let Some(frame) = frames.pop() {
-            let Frame::Job(mut job_frame) = frame else {
-                continue;
-            };
-            let job = Rc::clone(&job_frame.job);
-            crate::parse_execution::finish_abandoned_job_frame(self, job_frame.as_mut());
-            self.discard_job_entry(&job, signal);
+            match frame {
+                Frame::Job(mut job_frame) => {
+                    let job = Rc::clone(&job_frame.job);
+                    crate::parse_execution::finish_abandoned_job_frame(self, job_frame.as_mut());
+                    self.discard_job_entry(&job, signal);
+                }
+                Frame::Populate(mut frame) => {
+                    crate::parse_execution::abandon_populate_frame(self, frame.as_mut());
+                }
+                _ => {}
+            }
         }
     }
 

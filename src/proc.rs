@@ -54,7 +54,7 @@ use std::{
 };
 
 /// Types of processes.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub enum ProcessType {
     /// A regular external command.
     #[default]
@@ -364,7 +364,7 @@ impl fish_printf::ToArg<'static> for Pid {
 ///
 /// If the process is of type [`ProcessType::Function`], `argv` is the argument vector, and `argv[0]` is
 /// the name of the shellscript function.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Process {
     /// Note whether we are the first and/or last in the job
     pub is_first_in_job: bool,
@@ -609,7 +609,7 @@ pub struct JobProperties {
 }
 
 /// Flags associated with the job.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct JobFlags {
     /// Whether the specified job is completely constructed: every process in the job has been
     /// forked, etc.
@@ -968,13 +968,33 @@ pub struct Job {
     pub job_flags: RefCell<JobFlags>,
 }
 
+impl Clone for Job {
+    /// Return the job a copied evaluation posts: the same population state under its own identity.
+    fn clone(&self) -> Self {
+        Job {
+            properties: self.properties,
+            command_str: self.command_str.clone(),
+            parsed_source: self.parsed_source.clone(),
+            processes: self.processes.clone(),
+            group: self.group.clone(),
+            internal_job_id: Job::next_internal_job_id(),
+            job_flags: RefCell::new(*self.job_flags.borrow()),
+        }
+    }
+}
+
 impl Job {
-    pub fn new(properties: JobProperties, command_str: WString) -> Self {
+    /// Return a job identity no earlier job used.
+    fn next_internal_job_id() -> InternalJobId {
         static NEXT_INTERNAL_JOB_ID: AtomicU64 = AtomicU64::new(1);
+        InternalJobId(NEXT_INTERNAL_JOB_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn new(properties: JobProperties, command_str: WString) -> Self {
         Job {
             properties,
             command_str,
-            internal_job_id: InternalJobId(NEXT_INTERNAL_JOB_ID.fetch_add(1, Ordering::Relaxed)),
+            internal_job_id: Job::next_internal_job_id(),
             ..Default::default()
         }
     }

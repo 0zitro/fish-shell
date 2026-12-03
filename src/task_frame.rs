@@ -11,12 +11,13 @@ use crate::env::Statuses;
 use crate::event::Event;
 use crate::exec::{PartialPipes, PendingStage};
 use crate::expand::Expansion;
-use crate::function::FunctionProperties;
+use crate::function::{FunctionProperties, FunctionStore, PendingAutoload};
 use crate::io::{IoBufferfill, IoChain};
 use crate::parse_execution::{ArgumentExpansion, AssignmentExpansion, EndExecutionReason};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{BlockId, BlockType, ScopedData};
-use crate::proc::Job;
+use crate::proc::{Job, Process, ProcessType};
+use crate::redirection::RedirectionSpecList;
 use crate::timer::TimerHandle;
 use fish_widestring::WString;
 use std::rc::Rc;
@@ -69,6 +70,8 @@ pub(crate) enum Frame {
     Conjunction(ConjunctionFrame),
     /// One statement, awaiting the control construct it selects.
     Statement(StatementFrame),
+    /// One job being populated into its processes.
+    Populate(Box<PopulateFrame>),
     /// One simple block job, awaiting the block statement it evaluates.
     SimpleBlockJob(Box<SimpleBlockJobFrame>),
     /// One function call, awaiting the function body.
@@ -99,6 +102,7 @@ impl Frame {
             Frame::AndorJobList(frame) => frame.jobs.parsed_source_ref(),
             Frame::Conjunction(frame) => frame.conjunction.parsed_source_ref(),
             Frame::Statement(frame) => frame.statement.parsed_source_ref(),
+            Frame::Populate(frame) => frame.parsed_source.clone(),
             Frame::SimpleBlockJob(frame) => frame.job_node.parsed_source_ref(),
             Frame::FunctionCall(frame) => frame.props.func_node.parsed_source_ref(),
             Frame::Job(frame) => frame.parsed_source.clone(),
@@ -437,11 +441,232 @@ pub(crate) struct EvalFrame {
     /// The command list the eval source evaluates.
     pub(crate) jobs: NodeRef<ast::JobList>,
 
-    /// The block type the source evaluates under.
-    pub(crate) block_type: BlockType,
+    /// What the source stands for.
+    pub(crate) kind: EvalKind,
 
     /// The block pushed for the source.
     pub(crate) block_id: Option<BlockId>,
+}
+
+/// What an `eval` frame's source stands for.
+#[derive(Clone)]
+pub(crate) enum EvalKind {
+    /// A source the `eval` builtin queued.
+    Source {
+        /// The block type the source evaluates under.
+        block_type: BlockType,
+    },
+
+    /// The command-not-found handler.
+    NotFound {
+        /// The event block the handler's jobs run under.
+        event: Event,
+        /// The task's io chain the handler replaces, once the handler starts.
+        io_before: Option<IoChain>,
+        /// The statuses the handler restores.
+        statuses: Statuses,
+    },
+
+    /// A function autoload.
+    Autoload {
+        /// The autoload whose source is evaluated.
+        autoload: PendingAutoload,
+        /// The function store the evaluation replaced, once the evaluation starts.
+        functions_before: Option<FunctionStore>,
+        /// The file semantics the evaluation replaced, for an embedded function file.
+        file: Option<AutoloadFileEval>,
+    },
+}
+
+/// The file semantics an embedded function file evaluates under.
+#[derive(Clone)]
+pub(crate) struct AutoloadFileEval {
+    /// The filename the evaluation replaces.
+    pub(crate) filename_before: Option<Arc<WString>>,
+    /// The scope the file evaluation replaces.
+    pub(crate) scoped_before: ScopedData,
+}
+
+/// One job whose processes are being populated.
+#[derive(Clone)]
+pub(crate) struct PopulateFrame {
+    /// The job before it is added to the job table.
+    pub(crate) job: Job,
+
+    /// The job's node.
+    pub(crate) node: NodeRef<ast::JobPipeline>,
+
+    /// The parsed source the job was read from.
+    pub(crate) parsed_source: ParsedSourceRef,
+
+    /// The processes of the stages populated so far.
+    pub(crate) processes: Vec<Process>,
+
+    /// The index of the stage being populated.
+    pub(crate) stage_index: usize,
+
+    /// The population levels, outermost first: a `not` statement, then the statement it negates.
+    pub(crate) levels: Vec<PopulateLevel>,
+
+    /// The phase of the newest level.
+    pub(crate) phase: PopulatePhase,
+
+    /// The command the command-word expansion produced.
+    pub(crate) cmd: WString,
+
+    /// The arguments the command-word expansion produced.
+    pub(crate) args_from_cmd_expansion: Vec<WString>,
+
+    /// The argument vector the process receives.
+    pub(crate) cmd_args: Vec<WString>,
+
+    /// The redirections the process receives.
+    pub(crate) redirections: RedirectionSpecList,
+
+    /// The process type the command resolves to.
+    pub(crate) process_type: ProcessType,
+
+    /// The path the external command resolves to.
+    pub(crate) actual_cmd: WString,
+
+    /// Whether the command is an implicit cd.
+    pub(crate) use_implicit_cd: bool,
+
+    /// The expansion of the command word.
+    pub(crate) command_expansion: Option<Expansion>,
+
+    /// The expansion of the newest plain level's argument list.
+    pub(crate) argument_expansion: Option<ArgumentExpansion>,
+
+    /// The index of the redirection item the newest level is expanding.
+    pub(crate) redirection_index: usize,
+
+    /// The expansion of the current redirection's target.
+    pub(crate) redirection_expansion: Option<Expansion>,
+
+    /// The redirection item the level is expanding.
+    pub(crate) redirection_node: Option<NodeRef<ast::Redirection>>,
+
+    /// The command-not-found effect of the newest level.
+    pub(crate) not_found: Option<NotFoundState>,
+
+    /// The function whose properties the newest level resolves.
+    pub(crate) function: Option<FunctionResolution>,
+
+    /// Whether the level's command was probed for an autoloadable function.
+    pub(crate) function_probed: bool,
+
+    /// Whether the frame waits for the job it posted.
+    pub(crate) awaiting_job: bool,
+
+    /// The profile item the frame finishes.
+    pub(crate) profile_item: Option<ProfileItemFinish>,
+
+    /// The timer the frame drops at the population-to-launch transition.
+    pub(crate) timer: Option<TimerHandle>,
+
+    /// The scope to restore when the frame completes.
+    pub(crate) scope_before: ScopedData,
+
+    /// The node to restore when the frame completes.
+    pub(crate) node_before: Option<NodeRef<ast::JobPipeline>>,
+
+    /// Whether the job starts in the background.
+    pub(crate) background: bool,
+
+    /// The block io chain the job launches with.
+    pub(crate) block_io: IoChain,
+}
+
+/// One population level: a statement and the assignments in force for it.
+#[derive(Clone)]
+pub(crate) struct PopulateLevel {
+    /// The statement the level populates.
+    pub(crate) statement: NodeRef<ast::Statement>,
+
+    /// The assignments the level applies before its statement.
+    pub(crate) assignments: AssignmentExpansion,
+
+    /// The assignment block to pop when the level's process population ends.
+    pub(crate) block: Option<BlockId>,
+}
+
+/// The command-not-found effect one population level performs.
+#[derive(Clone)]
+pub(crate) struct NotFoundState {
+    /// The path the handler receives as its first argument.
+    pub(crate) command: WString,
+
+    /// The handler arguments once the level's arguments are expanded.
+    pub(crate) event_args: Vec<WString>,
+
+    /// The step the effect is at.
+    pub(crate) step: NotFoundStep,
+
+    /// Whether the handler function's source was autoloaded.
+    pub(crate) autoloaded: bool,
+
+    /// Whether the handler's source evaluated.
+    pub(crate) handler_ran: bool,
+}
+
+/// The step a command-not-found effect is at.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum NotFoundStep {
+    /// The handler arguments are expanded.
+    Arguments,
+
+    /// The handler function is autoloaded.
+    Autoload,
+
+    /// The handler's source evaluates.
+    Handler,
+}
+
+/// The function whose properties one population level resolves.
+#[derive(Clone)]
+pub(crate) struct FunctionResolution {
+    /// The function name whose properties resolve.
+    pub(crate) name: WString,
+
+    /// Whether a failed resolution leaves the command as the `cd` builtin.
+    pub(crate) implicit_cd: bool,
+
+    /// Whether the function's source was autoloaded.
+    pub(crate) autoloaded: bool,
+}
+
+/// The phase of one population level.
+///
+/// A decorated statement populates a normal (non-block) process; a block-family statement
+/// populates a block process and skips the command phases.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum PopulatePhase {
+    /// The level's variable assignments are applied.
+    Assignments,
+
+    /// The command word is expanded.
+    /// Expand a command which may contain variables, producing an expand command and possibly
+    /// arguments. Prints an error message on error.
+    Command,
+
+    /// The command resolves to a process type and path.
+    Resolve,
+
+    /// The command-not-found handler evaluates.
+    NotFound,
+
+    /// The argument nodes are expanded.
+    Arguments,
+
+    /// The redirection items are expanded.
+    Redirections,
+
+    /// The function's properties are resolved, autoloading its source when it is absent.
+    FunctionProps,
+
+    /// The statement's process is populated.
+    Populated,
 }
 
 /// The stage of an if statement.

@@ -8,12 +8,13 @@ use crate::{
     parser::Parser,
     wutil::{FileId, file_id_for_path},
 };
-use fish_common::{ScopeGuard, escape};
-use fish_widestring::{L, WExt as _, WString, wcs2bytes, wstr};
+use fish_common::escape;
+use fish_widestring::{L, WExt as _, WString, bytes2wcstring, wcs2bytes, wstr};
 use lru::LruCache;
 use rust_embed::RustEmbed;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time;
 
 /// autoload_t is a class that knows how to autoload .fish files from a list of directories. This
@@ -57,6 +58,55 @@ enum AssetDir {
 pub enum AutoloadPath {
     OnDisk(WString),
     Embedded(String),
+}
+
+/// The source one autoload evaluates.
+#[derive(Clone)]
+pub(crate) enum AutoloadSource {
+    /// A command line whose `source` evaluates an on-disk function or completion file.
+    Command(WString),
+    /// The content of an embedded file, evaluated at `filename`.
+    File {
+        content: WString,
+        filename: Arc<WString>,
+    },
+}
+
+impl AutoloadPath {
+    /// Return the source this path's evaluation runs.
+    pub(crate) fn source(&self) -> AutoloadSource {
+        match self {
+            AutoloadPath::OnDisk(path) => {
+                AutoloadSource::Command(L!("source ").to_owned() + &escape(path)[..])
+            }
+            AutoloadPath::Embedded(name) => {
+                let embedded = Asset::get(name).expect("Embedded file not found");
+                let mut filename = L!("embedded:").to_owned();
+                filename.push_str(name);
+                AutoloadSource::File {
+                    content: bytes2wcstring(&embedded.data),
+                    filename: Arc::new(filename),
+                }
+            }
+        }
+    }
+}
+
+/// Evaluate the source an autoload names into the shell-wide function store.
+pub(crate) fn run_source(source: &AutoloadSource, parser: &mut Parser) {
+    let io = IoChain::new();
+    parser.with_shell_functions(|parser| match source {
+        AutoloadSource::Command(command) => {
+            parser.eval(command, &io);
+        }
+        AutoloadSource::File { content, filename } => {
+            if let Err(msg) =
+                parser.eval_file_wstr(content.clone(), Arc::clone(filename), &io, None)
+            {
+                eprintf!("%s", msg);
+            }
+        }
+    });
 }
 
 #[derive(Debug)]
@@ -128,32 +178,10 @@ impl Autoload {
         // - we source the file.
         // We don't create a buffer or check ifs or create a read_limit
         let prev_statuses = parser.last_statuses();
-        let mut parser = ScopeGuard::new(parser, |parser| parser.set_last_statuses(prev_statuses));
         let definitions_before = FunctionStore::shell().definitions_snapshot();
-        match path {
-            AutoloadPath::OnDisk(p) => {
-                let script_source = L!("source ").to_owned() + &escape(p)[..];
-                parser.with_shell_functions(|parser| {
-                    parser.eval(&script_source, &IoChain::new());
-                });
-            }
-            AutoloadPath::Embedded(name) => {
-                use fish_widestring::bytes2wcstring;
-                use std::sync::Arc;
-                flogf!(autoload, "Loading embedded: %s", name);
-                let emfile = Asset::get(name).expect("Embedded file not found");
-                let src = bytes2wcstring(&emfile.data);
-                let mut widename = L!("embedded:").to_owned();
-                widename.push_str(name);
-                parser.with_shell_functions(|parser| {
-                    let ret = parser.eval_file_wstr(src, Arc::new(widename), &IoChain::new(), None);
-                    if let Err(msg) = ret {
-                        eprintf!("%s", msg);
-                    }
-                });
-            }
-        }
+        run_source(&path.source(), parser);
         parser.install_shell_function_definitions(&definitions_before);
+        parser.set_last_statuses(prev_statuses);
     }
 
     /// Mark that a command previously returned from path_to_autoload is finished autoloading.

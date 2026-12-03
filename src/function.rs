@@ -163,7 +163,7 @@ impl FunctionFrame {
 }
 
 /// The function namespace a store evaluates against.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) enum FunctionStore {
     /// The shell's namespace, shared by the process.
     #[default]
@@ -215,9 +215,10 @@ impl FunctionStore {
         }
         match self {
             FunctionStore::Shell => function_set().root.get_props(name),
-            FunctionStore::Task(frame) => {
-                frame.lock().expect("the function frame lock").get_props(name)
-            }
+            FunctionStore::Task(frame) => frame
+                .lock()
+                .expect("the function frame lock")
+                .get_props(name),
         }
     }
 
@@ -298,12 +299,10 @@ impl FunctionStore {
         autoload_names(&mut names, vars, get_hidden);
         match self {
             FunctionStore::Shell => function_set().root.add_names(&mut names),
-            FunctionStore::Task(frame) => {
-                frame
-                    .lock()
-                    .expect("the function frame lock")
-                    .add_names(&mut names)
-            }
+            FunctionStore::Task(frame) => frame
+                .lock()
+                .expect("the function frame lock")
+                .add_names(&mut names),
         }
         for name in crate::autoload::Asset::iter() {
             let Some(bname) = name.strip_prefix("functions/") else {
@@ -344,12 +343,10 @@ impl FunctionStore {
     fn insert_definition(&mut self, name: WString, props: Arc<FunctionProperties>) {
         match self {
             FunctionStore::Shell => Arc::make_mut(&mut function_set().root).add(name, props),
-            FunctionStore::Task(frame) => {
-                frame
-                    .lock()
-                    .expect("the function frame lock")
-                    .add(name, props)
-            }
+            FunctionStore::Task(frame) => frame
+                .lock()
+                .expect("the function frame lock")
+                .add(name, props),
         }
     }
 
@@ -417,9 +414,37 @@ fn allow_autoload(set: &FunctionSet, store: &FunctionStore, name: &wstr) -> bool
     !has_explicit_func && !tombstoned
 }
 
-/// Make sure that if the specified function is a dynamically loaded function, it has been fully
-/// loaded. Note this executes fish script code.
-pub fn load(name: &wstr, parser: &mut Parser) -> bool {
+pub(crate) use crate::autoload::AutoloadSource;
+
+/// The autoload a function name requests, with the state its evaluation needs.
+#[derive(Clone)]
+pub(crate) struct PendingAutoload {
+    /// The function name whose source loads.
+    pub(crate) name: WString,
+    /// The source the evaluation runs.
+    pub(crate) source: AutoloadSource,
+    /// The shell-wide definitions in force before the source is evaluated.
+    pub(crate) definitions_before: HashMap<WString, Arc<FunctionProperties>>,
+    /// The statuses the evaluation restores when it completes.
+    pub(crate) statuses_before: crate::env::Statuses,
+}
+
+impl PendingAutoload {
+    /// Install the definitions the evaluation added and record the autoload finished.
+    pub(crate) fn finish(self, parser: &mut Parser) {
+        parser.install_shell_function_definitions(&self.definitions_before);
+        parser.set_last_statuses(self.statuses_before);
+        function_set().autoloader.mark_autoload_finished(&self.name);
+    }
+}
+
+/// Evaluate the source `autoload` names into the shell-wide function store.
+pub(crate) fn run_autoload(autoload: &PendingAutoload, parser: &mut Parser) {
+    crate::autoload::run_source(&autoload.source, parser);
+}
+
+/// Return the autoload `name` requests, or `None` when it has no file to load.
+pub(crate) fn prepare_autoload(name: &wstr, parser: &mut Parser) -> Option<PendingAutoload> {
     let mut path_to_autoload = None;
     let store_lacks_props = parser.functions().get_props(name).is_none();
     // Note autoloading is not performed while the funcset mutex is locked.
@@ -444,13 +469,27 @@ pub fn load(name: &wstr, parser: &mut Parser) -> bool {
         }
     }
 
+    let path = path_to_autoload?;
+    let source = path.source();
+    Some(PendingAutoload {
+        name: name.to_owned(),
+        source,
+        definitions_before: FunctionStore::shell().definitions_snapshot(),
+        statuses_before: parser.last_statuses(),
+    })
+}
+
+/// Make sure that if the specified function is a dynamically loaded function, it has been fully
+/// loaded. Note this executes fish script code.
+pub fn load(name: &wstr, parser: &mut Parser) -> bool {
+    let Some(autoload) = prepare_autoload(name, parser) else {
+        return false;
+    };
     // Release the lock and perform any autoload, then reacquire the lock and clean up.
-    if let Some(path_to_autoload) = path_to_autoload.as_ref() {
-        // Crucially, the lock is acquired after perform_autoload().
-        Autoload::perform_autoload(path_to_autoload, parser);
-        function_set().autoloader.mark_autoload_finished(name);
-    }
-    path_to_autoload.is_some()
+    // Crucially, the lock is acquired after the source is evaluated.
+    run_autoload(&autoload, parser);
+    autoload.finish(parser);
+    true
 }
 
 /// Insert a list of all dynamically loaded functions into the specified list.
