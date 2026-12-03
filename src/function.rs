@@ -188,14 +188,6 @@ impl FunctionStore {
         )))))
     }
 
-    /// Return the store a copied continuation reads: the namespace this store reads.
-    pub fn shared_copy(&self) -> Self {
-        match self {
-            FunctionStore::Shell => FunctionStore::Shell,
-            FunctionStore::Task(frame) => FunctionStore::Task(Arc::clone(frame)),
-        }
-    }
-
     /// Return the frame this store's namespace currently extends.
     fn current_frame(&self) -> Arc<FunctionFrame> {
         match self {

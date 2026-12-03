@@ -62,15 +62,6 @@ impl TaskStore {
         &mut self.functions
     }
 
-    /// Return the store a copied continuation reads: the scopes and function namespace this store
-    /// reads, with per-process data of the copy's own.
-    fn shared_copy(&self) -> TaskStore {
-        TaskStore {
-            variables: self.variables.shared_view(),
-            functions: self.functions.shared_copy(),
-        }
-    }
-
     /// Return a copy for a task started from this store. The copy isolates variables and function
     /// definitions, and the task starts no process, so its `$last_pid` is empty.
     fn copy_for_task(&self) -> TaskStore {
@@ -468,7 +459,8 @@ impl Task {
     /// A stage of a foreground pipeline writes the variables of the task that evaluates the
     /// pipeline, so its variable scopes are the starting task's scopes rather than a copy.
     pub fn start_sharing_variables(&self) -> Task {
-        let task = Task {            store: TaskStore {
+        let task = Task {
+            store: TaskStore {
                 variables: self.store.variables.create_child(false),
                 functions: self.store.functions.copy_for_task(),
             },

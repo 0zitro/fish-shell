@@ -393,7 +393,8 @@ impl TtyHandoff {
     }
 
     /// Mark terminal modes as enabled.
-    pub fn enable_tty_protocols(&mut self) {        if self.tty_protocols_applied {
+    pub fn enable_tty_protocols(&mut self) {
+        if self.tty_protocols_applied {
             return; // Already enabled.
         }
         self.tty_protocols_applied = true;

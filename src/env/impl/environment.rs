@@ -463,7 +463,6 @@ impl EnvScopedImpl {
     pub fn set_last_pid(&mut self, last_pid: WString) {
         self.perproc_data.last_pid = last_pid;
     }
-
 }
 
 /// Export array implementations.

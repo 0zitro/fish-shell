@@ -777,19 +777,6 @@ impl SuspensionRecord {
         self.payload.form
     }
 
-    /// Return a handle over the same payload whose continuation is the task `task`.
-    ///
-    /// This is the record a copied evaluation state gets: the descriptors and the job link remain
-    /// shared, and the copy's continuation is its own.
-    pub(crate) fn copy_for_continuation(&self, task: TaskId) -> SuspensionRecord {
-        SuspensionRecord {
-            payload: Arc::clone(&self.payload),
-            continuation: Mutex::new(Some(task)),
-            continuation_consumed: Mutex::new(false),
-            identity_task: Mutex::new(None),
-        }
-    }
-
     /// Record the shell's end of the pipe for `descriptor_fd`.
     pub fn record_descriptor(
         &self,

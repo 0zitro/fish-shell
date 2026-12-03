@@ -157,7 +157,8 @@ pub(super) mod electric_values {
         }
         EnvVar::new_from_name(L!("last_pid"), last_pid.clone())
     };
-    const GET_HISTORY: Getter = |env| {        // Big hack. We only allow getting the history on the main thread. Note that history_t
+    const GET_HISTORY: Getter = |env| {
+        // Big hack. We only allow getting the history on the main thread. Note that history_t
         // may ask for an environment variable, so don't take the lock here (we don't need it).
         if !is_main_thread() {
             return EnvVar::new_from_name_vec(L!("history"), vec![]);
