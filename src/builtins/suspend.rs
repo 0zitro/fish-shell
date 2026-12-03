@@ -8,7 +8,6 @@ use crate::parse_tree::parse_source;
 use crate::proc::{
     SuspensionDirection, SuspensionForm, SuspensionRecord, get_login, is_interactive_session,
 };
-use crate::signal::signal_check_cancel;
 use crate::wutil::perror_nix;
 use fish_wcstringutil::join_strings;
 use fish_widestring::{WExt as _, WString};
@@ -420,10 +419,11 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
 ///
 /// The record describes the descriptors of the whole evaluation: every statement the source
 /// evaluates writes its recorded descriptors into the shell ends of the pipes. The source is one
-/// task: it is evaluated inside a block, so every statement belongs to the same background task and
-/// a `suspend` in any of them suspends that task rather than the shell. The command does not wait
-/// for the task; the handle is written once the source job exists, and its suspensions are separate
-/// records minted when the source reaches them.
+/// task: its background job's single stage is the `eval` builtin, which evaluates the joined source
+/// in that stage's task, so every statement belongs to the same background task and a `suspend` in
+/// any of them suspends that task rather than the shell. The command does not wait for the task; the
+/// handle is written once the source job exists, and its suspensions are separate records minted
+/// when the source reaches them.
 fn suspend_command_pipeline(
     parser: &mut Parser,
     streams: &mut IoStreams,
@@ -433,24 +433,11 @@ fn suspend_command_pipeline(
     let source = join_strings(source_words, ' ');
 
     let mut errors = ParseErrorList::new();
-    if parse_source(source.clone(), ParseTreeFlags::default(), Some(&mut errors)).is_none() {
+    let Some(parsed_source) =
+        parse_source(source.clone(), ParseTreeFlags::default(), Some(&mut errors))
+    else {
         eprintf!("%s", parser.get_backtrace(&source, &errors));
         return Err(STATUS_INVALID_ARGS);
-    }
-
-    // The source is one task: a block whose body is the joined source. The block is the stage of
-    // the started job, so its statements share one evaluation and one set of descriptors, and a
-    // suspension anywhere in the source suspends that task.
-    let wrapped_source = {
-        let mut wrapped = L!("begin\n").to_owned();
-        wrapped.push_utfstr(&source);
-        wrapped.push('\n');
-        wrapped.push_utfstr(L!("end"));
-        wrapped
-    };
-    let Some(parsed_source) = parse_source(wrapped_source, ParseTreeFlags::default(), None) else {
-        // The source parsed on its own; wrapping it in a block cannot introduce a syntax error.
-        unreachable!("a parsed source wrapped in a block parses");
     };
 
     let Ok(stdin_pipe) = make_autoclose_pipes() else {
@@ -589,20 +576,17 @@ fn suspend_command_pipeline(
         }
     }
 
-    let (eval_res, started_job) = parser.eval_parsed_source_background(&parsed_source, &io_chain);
-    if let Some(job) = started_job {
-        suspension.record_job(job);
-    }
-    let cancel_signal = signal_check_cancel();
-    if cancel_signal != 0 {
-        return Err(128 + cancel_signal);
-    }
-    if eval_res.status.signal_exited() {
-        return BuiltinResult::from_dynamic(eval_res.status.status_value());
-    }
-    if eval_res.break_expand {
-        return Err(STATUS_CMD_ERROR);
-    }
+    // The source is one evaluation in one task: its job's single stage is the `eval` builtin, whose
+    // task evaluates the joined source. The record names that job; the handle is written once the
+    // job exists.
+    let job = crate::exec::start_builtin_task_job(
+        parser,
+        parsed_source,
+        source.clone(),
+        vec![L!("eval").to_owned(), source],
+        io_chain,
+    );
+    suspension.record_job(job.internal_job_id);
     let handle = parser.add_suspension(Arc::new(suspension));
     streams.out.appendln(&handle.to_wstring());
     Ok(SUCCESS)

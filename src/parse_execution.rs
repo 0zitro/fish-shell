@@ -59,8 +59,9 @@ use crate::{
     path::{path_as_implicit_cd, path_try_get_path},
     prelude::*,
     proc::{
-        ConcreteAssignment, InternalJobId, Job, JobControl, JobProperties, ProcStatus, Process,
-        ProcessType, get_job_control_mode, job_reap, no_exec, process_mark_finished_children,
+        ConcreteAssignment, InternalJobId, Job, JobControl, JobGroupRef, JobProperties, ProcStatus,
+        Process, ProcessType, get_job_control_mode, job_reap, no_exec,
+        process_mark_finished_children,
     },
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
@@ -116,9 +117,6 @@ pub struct ExecutionContext {
     /// The block IO chain.
     /// For example, in `begin; foo ; end < file.txt` this would have the 'file.txt' IO.
     block_io: IoChain,
-
-    /// Whether the next job this context runs starts in the background.
-    background_next_job: bool,
 
     /// The job group nested jobs reuse.
     pub(crate) job_group: Option<crate::proc::JobGroupRef>,
@@ -214,16 +212,7 @@ impl ExecutionContext {
             pstree,
             cancel_signal: None,
             block_io,
-            background_next_job: false,
             job_group: None,
-        }
-    }
-
-    /// Construct a context whose next job starts in the background.
-    pub fn new_with_background_job(pstree: ParsedSourceRef, block_io: IoChain) -> Self {
-        Self {
-            background_next_job: true,
-            ..Self::new(pstree, block_io)
         }
     }
 
@@ -1302,8 +1291,7 @@ impl ExecutionContext {
         if no_exec() {
             return JobStep::Completed(EndExecutionReason::Ok);
         }
-        let background_next_job = std::mem::take(&mut self.background_next_job);
-        if self.job_is_simple_block(job_node) && !background_next_job && job_node.bg.is_none() {
+        if self.job_is_simple_block(job_node) && job_node.bg.is_none() {
             let statement = node_ref_of(job_node, &job_node.statement);
             return JobStep::Frame(Box::new(Frame::SimpleBlockJob(Box::new(
                 SimpleBlockJobFrame {
@@ -1320,7 +1308,7 @@ impl ExecutionContext {
                 },
             ))));
         }
-        self.run_job_leaf(ctx, job_node, associated_block, background_next_job)
+        self.run_job_leaf(ctx, job_node, associated_block)
     }
 
     /// Advance the frame that evaluates a simple block job.
@@ -2587,7 +2575,6 @@ impl ExecutionContext {
         ctx: &mut OperationContext<'_>,
         job_node: &ast::JobPipeline,
         _associated_block: Option<BlockId>,
-        background_next_job: bool,
     ) -> JobStep {
         if let Some(ret) = self.check_end_execution(ctx) {
             return JobStep::Completed(ret);
@@ -2598,7 +2585,7 @@ impl ExecutionContext {
             return JobStep::Completed(EndExecutionReason::Ok);
         }
 
-        let job_is_background = job_node.bg.is_some() || background_next_job;
+        let job_is_background = job_node.bg.is_some();
         let wants_timing = job_node_wants_timing(job_node);
         // It's an error to have 'time' in a background job.
         if wants_timing && job_is_background {
@@ -3725,7 +3712,8 @@ impl ExecutionContext {
         }
         frame.timer.take();
 
-        self.setup_group(ctx, &mut frame.job);
+        let parent_group = ctx.job_group.clone();
+        setup_job_group(ctx.parser(), parent_group.as_ref(), &mut frame.job);
         assert!(frame.job.group.is_some(), "Should have a group");
 
         // Now that we're done mutating the Job, we can stick it in an Arc
@@ -3762,68 +3750,65 @@ impl ExecutionContext {
             started: false,
         };
         ctx.parser().job_add(Rc::clone(&job));
-        if job_is_background {
-            ctx.parser()
-                .record_started_background_job(job.internal_job_id);
-        }
         frame.awaiting_job = true;
         FrameAction::Push(Box::new(Frame::Job(Box::new(job_frame))))
     }
+}
 
-    // Assign a job group to the given job.
-    fn setup_group(&self, ctx: &mut OperationContext<'_>, j: &mut Job) {
-        // We can use the parent group if it's compatible and we're not backgrounded.
-        if ctx
-            .job_group
-            .as_ref()
-            .is_some_and(|job_group| job_group.has_job_id() || !j.wants_job_id())
-            && !j.is_initially_background()
-        {
-            j.group.clone_from(&ctx.job_group);
-            return;
-        }
-
-        // A background job whose stages include a task has the job-control state without a process
-        // group: `fg` and `bg` resume its tasks and the job has no pgroup to move the terminal to.
-        if j.is_initially_background()
-            && self.use_job_control(ctx)
-            && j.processes().iter().any(|process| process.is_task_stage())
-        {
-            j.group = Some(JobGroup::create_with_job_control(
-                j.command().to_owned(),
-                false,
-            ));
-            j.group().is_foreground.store(false);
-            j.flags_mut().is_group_root = true;
-            return;
-        }
-
-        if j.processes()[0].is_internal() || !self.use_job_control(ctx) {
-            // This job either doesn't have a pgroup (e.g. a simple block), or lives in fish's pgroup.
-            j.group = Some(JobGroup::create(j.command().to_owned(), j.wants_job_id()));
-        } else {
-            // This is a "real job" that gets its own pgroup.
-            j.processes_mut()[0].leads_pgrp = true;
-            let wants_terminal = !ctx.parser().scope().is_event;
-            j.group = Some(JobGroup::create_with_job_control(
-                j.command().to_owned(),
-                wants_terminal,
-            ));
-        }
-        j.group().is_foreground.store(!j.is_initially_background());
-        j.flags_mut().is_group_root = true;
+// Assign a job group to the given job.
+pub(crate) fn setup_job_group(
+    parser: &mut Parser,
+    parent_group: Option<&JobGroupRef>,
+    j: &mut Job,
+) {
+    // We can use the parent group if it's compatible and we're not backgrounded.
+    if parent_group.is_some_and(|job_group| job_group.has_job_id() || !j.wants_job_id())
+        && !j.is_initially_background()
+    {
+        j.group = parent_group.cloned();
+        return;
     }
 
-    // Return whether we should apply job control to our processes.
-    fn use_job_control(&self, ctx: &mut OperationContext<'_>) -> bool {
-        if ctx.parser().is_command_substitution() {
-            return false;
-        }
-        match get_job_control_mode() {
-            JobControl::All => true,
-            JobControl::Interactive => ctx.parser().is_interactive(),
-            JobControl::None => false,
-        }
+    // A background job whose stages include a task has the job-control state without a process
+    // group: `fg` and `bg` resume its tasks and the job has no pgroup to move the terminal to.
+    if j.is_initially_background()
+        && use_job_control(parser)
+        && j.processes().iter().any(|process| process.is_task_stage())
+    {
+        j.group = Some(JobGroup::create_with_job_control(
+            j.command().to_owned(),
+            false,
+        ));
+        j.group().is_foreground.store(false);
+        j.flags_mut().is_group_root = true;
+        return;
+    }
+
+    if j.processes()[0].is_internal() || !use_job_control(parser) {
+        // This job either doesn't have a pgroup (e.g. a simple block), or lives in fish's pgroup.
+        j.group = Some(JobGroup::create(j.command().to_owned(), j.wants_job_id()));
+    } else {
+        // This is a "real job" that gets its own pgroup.
+        j.processes_mut()[0].leads_pgrp = true;
+        let wants_terminal = !parser.scope().is_event;
+        j.group = Some(JobGroup::create_with_job_control(
+            j.command().to_owned(),
+            wants_terminal,
+        ));
+    }
+    j.group().is_foreground.store(!j.is_initially_background());
+    j.flags_mut().is_group_root = true;
+}
+
+// Return whether we should apply job control to our processes.
+fn use_job_control(parser: &mut Parser) -> bool {
+    if parser.is_command_substitution() {
+        return false;
+    }
+    match get_job_control_mode() {
+        JobControl::All => true,
+        JobControl::Interactive => parser.is_interactive(),
+        JobControl::None => false,
     }
 }
 

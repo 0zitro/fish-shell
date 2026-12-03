@@ -32,12 +32,13 @@ use crate::io::{
 };
 use crate::nix::isatty;
 use crate::null_terminated_array::OwningNullTerminatedArray;
+use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId, BlockType, Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::proc::{
-    InternalJobId, InternalProc, Job, JobGroupRef, Pid, ProcStatus, Process, ProcessType,
-    SuspensionDirection, hup_jobs, is_interactive_session, jobs_requiring_warning_on_exit,
-    print_exit_warning_for_jobs,
+    InternalJobId, InternalProc, Job, JobGroupRef, JobProperties, Pid, ProcStatus, Process,
+    ProcessType, SuspensionDirection, hup_jobs, is_interactive_session,
+    jobs_requiring_warning_on_exit, print_exit_warning_for_jobs,
 };
 use crate::reader::{reader_run_count, restore_term_mode};
 use crate::redirection::{Dup2List, dup2_list_resolve_chain};
@@ -48,7 +49,7 @@ use crate::trace::trace_if_enabled_with_args;
 use crate::wait_operation::TaskWaitOperation;
 use crate::wutil::{fish_wcstol, perror_nix};
 use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul, write_loop};
-use fish_widestring::{ToWString as _, bytes2wcstring, wcs2bytes, wcs2zstring};
+use fish_widestring::{ToWString as _, WString, bytes2wcstring, wcs2bytes, wcs2zstring};
 use libc::{EXIT_FAILURE, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, c_int};
 use nix::{
     errno::Errno,
@@ -63,6 +64,7 @@ use std::{
     mem::MaybeUninit,
     num::NonZeroU32,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+    rc::Rc,
     slice,
     sync::{
         Arc,
@@ -810,6 +812,45 @@ fn exec_task_process(parser: &mut Parser, j: &Job, p: &Process, io_chain: IoChai
     let _ = p.task_id.set(task_id);
     parser.schedule_runnable_task(task_id);
     Ok(())
+}
+
+/// Start a background job whose single stage is the builtin `argv` over `io_chain` and return it.
+///
+/// The source of a command form is one evaluation with its own task, but it is not a pipeline read
+/// from a job node. Its job is one builtin process; the builtin-stage path creates the task, and a
+/// builtin that queues an eval source (`eval`) evaluates that source in the same task.
+pub(crate) fn start_builtin_task_job(
+    parser: &mut Parser,
+    parsed_source: ParsedSourceRef,
+    command: WString,
+    argv: Vec<WString>,
+    io_chain: IoChain,
+) -> Rc<Job> {
+    let mut properties = JobProperties {
+        initial_background: true,
+        ..Default::default()
+    };
+    {
+        let scope = parser.scope();
+        properties.skip_notification =
+            scope.is_subshell || parser.is_block() || scope.is_event || !parser.is_interactive();
+        properties.from_event_handler = scope.is_event;
+    }
+    let mut job = Job::new(properties, command);
+    job.set_parsed_source(parsed_source);
+    let mut process = Process::new();
+    process.typ = ProcessType::Builtin;
+    process.is_task_stage = true;
+    process.is_first_in_job = true;
+    process.is_last_in_job = true;
+    process.set_argv(argv);
+    job.processes = vec![process].into_boxed_slice();
+    crate::parse_execution::setup_job_group(parser, None, &mut job);
+    let job = Rc::new(job);
+    parser.job_add(Rc::clone(&job));
+    job.mark_constructed();
+    let _ = exec_task_process(parser, &job, &job.processes()[0], io_chain);
+    job
 }
 
 fn get_performer_for_builtin(p: &Process, j: &Job, io_chain: &IoChain) -> Box<ProcPerformer> {

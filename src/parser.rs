@@ -442,9 +442,6 @@ pub struct Parser {
     /// The variable assignments of the stage the enclosing task evaluates in place.
     pending_stage_assignments: Vec<ConcreteAssignment>,
 
-    /// The last job a background evaluation started.
-    last_started_background_job: Option<InternalJobId>,
-
     /// The session task, which reads the shell's store.
     session_task: TaskId,
 
@@ -524,7 +521,6 @@ impl Parser {
             current_task: session_task,
             pending_stage_job: None,
             pending_stage_assignments: Vec::new(),
-            last_started_background_job: None,
             session_task,
             file_evaluation_depth: 0,
             native_frame_holders: Vec::new(),
@@ -702,7 +698,7 @@ impl Parser {
         let job_list = ps.top_job_list();
         if !job_list.is_empty() {
             // Execute the top job list.
-            self.eval_node(&job_list, io, job_group, block_type, false)
+            self.eval_node(&job_list, io, job_group, block_type)
         } else {
             let status = ProcStatus::from_exit_code(self.last_status());
             EvalRes {
@@ -712,36 +708,6 @@ impl Parser {
                 no_status: true,
             }
         }
-    }
-
-    /// Evaluate the parsed source with its top-level job started in the background.
-    ///
-    /// Return the evaluation result and the job the evaluation started, so the caller can name the
-    /// producer the evaluation created.
-    pub fn eval_parsed_source_background(
-        &mut self,
-        ps: &ParsedSourceRef,
-        io: &IoChain,
-    ) -> (EvalRes, Option<InternalJobId>) {
-        self.last_started_background_job = None;
-        let job_list = ps.top_job_list();
-        let eval_res = if !job_list.is_empty() {
-            self.eval_node(&job_list, io, None, BlockType::Top, true)
-        } else {
-            let status = ProcStatus::from_exit_code(self.last_status());
-            EvalRes {
-                status,
-                break_expand: false,
-                was_empty: true,
-                no_status: true,
-            }
-        };
-        (eval_res, self.last_started_background_job)
-    }
-
-    /// Record the job a background evaluation started.
-    pub(crate) fn record_started_background_job(&mut self, job: InternalJobId) {
-        self.last_started_background_job = Some(job);
     }
 
     pub fn eval_wstr(
@@ -804,12 +770,11 @@ impl Parser {
         block_io: &IoChain,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
-        background_job: bool,
     ) -> EvalRes {
         // This native call holds the evaluation's frames; a task suspension cannot resume through
         // them, so `suspend` refuses a suspension of the task whose frames are held here.
         self.native_frame_holders.push(self.current_task_id());
-        let result = self.eval_node_inner(node, block_io, job_group, block_type, background_job);
+        let result = self.eval_node_inner(node, block_io, job_group, block_type);
         self.native_frame_holders.pop();
         result
     }
@@ -825,7 +790,6 @@ impl Parser {
         block_io: &IoChain,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
-        background_job: bool,
     ) -> EvalRes {
         // Only certain blocks are allowed.
         assert_matches!(
@@ -901,11 +865,7 @@ impl Parser {
         };
 
         // Create a new execution context.
-        let mut execution_ctx = if background_job {
-            ExecutionContext::new_with_background_job(node.parsed_source_ref(), block_io.clone())
-        } else {
-            ExecutionContext::new(node.parsed_source_ref(), block_io.clone())
-        };
+        let mut execution_ctx = ExecutionContext::new(node.parsed_source_ref(), block_io.clone());
         execution_ctx.job_group = job_group.cloned();
 
         // A nested evaluation writes through its own descriptors and job group. The task's active

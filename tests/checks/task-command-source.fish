@@ -11,6 +11,19 @@ echo resume_status=$status
 # CHECK: line:second
 # CHECK: resume_status=0
 
+# The operands are joined with spaces, exactly as the operands of `eval` are.
+set -l handle (suspend --fd 5:out 'echo' 'joined' '>&5')
+echo joined_count=(count $handle)
+resume $handle 5>| command sed 's/^/joined:/'
+# CHECK: joined_count=1
+# CHECK: joined:joined
+
+set -l word expanded
+set -l handle (suspend --fd 5:out echo $word '>&5' ';' echo 'second' '>&5')
+resume $handle 5>| command sed 's/^/words:/'
+# CHECK: words:expanded
+# CHECK: words:second
+
 set -l handle (suspend 'echo one; set -g source_global 1')
 resume $handle
 echo one_status=$status
