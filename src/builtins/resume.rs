@@ -627,10 +627,14 @@ pub(crate) fn step_resume_operation(
         // A suspended producer is a condition of the shape, not an event: it makes a job wake
         // immediate and constant, so it is not part of the wait. A producer that can still end wakes
         // the operation when it does, even when no descriptor changes.
+        // A producer that has already stopped cannot produce another event: completed, stopped and
+        // suspended producers make the job condition permanently ready, which would wake the
+        // operation in a loop while a descriptor is still blocked. Only a producer that can still
+        // complete is a condition for the wait.
         let job_wake = operation.job.filter(|id| {
-            parser
-                .job_with_internal_id(*id)
-                .is_some_and(|job| !parser.job_is_suspended(&job))
+            parser.job_with_internal_id(*id).is_some_and(|job| {
+                !job.is_completed() && !job.is_stopped() && !parser.job_is_suspended(&job)
+            })
         });
         return match wait_reason(&waits, job_wake) {
             Some(reason) => OperationStep::Blocked(reason),

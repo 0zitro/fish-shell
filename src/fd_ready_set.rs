@@ -71,8 +71,7 @@ pub fn poll_fd_ready_or_hangup(fd: i32, readiness: Readiness) -> bool {
         revents: 0,
     };
     let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
-    ready > 0
-        && (pollfd.revents & (events | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+    ready > 0 && (pollfd.revents & (events | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
 
 /// Returns whether an fd is readable.

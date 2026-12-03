@@ -1,0 +1,36 @@
+# RUN: fish=%fish %fish %s
+
+# The command form's source is one evaluation: every statement writes the recorded descriptors and
+# runs in the source task's store.
+set -l handle (suspend --fd 5:out 'echo first >&5; echo second >&5')
+echo handle_count=(count $handle)
+resume $handle 5>| command sed 's/^/line:/'
+echo resume_status=$status
+# CHECK: handle_count=1
+# CHECK: line:first
+# CHECK: line:second
+# CHECK: resume_status=0
+
+set -l handle (suspend 'echo one; set -g source_global 1')
+resume $handle
+echo one_status=$status
+echo session_global=(set -q source_global; echo $status)
+# CHECK: one
+# CHECK: one_status=0
+# CHECK: session_global=1
+
+# A `suspend` in any statement is a task suspension of the source, and the shell continues.
+set -l handle (suspend --fd 3:out 'echo before; suspend >&3; echo after')
+echo outer_count=(count $handle)
+echo shell_continues
+wait $handle
+echo point_status=$status
+string match -q '*suspended*' -- (builtin jobs)
+echo source_suspended=$status
+disown $handle
+echo disown_status=$status
+# CHECK: outer_count=1
+# CHECK: shell_continues
+# CHECK: point_status=0
+# CHECK: source_suspended=0
+# CHECK: disown_status=0

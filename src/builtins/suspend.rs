@@ -222,8 +222,9 @@ fn parse_pair_backend(text: &wstr) -> Result<BindingBackend, FdBindingError> {
 /// input descriptor as a suspension and writes the handle that denotes it. The input is the stream
 /// a pipe delivers, whatever stage follows.
 ///
-/// When operands are present, the joined source is one pipeline; the command starts it with
-/// descriptors 0, 1 and 2 replaced by pipes whose shell ends are recorded, and writes the handle.
+/// When operands are present, the joined source is one evaluation: the command starts it as one
+/// background task with descriptors 0, 1 and 2 replaced by pipes whose shell ends are recorded, and
+/// writes the handle.
 pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
     let cmd = argv[0];
 
@@ -417,10 +418,12 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
 /// Start the joined source as one evaluation with descriptors 0, 1 and 2 suspended and every
 /// `--fd` binding suspended besides.
 ///
-/// The record describes the descriptors of the whole evaluation: every job the source starts
-/// writes its recorded descriptors into the shell ends of the pipes. The source's stages are tasks,
-/// so the command does not wait for them; the handle is written once the source job exists, and its
-/// suspensions are separate records minted when the source reaches them.
+/// The record describes the descriptors of the whole evaluation: every statement the source
+/// evaluates writes its recorded descriptors into the shell ends of the pipes. The source is one
+/// task: it is evaluated inside a block, so every statement belongs to the same background task and
+/// a `suspend` in any of them suspends that task rather than the shell. The command does not wait
+/// for the task; the handle is written once the source job exists, and its suspensions are separate
+/// records minted when the source reaches them.
 fn suspend_command_pipeline(
     parser: &mut Parser,
     streams: &mut IoStreams,
@@ -430,11 +433,24 @@ fn suspend_command_pipeline(
     let source = join_strings(source_words, ' ');
 
     let mut errors = ParseErrorList::new();
-    let Some(parsed_source) =
-        parse_source(source.clone(), ParseTreeFlags::default(), Some(&mut errors))
-    else {
+    if parse_source(source.clone(), ParseTreeFlags::default(), Some(&mut errors)).is_none() {
         eprintf!("%s", parser.get_backtrace(&source, &errors));
         return Err(STATUS_INVALID_ARGS);
+    }
+
+    // The source is one task: a block whose body is the joined source. The block is the stage of
+    // the started job, so its statements share one evaluation and one set of descriptors, and a
+    // suspension anywhere in the source suspends that task.
+    let wrapped_source = {
+        let mut wrapped = L!("begin\n").to_owned();
+        wrapped.push_utfstr(&source);
+        wrapped.push('\n');
+        wrapped.push_utfstr(L!("end"));
+        wrapped
+    };
+    let Some(parsed_source) = parse_source(wrapped_source, ParseTreeFlags::default(), None) else {
+        // The source parsed on its own; wrapping it in a block cannot introduce a syntax error.
+        unreachable!("a parsed source wrapped in a block parses");
     };
 
     let Ok(stdin_pipe) = make_autoclose_pipes() else {
