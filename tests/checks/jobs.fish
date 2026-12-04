@@ -137,5 +137,31 @@ end
 disown 252
 # CHECKERR: disown: Could not find job '252'
 
+# A foreground running job is the shell's own synchronous work, so `jobs` does not list it: the
+# listing excludes both itself and the pipeline that runs it.
+set -l listing "$(jobs | cat | command wc -l)"
+echo listed=(test $listing -eq 0; echo $status)
+# CHECK: listed=0
+
+# The rule holds under every job-control mode: a foreground running job is unlisted, while a
+# background job is listed.
+for mode in full interactive none
+    status job-control $mode
+    set -l listing "$(jobs | cat | command wc -l)"
+    test $listing -eq 0
+    echo foreground_$mode=$status
+    command sleep 0.2 &
+    jobs -q
+    echo background_$mode=$status
+    wait
+end
+status job-control none
+# CHECK: foreground_full=0
+# CHECK: background_full=0
+# CHECK: foreground_interactive=0
+# CHECK: background_interactive=0
+# CHECK: foreground_none=0
+# CHECK: background_none=0
+
 jobs %abc
 # CHECKERR: jobs: '%abc' is not a valid job ID

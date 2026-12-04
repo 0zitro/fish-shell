@@ -1153,8 +1153,16 @@ impl Job {
         has_stopped
     }
     /// The job is OK to be externally visible, e.g. to the user via `jobs`
+    ///
+    /// A foreground job that is merely running is the shell's own synchronous work: the prompt has
+    /// not returned, and the evaluator is inside it, so the user cannot name it. It becomes visible
+    /// when it is stopped, and a background job is visible from its creation. Hiding the foreground
+    /// running job also keeps the pipeline that runs `jobs` itself out of its own listing.
     pub fn is_visible(&self) -> bool {
-        !self.is_completed() && self.is_constructed() && !self.flags().disown_requested
+        !self.is_completed()
+            && self.is_constructed()
+            && !self.flags().disown_requested
+            && (!self.is_foreground() || self.is_stopped())
     }
     pub fn skip_notification(&self) -> bool {
         self.properties.skip_notification
