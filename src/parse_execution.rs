@@ -4025,11 +4025,11 @@ fn write_operation_step(operation: &mut TaskWriteOperation) -> WriteOperationSte
             TransferStep::Wait(wait) => return WriteOperationStep::Blocked(wait.fd),
             TransferStep::Failed(TransferFailure::Refused) => operation.current += 1,
             TransferStep::Failed(TransferFailure::Descriptor(errno)) => {
-                if errno == libc::EPIPE {
-                    if operation.status.is_none_or(|status| status == 0) {
-                        operation.status = Some(128 + libc::SIGPIPE);
-                    }
-                } else {
+                // A write that finds the consumer gone is a transport outcome, not the command's
+                // result; the consumer may have finished by design, and the stage keeps the status
+                // its evaluation recorded. A failed write to a direct descriptor is the command's
+                // result.
+                if errno != libc::EPIPE {
                     crate::wutil::perror_nix("write", nix::errno::Errno::from_raw(errno));
                     if operation.status.is_none_or(|status| status == 0) {
                         operation.status = Some(1);

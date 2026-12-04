@@ -1749,16 +1749,32 @@ pub(crate) fn collect_finished_process_output(block_io: &IoChain) {
 fn generate_process_exit_events(j: &Job, out_evts: &mut Vec<Event>) {
     // Historically we have avoided generating events for foreground jobs from event handlers, as an
     // event handler may itself produce a new event.
-    if !j.from_event_handler() || !j.is_foreground() {
-        for p in j.external_procs() {
-            if p.is_completed() && !p.posted_proc_exit.load() {
-                p.posted_proc_exit.store(true);
-                out_evts.push(Event::process_exit(
-                    p.pid().unwrap(),
-                    p.status().status_value(),
-                ));
+    if j.from_event_handler() && j.is_foreground() {
+        return;
+    }
+    // A foreground job settles in stage order: a later stage's completion must not be reported
+    // before an earlier stage's. Its events are generated once the job has completed or stopped,
+    // and then for the completed prefix of its processes. The shell is waiting on the job, so no
+    // observer sees the report earlier.
+    let settle_in_stage_order = j.is_foreground();
+    if settle_in_stage_order && !j.is_completed() && !j.is_stopped() {
+        return;
+    }
+    for p in j.external_procs() {
+        if !p.is_completed() {
+            if settle_in_stage_order {
+                break;
             }
+            continue;
         }
+        if p.posted_proc_exit.load() {
+            continue;
+        }
+        p.posted_proc_exit.store(true);
+        out_evts.push(Event::process_exit(
+            p.pid().unwrap(),
+            p.status().status_value(),
+        ));
     }
 }
 
