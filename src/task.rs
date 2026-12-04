@@ -220,6 +220,18 @@ impl TaskDescriptors {
     }
 }
 
+/// Where the result of a command is written.
+///
+/// A command that feeds a downstream stage writes its result into that stage's pipe; every other
+/// command writes it into the enclosing evaluation's output.
+#[derive(Clone)]
+pub(crate) enum PipelineResultDestination {
+    /// The pipe whose reader is the stage after the command.
+    Pipe(Arc<OwnedFd>),
+    /// The descriptors of the enclosing evaluation.
+    Enclosing(IoChain),
+}
+
 /// The job stage a scheduled task evaluates.
 pub(crate) struct StageTask {
     /// The descriptors the stage's evaluation reads.
@@ -230,6 +242,9 @@ pub(crate) struct StageTask {
 
     /// The job's process group, which the stage's child jobs reuse.
     pub(crate) job_group: Option<JobGroupRef>,
+
+    /// Where the stage's pipeline result goes.
+    pub(crate) pipeline_result_destination: PipelineResultDestination,
 
     /// The buffer that holds output piped into a later stage.
     pub(crate) buffered_output: Option<Arc<IoBufferfill>>,
@@ -268,6 +283,10 @@ pub(crate) struct Task {
     suspension_request: Option<Arc<crate::proc::SuspensionRecord>>,
     /// The words a resume delivers to the task's suspended stage, until that stage's next step.
     delivered_values: Option<Vec<WString>>,
+    /// What remains of a resumed stage whose command completed before the task stopped: after any
+    /// evaluation the resumption inserts, deliver the words to the stage's pipeline result
+    /// destination and finish the stage.
+    pending_stage_delivery: Option<PipelineResultDestination>,
     /// The handle that names this task in every state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
     /// The descriptors a resume appended for the resumed segment.
@@ -305,6 +324,7 @@ impl Task {
             eval_source_exec_count: None,
             suspension_request: None,
             delivered_values: None,
+            pending_stage_delivery: None,
             identity: None,
             resumed_chain: Vec::new(),
             block_io: IoChain::new(),
@@ -330,6 +350,7 @@ impl Task {
             eval_source_exec_count: None,
             suspension_request: None,
             delivered_values: None,
+            pending_stage_delivery: None,
             identity: None,
             resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
@@ -480,6 +501,7 @@ impl Task {
             eval_source_exec_count: None,
             suspension_request: None,
             delivered_values: None,
+            pending_stage_delivery: None,
             identity: None,
             resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
@@ -567,6 +589,17 @@ impl Task {
         self.delivered_values.take()
     }
 
+    /// Record what remains of a stage that completed before the task stopped.
+    pub fn set_pending_stage_delivery(&mut self, destination: PipelineResultDestination) {
+        let previous = self.pending_stage_delivery.replace(destination);
+        assert!(previous.is_none(), "a task has one pending stage delivery");
+    }
+
+    /// Take what remains of a stage that completed before the task stopped.
+    pub fn take_pending_stage_delivery(&mut self) -> Option<PipelineResultDestination> {
+        self.pending_stage_delivery.take()
+    }
+
     /// Append the descriptors a resume supplies to the task's active context and to the contexts
     /// its retained stages restore to.
     ///
@@ -578,6 +611,11 @@ impl Task {
         self.block_io.0.extend_from_slice(chain);
         if let Some(stage) = self.stage.as_mut() {
             stage.io_chain.0.extend_from_slice(chain);
+            if let PipelineResultDestination::Enclosing(enclosing) =
+                &mut stage.pipeline_result_destination
+            {
+                enclosing.0.extend_from_slice(chain);
+            }
         }
         for frame in self.frames.iter_mut() {
             if let Frame::Stage(stage_frame) = frame
@@ -604,6 +642,11 @@ impl Task {
         retain_own(&mut self.block_io, &resumed);
         if let Some(stage) = self.stage.as_mut() {
             retain_own(&mut stage.io_chain, &resumed);
+            if let PipelineResultDestination::Enclosing(enclosing) =
+                &mut stage.pipeline_result_destination
+            {
+                retain_own(enclosing, &resumed);
+            }
         }
         for frame in self.frames.iter_mut() {
             if let Frame::Stage(stage_frame) = frame

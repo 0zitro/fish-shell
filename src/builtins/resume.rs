@@ -182,9 +182,9 @@ fn resume_task(
             .appendln(wgettext!("resume: the suspended task is gone"));
         return Err(STATUS_CMD_ERROR);
     };
-    if !delivered_values.is_empty() {
-        parser.set_task_delivered_values(task_id, delivered_values);
-    }
+    // The resumption records its words even when it delivers none: a suspended stage that
+    // completed before stopping finishes on this resumption.
+    parser.set_task_delivered_values(task_id, delivered_values);
     let use_site_assignments = resume_process_assignments(parser);
     let replacements = install_use_site_bindings(parser, task_id, &use_site_assignments);
     drive_resumed_task(parser, streams, task_id, &relays);

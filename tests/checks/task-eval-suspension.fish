@@ -84,3 +84,12 @@ end
 
 drive_suspension_case eval_multiarg case_eval_multiarg 1
 # CHECK: case eval_multiarg trace=one points=1 status=0
+
+# A suspension in an eval source evaluated during word expansion by a command substitution.
+function case_eval_command_substitution
+    set -l value (eval 'echo word; suspend > $case_handle')
+    echo cmdsub=$value >>$case_out
+end
+
+drive_suspension_case eval_command_substitution case_eval_command_substitution 1
+# CHECK: case eval_command_substitution trace=cmdsub=word points=1 status=0

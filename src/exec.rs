@@ -28,7 +28,7 @@ use crate::function::FunctionProperties;
 use crate::io::IoBuffer;
 use crate::io::{
     BufferedOutputStream, IoBufferfill, IoChain, IoClose, IoDataRef, IoFd, IoMode, IoPipe,
-    IoStreams, OutputStream, SeparatedBuffer, StringOutputStream,
+    IoStreams, OutputStream, SeparatedBuffer, SeparationType, StringOutputStream,
 };
 use crate::nix::isatty;
 use crate::null_terminated_array::OwningNullTerminatedArray;
@@ -42,7 +42,7 @@ use crate::proc::{
 };
 use crate::reader::{reader_run_count, restore_term_mode};
 use crate::redirection::{Dup2List, dup2_list_resolve_chain};
-use crate::task::StageTask;
+use crate::task::{PipelineResultDestination, StageTask};
 use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
 use crate::threads::{ThreadPool, is_forked_child};
 use crate::trace::trace_if_enabled_with_args;
@@ -761,7 +761,13 @@ type ProcPerformer =
     dyn FnOnce(&mut Parser, Option<&mut OutputStream>, Option<&mut OutputStream>) -> ProcStatus;
 
 /// Schedule a task stage: build its frames and make its task runnable.
-fn exec_task_process(parser: &mut Parser, j: &Job, p: &Process, io_chain: IoChain) -> LaunchResult {
+fn exec_task_process(
+    parser: &mut Parser,
+    j: &Job,
+    p: &Process,
+    io_chain: IoChain,
+    result_destination: PipelineResultDestination,
+) -> LaunchResult {
     // A task stage writes through readiness frames, so its output reaches the next stage without a
     // capture held between the stages.
     let buffered_output = None;
@@ -803,6 +809,7 @@ fn exec_task_process(parser: &mut Parser, j: &Job, p: &Process, io_chain: IoChai
             io_chain,
             job: j.internal_job_id,
             job_group: j.group.clone(),
+            pipeline_result_destination: result_destination,
             buffered_output,
             variable_assignments: p.variable_assignments.clone(),
             parsed_source: source,
@@ -849,7 +856,14 @@ pub(crate) fn start_builtin_task_job(
     let job = Rc::new(job);
     parser.job_add(Rc::clone(&job));
     job.mark_constructed();
-    let _ = exec_task_process(parser, &job, &job.processes()[0], io_chain);
+    let pipeline_result_destination = PipelineResultDestination::Enclosing(io_chain.clone());
+    let _ = exec_task_process(
+        parser,
+        &job,
+        &job.processes()[0],
+        io_chain,
+        pipeline_result_destination,
+    );
     job
 }
 
@@ -1102,6 +1116,43 @@ pub(crate) fn exec_builtin_process_for_task(
     (status, output.into_transfers())
 }
 
+/// The transfers that write the words a resume delivers, and nothing when there are none.
+///
+/// The words are the command's result. A stage that feeds a downstream pipe writes them to that
+/// pipe as one record per line; otherwise they are the enclosing evaluation's output, and a
+/// capture there keeps their explicit-element structure.
+pub(crate) fn delivered_value_transfers(
+    values: &[WString],
+    destination: &PipelineResultDestination,
+) -> Vec<ByteTransfer> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    match destination {
+        PipelineResultDestination::Pipe(pipe) => {
+            let mut bytes = Vec::new();
+            for value in values {
+                bytes.extend_from_slice(&wcs2bytes(value.as_utfstr()));
+                bytes.push(b'\n');
+            }
+            vec![ByteTransfer::memory(
+                Arc::new(bytes),
+                TransferSink::Descriptor(pipe.as_raw_fd()),
+            )]
+        }
+        PipelineResultDestination::Enclosing(enclosing_chain) => {
+            let mut output = TaskBuiltinOutput::new(enclosing_chain);
+            {
+                let (out_stream, _) = output.streams();
+                for value in values {
+                    out_stream.append_with_separation(value, SeparationType::Explicitly, true);
+                }
+            }
+            output.into_transfers()
+        }
+    }
+}
+
 /// The buffered output a builtin stage writes after its operation returns.
 #[derive(Clone)]
 pub(crate) struct TaskWriteOperation {
@@ -1220,6 +1271,8 @@ pub(crate) struct PartialPipes {
 pub(crate) struct PendingStage {
     pub process_index: usize,
     pub chain: IoChain,
+    /// The pipe whose reader is the stage after this one, when the job has one.
+    pub(crate) output_pipe: Option<Arc<OwnedFd>>,
     pub piped_output_needs_buffering: bool,
     pub variable_assignments: Vec<crate::proc::ConcreteAssignment>,
 }
@@ -1275,6 +1328,15 @@ pub(crate) fn launch_stage(
     is_deferred_run: bool,
 ) -> Result<Option<PendingStage>, ()> {
     trace_if_enabled_with_args(parser, L!(""), p.argv());
+    let output_pipe = if p.is_last_in_job {
+        None
+    } else {
+        pipes.write.clone()
+    };
+    let pipeline_result_destination = match &output_pipe {
+        Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
+        None => PipelineResultDestination::Enclosing(block_io.clone()),
+    };
     let chain = process_io_chain(parser, p, block_io, pipes, deferred_pipes).ok_or(())?;
 
     if !p.evaluates_block_statement() {
@@ -1293,7 +1355,7 @@ pub(crate) fn launch_stage(
         .expect("the stage belongs to the job");
 
     if p.is_task_stage() {
-        exec_task_process(parser, j, p, chain)?;
+        exec_task_process(parser, j, p, chain, pipeline_result_destination)?;
         return Ok(None);
     }
 
@@ -1310,6 +1372,7 @@ pub(crate) fn launch_stage(
         ProcessType::Builtin => Ok(Some(PendingStage {
             process_index,
             chain,
+            output_pipe,
             piped_output_needs_buffering,
             variable_assignments: assignments,
         })),
@@ -1320,6 +1383,7 @@ pub(crate) fn launch_stage(
             Ok(Some(PendingStage {
                 process_index,
                 chain,
+                output_pipe,
                 piped_output_needs_buffering,
                 variable_assignments: assignments,
             }))
@@ -1327,6 +1391,7 @@ pub(crate) fn launch_stage(
         ProcessType::BlockNode(_) => Ok(Some(PendingStage {
             process_index,
             chain,
+            output_pipe,
             piped_output_needs_buffering,
             variable_assignments: assignments,
         })),

@@ -38,8 +38,7 @@ use crate::{
     flogf, function,
     input::{DecodeState, InvalidPolicy, decode_utf8},
     io::{
-        FdOutputStream, IoBufferfill, IoChain, IoPipe, IoStreams, OutputStream, SeparationType,
-        StringOutputStream,
+        FdOutputStream, IoBufferfill, IoChain, IoPipe, IoStreams, OutputStream, StringOutputStream,
     },
     job_group::JobGroup,
     operation_context::OperationContext,
@@ -66,7 +65,7 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
     signal::RawSignal,
-    task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
+    task::{PipelineResultDestination, StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
         AndorJobListFrame, AutoloadFileEval, BeginFrame, ConjunctionFrame, EvalFrame, EvalKind,
         ForFrame, ForHeaderExpansion, ForHeaderPhase, Frame, FrameStack, FunctionCallFrame,
@@ -776,21 +775,18 @@ impl ExecutionContext {
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
         if frame.stage_completed {
-            // The words a resume delivers are the resumed `suspend`'s output: the stage's retained
-            // chain receives them as explicitly separated records, before the segment continues.
+            // The words a resume delivers are the resumed command's result: the stage's downstream
+            // pipe when it feeds one, otherwise the enclosing evaluation's output. The stage's own
+            // redirections select only its output, not its result.
             if let Some(values) = ctx.parser().take_delivered_values() {
-                let mut output = TaskBuiltinOutput::new(&frame.stage.chain);
-                {
-                    let (out_stream, _) = output.streams();
-                    for value in &values {
-                        out_stream.append_with_separation(
-                            value,
-                            SeparationType::Explicitly,
-                            /*want_newline=*/ true,
-                        );
-                    }
-                }
-                let transfers = output.into_transfers();
+                // The stage restored its enclosing descriptors when its builtin returned, so the
+                // execution context's block IO is the enclosing output the result belongs to.
+                let pipeline_result_destination = match &frame.stage.output_pipe {
+                    Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
+                    None => PipelineResultDestination::Enclosing(self.block_io.clone()),
+                };
+                let transfers =
+                    crate::exec::delivered_value_transfers(&values, &pipeline_result_destination);
                 if !transfers.is_empty() {
                     frame.delivery_write = Some(TaskWriteOperation {
                         transfers,
@@ -4808,6 +4804,11 @@ impl Parser {
             }
         }
 
+        if frames_empty && let Some(finished) = self.deliver_pending_stage(task_id, previous_task) {
+            // The stage completed before the task stopped; this resumption is its remainder.
+            return finished;
+        }
+
         if frames_empty && self.task(task_id).is_some_and(|task| task.has_operation()) {
             // The operation belongs to the task's own stage, not to a nested stage frame.
             return self.step_task_operation(task_id, previous_task);
@@ -4927,6 +4928,11 @@ impl Parser {
                     libdata.returning = false;
                     libdata.loop_status = LoopStatus::Normals;
                 }
+                if let Some(finished) = self.deliver_pending_stage(task_id, previous_task) {
+                    // The stage completed before the task stopped; the evaluation this resumption
+                    // inserted ran first, and this step is the delivery and completion.
+                    return finished;
+                }
                 self.set_current_task(previous_task);
                 self.finish_stage_task(task_id, Some(status), previous_task);
                 true
@@ -4938,6 +4944,12 @@ impl Parser {
     fn step_task_operation(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
         match step_stage_operation(self) {
             OperationStep::Done(status) => {
+                if self
+                    .task(task_id)
+                    .is_some_and(|task| task.has_suspension_request())
+                {
+                    return self.suspend_stage_task(task_id, previous_task);
+                }
                 self.finish_stage_task(task_id, status, previous_task);
                 true
             }
@@ -4955,6 +4967,56 @@ impl Parser {
         }
     }
 
+    /// Advance a resumed stage's value delivery; the words are a result, not a status.
+    fn step_delivery_operation(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
+        match step_stage_operation(self) {
+            OperationStep::Done(_) => {
+                self.finish_stage_task(task_id, None, previous_task);
+                true
+            }
+            OperationStep::Blocked(reason) => {
+                if let Some(task) = self.task_mut(task_id) {
+                    let _ = task.transition_lifecycle_to(TaskLifecycle::Blocked);
+                }
+                self.set_current_task(previous_task);
+                self.register_blocked(task_id, reason);
+                false
+            }
+            OperationStep::Next(_) | OperationStep::Continue => {
+                unreachable!("the operation dispatcher runs the operation to a step")
+            }
+        }
+    }
+
+    /// Deliver the result of a stage that completed before the task stopped, and finish the stage.
+    ///
+    /// The words are those the continuing resumption recorded, after any evaluation the resumption
+    /// inserted before them; the stage keeps the status it recorded at suspension.
+    fn deliver_pending_stage(&mut self, task_id: TaskId, previous_task: TaskId) -> Option<bool> {
+        let pipeline_result_destination = self
+            .task_mut(task_id)
+            .and_then(Task::take_pending_stage_delivery)?;
+        let values = self
+            .task_mut(task_id)
+            .and_then(|task| task.take_delivered_values())
+            .unwrap_or_default();
+        let transfers =
+            crate::exec::delivered_value_transfers(&values, &pipeline_result_destination);
+        if transfers.is_empty() {
+            self.finish_stage_task(task_id, None, previous_task);
+            return Some(true);
+        }
+        if let Some(task) = self.task_mut(task_id) {
+            task.set_operation(StageOperation::Write(TaskWriteOperation {
+                transfers,
+                current: 0,
+                status: None,
+            }));
+        }
+        self.set_current_task(task_id);
+        Some(self.step_delivery_operation(task_id, previous_task))
+    }
+
     /// Suspend the stage task `task_id`, retaining the continuation of its evaluation.
     fn suspend_stage_task(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
         let suspension = self
@@ -4964,6 +5026,18 @@ impl Parser {
         let frames = self
             .take_task_frames(task_id)
             .expect("the suspended task records its frames");
+        let pipeline_result_destination = self
+            .task(task_id)
+            .and_then(|task| task.stage())
+            .map(|stage| stage.pipeline_result_destination.clone());
+        if let Some(pipeline_result_destination) = pipeline_result_destination
+            && let Some(task) = self.task_mut(task_id)
+        {
+            // The builtin stage ran to its suspension point: the resumption's remainder is the
+            // delivery of its result, after any evaluation the resumption inserts, and the stage's
+            // completion.
+            task.set_pending_stage_delivery(pipeline_result_destination);
+        }
         self.suspend_task(task_id, &suspension, frames);
         self.set_current_task(previous_task);
         false
