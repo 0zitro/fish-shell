@@ -47,11 +47,12 @@ enum ResumeMode {
 fn parse_resume_operands<'a>(
     operands: &'a [&'a wstr],
     mut mode: ResumeMode,
-) -> (ResumeMode, bool, Option<&'a wstr>, Vec<&'a wstr>) {
+) -> (ResumeMode, bool, Option<&'a wstr>, Vec<&'a wstr>, bool) {
     let mut handle = None;
     let mut words = Vec::new();
     let mut options_ended = false;
     let mut print_help = false;
+    let mut mixed = false;
     for arg in operands {
         if handle.is_none() {
             if !options_ended {
@@ -81,6 +82,7 @@ fn parse_resume_operands<'a>(
                 continue;
             }
             if *arg == L!("--eval") {
+                mixed |= !words.is_empty();
                 mode = ResumeMode::Eval;
                 continue;
             }
@@ -95,7 +97,7 @@ fn parse_resume_operands<'a>(
         }
         words.push(*arg);
     }
-    (mode, print_help, handle, words)
+    (mode, print_help, handle, words, mixed)
 }
 
 /// Consume a suspension and continue it with the command's descriptors.
@@ -107,7 +109,7 @@ fn parse_resume_operands<'a>(
 pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
     let cmd = argv[0];
 
-    let shortopts: &wstr = L!("h");
+    let shortopts: &wstr = L!("+h");
     let longopts: &[WOption] = &[
         wopt(L!("help"), ArgType::NoArgument, 'h'),
         wopt(L!("eval"), ArgType::NoArgument, 'e'),
@@ -146,13 +148,19 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         }
     }
 
-    let (mode, operands_help, handle_operand, words) =
+    let (mode, operands_help, handle_operand, words, mixed) =
         parse_resume_operands(&w.argv[w.wopt_index..], mode);
     print_help |= operands_help;
 
     if print_help {
         builtin_print_help(parser, streams, cmd);
         return Ok(SUCCESS);
+    }
+    if mode == ResumeMode::Eval && mixed {
+        streams.err.appendln(wgettext!(
+            "resume: --eval and delivered values are mutually exclusive"
+        ));
+        return Err(STATUS_INVALID_ARGS);
     }
 
     let Some(handle_operand) = handle_operand else {

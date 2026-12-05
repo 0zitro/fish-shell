@@ -206,6 +206,47 @@ echo command_substitution_trace=(string join , -- (cat $trace_command_substituti
 # CHECK: command_substitution_resume_status=0
 # CHECK: command_substitution_trace=value=[substituted]
 
+# A source that writes to the suspension's captured descriptor leaves those bytes for the resume
+# that continues the evaluation, and several source words are joined and evaluated as in `eval`.
+set -l trace_eval_capture $dir/trace-eval-capture
+set -l eval_capture_handle_file $dir/handle-eval-capture
+begin
+    set -l value (begin
+        echo captured_before
+        suspend >$eval_capture_handle_file
+        echo captured_after
+    end)
+    echo "value=[$(string join ' ' -- $value)]" >>$trace_eval_capture
+end &
+wait_file $eval_capture_handle_file
+set -l eval_capture_handle (cat $eval_capture_handle_file)
+resume --eval $eval_capture_handle -- echo injected
+echo eval_capture_status=$status
+resume $eval_capture_handle
+echo eval_capture_resume_status=$status
+echo eval_capture_trace=(string join , -- (cat $trace_eval_capture))
+# CHECK: eval_capture_status=0
+# CHECK: eval_capture_resume_status=0
+# CHECK: eval_capture_trace=value=[captured_before injected captured_after]
+
+# `--eval` and delivered values are mutually exclusive.
+set -l trace_eval_mixed $dir/trace-eval-mixed
+set -l eval_mixed_handle_file $dir/handle-eval-mixed
+begin
+    suspend >$eval_mixed_handle_file
+    echo resumed >>$trace_eval_mixed
+end &
+wait_file $eval_mixed_handle_file
+set -l eval_mixed_handle (cat $eval_mixed_handle_file)
+resume $eval_mixed_handle value --eval 2>/dev/null
+echo eval_mixed_status=$status
+resume $eval_mixed_handle
+echo eval_mixed_resume_status=$status
+echo eval_mixed_trace=(string join , -- (cat $trace_eval_mixed))
+# CHECK: eval_mixed_status=2
+# CHECK: eval_mixed_resume_status=0
+# CHECK: eval_mixed_trace=resumed
+
 # A capture awaiting its child evaluation is a shared nested suspension: the first copy to resume
 # finishes it, and the second observes it consumed without finishing it again.
 set -l trace_substitution $dir/trace-substitution
@@ -239,7 +280,8 @@ begin
         echo streamed
     end | suspend)
     suspend >$stream_affinity_handle_file
-    resume $inner | command cat >>$trace_stream_affinity
+    resume $inner 2>/dev/null | command cat >>$trace_stream_affinity
+    echo "stream_resume=$pipestatus[1]" >>$trace_stream_affinity
 end &
 wait_file $stream_affinity_handle_file
 set -l stream_affinity_handle (cat $stream_affinity_handle_file)
@@ -248,10 +290,15 @@ resume $stream_affinity_handle
 echo stream_affinity_first_status=$status
 resume $copied_stream_affinity_handle 2>/dev/null
 echo stream_affinity_second_status=$status
-echo stream_affinity_trace=(string join , -- (cat $trace_stream_affinity))
+set -l stream_affinity_lines (cat $trace_stream_affinity)
+echo stream_affinity_first_inner=(string replace -r 'stream_resume=' '' -- $stream_affinity_lines[2])
+echo stream_affinity_second_consumed=(test (string replace -r 'stream_resume=' '' -- $stream_affinity_lines[3]) -ne 0; echo $status)
+echo stream_affinity_trace=(string join , -- $stream_affinity_lines)
 # CHECK: stream_affinity_first_status=0
 # CHECK: stream_affinity_second_status=0
-# CHECK: stream_affinity_trace=streamed
+# CHECK: stream_affinity_first_inner=0
+# CHECK: stream_affinity_second_consumed=0
+# CHECK: stream_affinity_trace=streamed,stream_resume=0,stream_resume=1
 
 # A child process retained by the continuation is consumed by one copy's wait; the other observes it
 # consumed.
