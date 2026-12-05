@@ -1,15 +1,5 @@
 # RUN: fish=%fish %fish %s
 
-# Wait until the file exists and has content.
-function wait_file
-    for attempt in (seq 200)
-        test -s $argv[1]
-        and return 0
-        sleep 0.01
-    end
-    return 1
-end
-
 # A suspended generator receives the words its next `suspend` expands to: the capture around the
 # suspension holds the delivered words, the handle goes to fd 3 for the driver, and the loop frame
 # survives each point.

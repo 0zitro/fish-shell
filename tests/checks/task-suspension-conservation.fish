@@ -9,32 +9,6 @@
 # The oracle is the recorded baseline of the shell's own descriptors and children plus each form's
 # stated effect, never an internal counter.
 
-function job_spec
-    set -l lines (builtin jobs)
-    string replace -r '^([0-9]+)\t.*' '$1' -- $lines[1]
-end
-
-# Wait for `path` to be written, within a bounded number of scheduler pumps.
-function settle_file
-    for attempt in (seq 200)
-        test -s $argv[1]
-        and return 0
-        sleep 0.01
-    end
-    return 1
-end
-
-# Wait until the job table reports the stopped state the kill forms act on.
-function settle_suspended
-    for attempt in (seq 200)
-        builtin jobs | string match -q '*suspended*'
-        and return 0
-        sleep 0.01
-    end
-    echo "settle_suspended diag: $(builtin jobs | string join '; ')" >&2
-    return 1
-end
-
 # A suspended task resumed to completion; its resumed segment records the effect.
 function form_task_resume
     set -g form_handle (mktemp)
@@ -44,7 +18,7 @@ function form_task_resume
         suspend >$form_handle
         echo resumed >>$form_trace
     end &
-    settle_file $form_handle
+    wait_file $form_handle
     set -l handle (cat $form_handle)
     resume $handle >/dev/null
     wait $handle 2>/dev/null
@@ -59,9 +33,9 @@ function form_task_killed
     begin
         suspend >$form_handle
     end &
-    settle_file $form_handle
+    wait_file $form_handle
     set -l handle (cat $form_handle)
-    settle_suspended
+    wait_suspended
     or return 1
     kill -TERM $handle
     wait $handle 2>/dev/null
@@ -78,9 +52,9 @@ function form_task_child_killed
         command sleep 5 &
         suspend >$form_handle
     end &
-    settle_file $form_handle
+    wait_file $form_handle
     set -l handle (cat $form_handle)
-    settle_suspended
+    wait_suspended
     or return 1
     # The `&` child's frame is popped, so it is not in the terminated closure: it survives the
     # parent's termination and stays tracked, and this form collects it after asserting that.
@@ -117,9 +91,9 @@ function form_task_disowned
     begin
         suspend >$form_handle
     end &
-    set -l spec (job_spec)
-    settle_file $form_handle
-    settle_suspended
+    set -l spec (task_job_spec)
+    wait_file $form_handle
+    wait_suspended
     or return 1
     set -l handle (cat $form_handle)
     disown %$spec

@@ -12,8 +12,7 @@ function drive_suspension_case -a name case_function expected_points
     begin
         $case_function
     end &
-    set -l specs (builtin jobs | string replace -r '^([0-9]+)\t.*' '$1')
-    set -l spec $specs[1]
+    set -l spec (task_job_spec)
     set -l points 0
     set -l status_of_job 0
     while test -n "$spec"; and builtin jobs -q %$spec 2>/dev/null

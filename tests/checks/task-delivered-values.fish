@@ -1,27 +1,5 @@
 # RUN: fish=%fish %fish %s
 
-# Return the job spec of the most recently started job.
-function task_job_spec
-    set -l lines (builtin jobs)
-    string replace -r '^([0-9]+)\t.*' '$1' -- $lines[1]
-end
-
-# Wait until the job's first stage suspends.
-function wait_task_suspended
-    set -l spec $argv[1]
-    for attempt in (seq 200)
-        string match -q '*suspended*' -- (builtin jobs %$spec 2>/dev/null)
-        and return 0
-        sleep 0.01
-    end
-    return 1
-end
-
-# Return the identity of the job's first task stage.
-function task_identity
-    builtin jobs -i %$argv[1] | string match --regex '^\^[0-9]+$' | head -1
-end
-
 # The words a resume delivers are the suspended command's result: they are produced at that
 # command's position on the enclosing evaluation's output, while the command's own redirection holds
 # the handle.
@@ -121,7 +99,7 @@ begin
     printf 'packed=%s\n' (string join , -- $cap) >$directory/out
 end &
 set -l spec (task_job_spec)
-wait_task_suspended $spec
+wait_suspended $spec
 set -l identity (task_identity $spec)
 resume $identity packed-one 2>/dev/null
 sleep 0.2

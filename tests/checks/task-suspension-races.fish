@@ -1,11 +1,5 @@
 # RUN: %fish %s
 
-# Return the job spec of the most recently started job.
-function race_job_spec
-    set -l lines (builtin jobs)
-    string replace -r '^([0-9]+)\t.*' '$1' -- $lines[1]
-end
-
 # Two tasks resume one handle: the record is affine, so exactly one consumes the continuation and
 # the other reports the consumed suspension.
 set -l handle_file (mktemp)
@@ -44,7 +38,7 @@ begin
     true
 end | command sleep 30 &
 sleep 0.3
-set -l mixed_spec (race_job_spec)
+set -l mixed_spec (task_job_spec)
 set -l mixed_targets (jobs -i %$mixed_spec)
 kill -STOP $mixed_targets
 sleep 0.2
@@ -66,7 +60,7 @@ begin
     suspend > $partial_handle_file
 end | command sleep 30 &
 sleep 0.3
-set -l partial_spec (race_job_spec)
+set -l partial_spec (task_job_spec)
 set -l partial_targets (jobs -i %$partial_spec)
 set -l partial_listing (builtin jobs)
 string match -q '*suspended*' -- $partial_listing
@@ -98,7 +92,7 @@ for i in (seq 5)
     begin
         sleep 30
     end &
-    set -l spec (race_job_spec)
+    set -l spec (task_job_spec)
     set -l identity (jobs -i %$spec)
     kill -TERM $identity
     wait $identity

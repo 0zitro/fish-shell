@@ -1,11 +1,5 @@
 # RUN: fish=%fish %fish %s
 
-# Return the job spec of the most recently started job.
-function task_job_spec
-    set -l lines (builtin jobs)
-    string replace -r '^([0-9]+)\t.*' '$1' -- $lines[1]
-end
-
 # A task that suspends stops at the suspension point, writes its handle to the suspend command's
 # redirection, and leaves the job listed as suspended.
 set -l handle_file (mktemp)

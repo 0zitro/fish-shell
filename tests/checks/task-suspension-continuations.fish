@@ -11,11 +11,6 @@
 # the point count. The marker is a command in the same frames, not a nested evaluation, because a
 # task cannot suspend inside a native evaluation.
 
-function case_job_spec
-    set -l lines (builtin jobs)
-    string replace -r '^([0-9]+)\t.*' '$1' -- $lines[1]
-end
-
 # The suspension marker: settled by the case flag so the two executions differ only here.
 function mark_suspension
     if test "$case_drive" = 1
@@ -33,7 +28,7 @@ function run_body
     begin
         $argv[1]
     end &
-    set -l spec (case_job_spec)
+    set -l spec (task_job_spec)
     set -l identity (jobs -i %$spec)
     set -l points 0
     while true
