@@ -11,18 +11,92 @@ use crate::exec::{
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
 use crate::io::IoMode;
+use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_execution::OperationStep;
+use crate::parse_tree::parse_source;
 use crate::proc::{
     ConcreteAssignment, InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle,
     SuspensionRecord, SuspensionResolution,
 };
 use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
+use crate::task_frame::{EvalFrame, EvalKind, Frame};
 use crate::wutil::perror_nix;
+use fish_wcstringutil::join_strings;
 use fish_widestring::bytes2wcstring;
 use libc::{SHUT_WR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use nix::unistd::{read, write};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
+
+/// What a `resume` invocation does with the suspension.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ResumeMode {
+    /// Consume the continuation and run it to its next stop.
+    Continue,
+    /// Evaluate source at the cursor without consuming the continuation.
+    Eval,
+    /// Return a second handle for the same continuation without consuming it.
+    Copy,
+}
+
+/// Parse the operands after the options a `WGetopter` consumed: the handle, then the words the
+/// invocation delivers or the source it evaluates.
+///
+/// Options may follow the handle for `--eval` and `--copy`; `--` ends option parsing, so a delivered
+/// value that spells an option needs it.
+fn parse_resume_operands<'a>(
+    operands: &'a [&'a wstr],
+    mut mode: ResumeMode,
+) -> (ResumeMode, bool, Option<&'a wstr>, Vec<&'a wstr>) {
+    let mut handle = None;
+    let mut words = Vec::new();
+    let mut options_ended = false;
+    let mut print_help = false;
+    for arg in operands {
+        if handle.is_none() {
+            if !options_ended {
+                if *arg == L!("--") {
+                    options_ended = true;
+                    continue;
+                }
+                if *arg == L!("--eval") {
+                    mode = ResumeMode::Eval;
+                    continue;
+                }
+                if *arg == L!("--copy") {
+                    mode = ResumeMode::Copy;
+                    continue;
+                }
+                if *arg == L!("-h") || *arg == L!("--help") {
+                    print_help = true;
+                    continue;
+                }
+            }
+            handle = Some(*arg);
+            continue;
+        }
+        if !options_ended {
+            if *arg == L!("--") {
+                options_ended = true;
+                continue;
+            }
+            if *arg == L!("--eval") {
+                mode = ResumeMode::Eval;
+                continue;
+            }
+            if *arg == L!("--copy") {
+                mode = ResumeMode::Copy;
+                continue;
+            }
+            if *arg == L!("-h") || *arg == L!("--help") {
+                print_help = true;
+                continue;
+            }
+        }
+        words.push(*arg);
+    }
+    (mode, print_help, handle, words)
+}
 
 /// Consume a suspension and continue it with the command's descriptors.
 ///
@@ -34,14 +108,25 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     let cmd = argv[0];
 
     let shortopts: &wstr = L!("h");
-    let longopts: &[WOption] = &[wopt(L!("help"), ArgType::NoArgument, 'h')];
+    let longopts: &[WOption] = &[
+        wopt(L!("help"), ArgType::NoArgument, 'h'),
+        wopt(L!("eval"), ArgType::NoArgument, 'e'),
+        wopt(L!("copy"), ArgType::NoArgument, 'c'),
+    ];
 
+    let mut mode = ResumeMode::Continue;
     let mut print_help = false;
     let mut w = WGetopter::new(shortopts, longopts, argv);
     while let Some(c) = w.next_opt() {
         match c {
             'h' => {
                 print_help = true;
+            }
+            'e' => {
+                mode = ResumeMode::Eval;
+            }
+            'c' => {
+                mode = ResumeMode::Copy;
             }
             ':' => {
                 builtin_missing_argument(parser, streams, cmd, None, argv[w.wopt_index - 1], true);
@@ -61,13 +146,16 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         }
     }
 
+    let (mode, operands_help, handle_operand, words) =
+        parse_resume_operands(&w.argv[w.wopt_index..], mode);
+    print_help |= operands_help;
+
     if print_help {
         builtin_print_help(parser, streams, cmd);
         return Ok(SUCCESS);
     }
 
-    let operands = &w.argv[w.wopt_index..];
-    let Some((handle_operand, delivered_operands)) = operands.split_first() else {
+    let Some(handle_operand) = handle_operand else {
         streams
             .err
             .appendln(wgettext!("resume: expected one suspension handle"));
@@ -80,12 +168,15 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         ));
         return Err(STATUS_INVALID_ARGS);
     };
-    let delivered_values: Vec<WString> = delivered_operands
-        .iter()
-        .map(|word| (*word).to_owned())
-        .collect();
-    // The form decides whether the values have a receiver, so it is read before the suspension is
-    // consumed: a resume that cannot deliver the values leaves the suspension as it is.
+    let words: Vec<WString> = words.iter().map(|word| (*word).to_owned()).collect();
+    if mode == ResumeMode::Copy && !words.is_empty() {
+        streams
+            .err
+            .appendln(wgettext!("resume: --copy does not take values"));
+        return Err(STATUS_INVALID_ARGS);
+    }
+    // The form decides whether the words have a receiver, so it is read before the suspension is
+    // consumed: a resume that cannot deliver the words leaves the suspension as it is.
     let preview = match parser.find_suspension(handle) {
         SuspensionResolution::Unknown => {
             streams.err.appendln(&wgettext_fmt!(
@@ -103,6 +194,69 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         }
         SuspensionResolution::Available(record) => record,
     };
+
+    match mode {
+        ResumeMode::Copy => {
+            if preview.form() != SuspensionForm::Task
+                || preview.continuation_task().is_none()
+            {
+                streams.err.appendln(wgettext!(
+                    "resume: the suspension has no continuation to copy"
+                ));
+                return Err(STATUS_CMD_ERROR);
+            }
+            let Some(copy) = parser.copy_continuation(&preview) else {
+                streams
+                    .err
+                    .appendln(wgettext!("resume: the suspended task is gone"));
+                return Err(STATUS_CMD_ERROR);
+            };
+            streams.out.appendln(&copy.to_wstring());
+            return Ok(SUCCESS);
+        }
+        ResumeMode::Eval => {
+            if preview.form() != SuspensionForm::Task
+                || preview.continuation_task().is_none()
+            {
+                streams.err.appendln(wgettext!(
+                    "resume --eval: the suspension has no continuation to evaluate in"
+                ));
+                return Err(STATUS_INVALID_ARGS);
+            }
+            let source = join_strings(&words, ' ');
+            let mut errors = ParseErrorList::new();
+            let Some(parsed) =
+                parse_source(source.clone(), ParseTreeFlags::default(), Some(&mut errors))
+            else {
+                eprintf!("%s", parser.get_backtrace(&source, &errors));
+                return Err(STATUS_ILLEGAL_CMD);
+            };
+            let task_id = preview
+                .continuation_task()
+                .expect("the eval suspension retains its continuation");
+            let frame = Frame::Eval(EvalFrame {
+                jobs: parsed.top_job_list(),
+                kind: EvalKind::Cursor { resumed: false },
+                block_id: None,
+            });
+            if !parser.start_cursor_eval(task_id, frame, Arc::clone(&preview)) {
+                streams
+                    .err
+                    .appendln(wgettext!("resume: the suspended task is gone"));
+                return Err(STATUS_CMD_ERROR);
+            }
+            if streams.out.flush_and_check_error() != STATUS_CMD_OK {
+                return Err(STATUS_CMD_ERROR);
+            }
+            drive_resumed_task(parser, streams, task_id, &[]);
+            let status = parser.task_point_status(task_id).unwrap_or(0);
+            finish_outputs(streams)?;
+            return BuiltinResult::from_dynamic(status);
+        }
+        ResumeMode::Continue => {}
+    }
+
+    let delivered_values = words;
     if !delivered_values.is_empty() && preview.form() != SuspensionForm::Task {
         streams.err.appendln(wgettext!(
             "resume: the suspension has no continuation to receive values"

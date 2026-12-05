@@ -824,6 +824,19 @@ impl SuspensionRecord {
             .expect("the suspension availability lock is not poisoned")
     }
 
+    /// Return a second record for the same affine payload with its own continuation and identity.
+    ///
+    /// A copied evaluation state's handle owns the continuation of the copied task; the descriptors,
+    /// their availability and the job link are the payload both handles share.
+    pub(crate) fn copy_for_continuation(&self) -> SuspensionRecord {
+        SuspensionRecord {
+            payload: Arc::clone(&self.payload),
+            continuation: Mutex::new(None),
+            continuation_consumed: Mutex::new(false),
+            identity_task: Mutex::new(None),
+        }
+    }
+
     /// Record the task this handle names in every state.
     pub(crate) fn record_identity_task(&self, task: TaskId) {
         let previous = self
@@ -1094,9 +1107,11 @@ impl Job {
         self.properties.initial_background
     }
 
-    /// Mark this job as constructed. The job must not have previously been marked as constructed.
+    /// Mark this job as constructed.
+    ///
+    /// Copies of one evaluation share the job, so more than one copy reaches the launch point of a
+    /// job the suspension interrupted; construction is a property of the shared job.
     pub fn mark_constructed(&self) {
-        assert!(!self.is_constructed(), "Job was already constructed");
         self.flags_mut().constructed = true;
     }
 

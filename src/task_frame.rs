@@ -461,6 +461,16 @@ pub(crate) enum EvalKind {
         block_type: BlockType,
     },
 
+    /// A source a `resume --eval` evaluates at a suspension's cursor.
+    ///
+    /// The source's own suspension replaces the suspended continuation; a source that ends before
+    /// suspending stops the task without stepping the retained frames. A suspended cursor source
+    /// continues into the retained frames when it next completes.
+    Cursor {
+        /// Whether the source has suspended, so its continuation now includes the retained frames.
+        resumed: bool,
+    },
+
     /// The command-not-found handler.
     NotFound {
         /// The event block the handler's jobs run under.

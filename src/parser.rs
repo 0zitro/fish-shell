@@ -911,6 +911,11 @@ impl Parser {
                     // not hold; `suspend` refuses a suspension inside a nested evaluation.
                     unreachable!("a nested evaluation does not suspend its task");
                 }
+                EvalOutcome::Stopped => {
+                    // A cursor evaluation is stepped by the scheduler for the task it peeks, not by
+                    // a nested native evaluation.
+                    unreachable!("a nested evaluation does not stop at a cursor");
+                }
                 EvalOutcome::Blocked(reason) => {
                     let current = self.current_task_id();
                     self.register_blocked(current, reason);
@@ -1311,6 +1316,47 @@ impl Parser {
         };
         self.schedule_runnable_task(task_id);
         Some((task_id, job_id))
+    }
+
+    /// Make the task `id` runnable with `frame` above its retained frames.
+    ///
+    /// `resume --eval` uses this: the retained continuation is not taken, so `suspension` remains
+    /// available while the source evaluates, and the task stops with its frames when the source
+    /// ends. The source runs with the task's own descriptor chain, not the resuming command's.
+    pub(crate) fn start_cursor_eval(
+        &mut self,
+        id: TaskId,
+        frame: Frame,
+        suspension: Arc<SuspensionRecord>,
+    ) -> bool {
+        let Some(task) = self.task_mut(id) else {
+            return false;
+        };
+        task.frames_mut().push(frame);
+        task.set_cursor_eval(suspension);
+        let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
+        self.schedule_runnable_task(id);
+        true
+    }
+
+    /// Copy the continuation a suspension retains, giving the copy its own handle and continuation.
+    ///
+    /// The copy shares the suspension's affine payload, the task store, the function namespace and
+    /// the job table with the original; the original record is not taken, so both handles resume
+    /// independently.
+    pub(crate) fn copy_continuation(
+        &mut self,
+        suspension: &Arc<SuspensionRecord>,
+    ) -> Option<SuspensionHandle> {
+        let continuation = suspension.continuation_task()?;
+        let task = self.task(continuation)?.copy_for_continuation();
+        let copy_id = self.tasks.insert(task);
+        let record = Arc::new(suspension.copy_for_continuation());
+        record.record_continuation(copy_id);
+        record.record_identity_task(copy_id);
+        let handle = self.add_suspension(Arc::clone(&record));
+        self.task_mut(copy_id)?.set_identity(handle, record);
+        Some(handle)
     }
 
     /// Record the words a resume delivers to the task `id`'s suspended stage.

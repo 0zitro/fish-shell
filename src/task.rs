@@ -72,6 +72,16 @@ impl TaskStore {
             functions: self.functions.copy_for_task(),
         }
     }
+
+    /// Return a store shared by a copied continuation: every variable scope and the function
+    /// namespace are the same store, so a write either copy makes is visible to the other, while
+    /// `$status` and the other per-process data remain the task's own.
+    fn shared_view(&self) -> TaskStore {
+        TaskStore {
+            variables: self.variables.shared_view(),
+            functions: self.functions.clone(),
+        }
+    }
 }
 
 /// The descriptors recorded for a task, keyed by file descriptor.
@@ -233,6 +243,7 @@ pub(crate) enum PipelineResultDestination {
 }
 
 /// The job stage a scheduled task evaluates.
+#[derive(Clone)]
 pub(crate) struct StageTask {
     /// The descriptors the stage's evaluation reads.
     pub(crate) io_chain: IoChain,
@@ -299,6 +310,9 @@ pub(crate) struct Task {
     scoped_data: ScopedCell<ScopedData>,
     /// The pipeline node this task is evaluating.
     current_node: ScopedRefCell<Option<NodeRef<ast::JobPipeline>>>,
+    /// The suspension a `resume --eval` peeks: the task's retained continuation whose slot the
+    /// source's own suspension replaces.
+    cursor_eval: Option<Arc<SuspensionRecord>>,
 }
 
 impl Task {
@@ -331,6 +345,7 @@ impl Task {
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
             current_node: ScopedRefCell::new(None),
+            cursor_eval: None,
         }
     }
 
@@ -357,7 +372,54 @@ impl Task {
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
+            cursor_eval: None,
         }
+    }
+
+    /// Return a task that continues `self`'s retained evaluation: the frames and task-local data are
+    /// copied, while the store, function namespace, job table and suspensions are shared.
+    ///
+    /// A copy is made only at a suspension point, where no stage operation is in flight; the
+    /// operations of a running task are not part of a continuation.
+    pub fn copy_for_continuation(&self) -> Task {
+        debug_assert!(
+            self.operations.is_empty(),
+            "a continuation holds no in-flight stage operation"
+        );
+        Task {
+            store: self.store.shared_view(),
+            descriptors: self.descriptors.copy_for_task(),
+            frames: self.frames.clone(),
+            lifecycle: TaskLifecycle::Suspended,
+            stage: self.stage.clone(),
+            blocks: self.blocks.clone(),
+            assignment_block: self.assignment_block,
+            event_handlers: self.event_handlers.clone(),
+            operations: Vec::new(),
+            completion_status: self.completion_status,
+            eval_source_exec_count: self.eval_source_exec_count,
+            suspension_request: None,
+            delivered_values: self.delivered_values.clone(),
+            pending_stage_delivery: self.pending_stage_delivery.clone(),
+            identity: None,
+            resumed_chain: self.resumed_chain.clone(),
+            block_io: self.block_io.clone(),
+            job_group: self.job_group.clone(),
+            scoped_data: ScopedCell::new(self.scoped_data.get()),
+            current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
+            cursor_eval: None,
+        }
+    }
+
+    /// Record the suspension a `resume --eval` peeks at this task's cursor.
+    pub fn set_cursor_eval(&mut self, suspension: Arc<SuspensionRecord>) {
+        let previous = self.cursor_eval.replace(suspension);
+        assert!(previous.is_none(), "a task peeks one suspension");
+    }
+
+    /// Take the suspension a `resume --eval` peeks at this task's cursor.
+    pub fn take_cursor_eval(&mut self) -> Option<Arc<SuspensionRecord>> {
+        self.cursor_eval.take()
     }
 
     /// Record the status at which the task's evaluation finishes.
@@ -508,6 +570,7 @@ impl Task {
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
+            cursor_eval: None,
         };
         task.store.variables.set_last_pid(WString::new());
         task

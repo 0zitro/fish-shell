@@ -175,6 +175,12 @@ enum FrameAction {
 
     /// The running task suspends; the frame retains the position that continues it.
     Suspend,
+
+    /// The frame ends the task's current evaluation without stepping the retained frames.
+    ///
+    /// `resume --eval` uses this when the source ends before a suspension: the task returns to its
+    /// suspended state with the continuation it had, which the frame stack below retains.
+    Stop,
 }
 
 /// The outcome of evaluating one task's frames.
@@ -187,6 +193,9 @@ pub(crate) enum EvalOutcome {
 
     /// The evaluation suspends; its frame stack records where a resume continues it.
     Suspended,
+
+    /// The evaluation stopped at the source a `resume --eval` evaluated.
+    Stopped,
 }
 
 /// Return a push action for `frame`.
@@ -255,6 +264,9 @@ impl ExecutionContext {
                 FrameAction::Suspend => {
                     frames.push(frame);
                     return EvalOutcome::Suspended;
+                }
+                FrameAction::Stop => {
+                    return EvalOutcome::Stopped;
                 }
             }
         }
@@ -1006,6 +1018,13 @@ impl ExecutionContext {
             }
             match &mut frame.kind {
                 EvalKind::Source { .. } => return FrameAction::Done(reason),
+                EvalKind::Cursor { resumed } => {
+                    return if *resumed {
+                        FrameAction::Done(reason)
+                    } else {
+                        FrameAction::Stop
+                    };
+                }
                 EvalKind::NotFound {
                     io_before,
                     statuses,
@@ -1053,6 +1072,10 @@ impl ExecutionContext {
         match &mut frame.kind {
             EvalKind::Source { block_type } => {
                 let block = ctx.parser().push_block(Block::scope_block(*block_type));
+                frame.block_id = Some(block);
+            }
+            EvalKind::Cursor { .. } => {
+                let block = ctx.parser().push_block(Block::scope_block(BlockType::Top));
                 frame.block_id = Some(block);
             }
             EvalKind::NotFound {
@@ -4901,11 +4924,38 @@ impl Parser {
             }
             EvalOutcome::Suspended => {
                 self.record_task_evaluation_context(task_id, &execution_ctx);
+                if let Some(cursor) = self
+                    .task_mut(task_id)
+                    .and_then(Task::take_cursor_eval)
+                {
+                    // The source's suspension is the task's next continuation; the continuation the
+                    // cursor peeked is consumed, and the source continues into the retained frames
+                    // when it next completes.
+                    let _ = cursor.take_continuation();
+                    for frame in frames.iter_mut().rev() {
+                        if let Frame::Eval(eval_frame) = frame
+                            && let EvalKind::Cursor { resumed } = &mut eval_frame.kind
+                        {
+                            *resumed = true;
+                            break;
+                        }
+                    }
+                }
                 let suspension = self
                     .task_mut(task_id)
                     .and_then(|task| task.take_suspension_request())
                     .expect("a suspended task records the suspension it requested");
                 self.suspend_task(task_id, &suspension, frames);
+                self.set_current_task(previous_task);
+                false
+            }
+            EvalOutcome::Stopped => {
+                self.record_task_evaluation_context(task_id, &execution_ctx);
+                if let Some(task) = self.task_mut(task_id) {
+                    task.take_cursor_eval();
+                    *task.frames_mut() = frames;
+                    let _ = task.transition_lifecycle_to(TaskLifecycle::Suspended);
+                }
                 self.set_current_task(previous_task);
                 false
             }
