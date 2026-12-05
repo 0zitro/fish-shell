@@ -197,9 +197,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
 
     match mode {
         ResumeMode::Copy => {
-            if preview.form() != SuspensionForm::Task
-                || preview.continuation_task().is_none()
-            {
+            if preview.continuation_task().is_none() {
                 streams.err.appendln(wgettext!(
                     "resume: the suspension has no continuation to copy"
                 ));
@@ -215,9 +213,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
             return Ok(SUCCESS);
         }
         ResumeMode::Eval => {
-            if preview.form() != SuspensionForm::Task
-                || preview.continuation_task().is_none()
-            {
+            if preview.continuation_task().is_none() {
                 streams.err.appendln(wgettext!(
                     "resume --eval: the suspension has no continuation to evaluate in"
                 ));
@@ -257,7 +253,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     }
 
     let delivered_values = words;
-    if !delivered_values.is_empty() && preview.form() != SuspensionForm::Task {
+    if !delivered_values.is_empty() && preview.continuation_task().is_none() {
         streams.err.appendln(wgettext!(
             "resume: the suspension has no continuation to receive values"
         ));
@@ -294,8 +290,11 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     if streams.out.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
+    if suspension.continuation_task().is_some() {
+        return resume_task(parser, streams, &suspension, delivered_values);
+    }
     match suspension.form() {
-        SuspensionForm::Task => resume_task(parser, streams, &suspension, delivered_values),
+        SuspensionForm::Task => Err(STATUS_CMD_ERROR),
         SuspensionForm::Stream | SuspensionForm::Command => {
             let handoff = pipeline_handoff(parser, streams);
             let operation = descriptor_operation(parser, streams, &suspension, handoff);

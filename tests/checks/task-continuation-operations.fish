@@ -190,6 +190,22 @@ echo observed_trace=(string join , -- (cat $trace_observed))
 # CHECK: observed_resume_status=0
 # CHECK: observed_trace=observed_before,observed_after
 
+# A suspension inside a command substitution reached through argument expansion is retained by the
+# calling task and resumed at the pending substitution.
+set -l trace_command_substitution $dir/trace-command-substitution
+set -l command_substitution_handle_file $dir/handle-command-substitution
+begin
+    set -l value (eval "echo substituted; suspend >$command_substitution_handle_file")
+    echo "value=[$value]" >>$trace_command_substitution
+end &
+wait_file $command_substitution_handle_file
+set -l command_substitution_handle (cat $command_substitution_handle_file)
+resume $command_substitution_handle
+echo command_substitution_resume_status=$status
+echo command_substitution_trace=(string join , -- (cat $trace_command_substitution))
+# CHECK: command_substitution_resume_status=0
+# CHECK: command_substitution_trace=value=[substituted]
+
 # A capture awaiting its child evaluation is a shared nested suspension: the first copy to resume
 # finishes it, and the second observes it consumed without finishing it again.
 set -l trace_substitution $dir/trace-substitution
@@ -199,8 +215,9 @@ begin
         echo inner_before >>$trace_substitution
         suspend >$substitution_handle_file
         echo inner_after >>$trace_substitution
+        echo inner_after
     end)
-    echo value=$value >>$trace_substitution
+    echo "value=[$value]" >>$trace_substitution
 end &
 wait_file $substitution_handle_file
 set -l substitution_handle (cat $substitution_handle_file)
@@ -210,7 +227,9 @@ echo substitution_first_status=$status
 resume $copied_substitution_handle
 echo substitution_second_status=$status
 echo substitution_trace=(string join , -- (cat $trace_substitution))
-# CHECK: substitution_trace=inner_before,inner_after,value=inner_after
+# CHECK: substitution_first_status=0
+# CHECK: substitution_second_status=0
+# CHECK: substitution_trace=inner_before,inner_after,value=[inner_after],inner_after,value=[]
 
 # A recorded stream held by the continuation is affine across copies: the first consumer wins.
 set -l trace_stream_affinity $dir/trace-stream-affinity
@@ -230,6 +249,8 @@ echo stream_affinity_first_status=$status
 resume $copied_stream_affinity_handle 2>/dev/null
 echo stream_affinity_second_status=$status
 echo stream_affinity_trace=(string join , -- (cat $trace_stream_affinity))
+# CHECK: stream_affinity_first_status=0
+# CHECK: stream_affinity_second_status=0
 # CHECK: stream_affinity_trace=streamed
 
 # A child process retained by the continuation is consumed by one copy's wait; the other observes it
@@ -253,6 +274,8 @@ echo child_second_status=$status
 set -l child_trace_lines (cat $trace_child)
 echo child_first_wait=(string replace -r 'child_wait=' '' -- $child_trace_lines[1])
 echo child_second_consumed=(test (string replace -r 'child_wait=' '' -- $child_trace_lines[2]) -ne 0; echo $status)
+# CHECK: child_first_status=0
+# CHECK: child_second_status=0
 # CHECK: child_first_wait=0
 # CHECK: child_second_consumed=0
 
@@ -261,7 +284,7 @@ set -l trace_delivery $dir/trace-delivery
 set -l delivery_handle_file $dir/handle-delivery
 begin
     set -l got (suspend >$delivery_handle_file)
-    echo got=$got >>$trace_delivery
+    echo "got=[$got]" >>$trace_delivery
 end &
 wait_file $delivery_handle_file
 set -l delivery_handle (cat $delivery_handle_file)
@@ -271,7 +294,9 @@ echo delivery_first_status=$status
 resume $copied_delivery_handle second
 echo delivery_second_status=$status
 echo delivery_trace=(string join , -- (cat $trace_delivery))
-# CHECK: delivery_trace=got=first,got=second
+# CHECK: delivery_first_status=0
+# CHECK: delivery_second_status=0
+# CHECK: delivery_trace=got=[first],got=[]
 
 # `--copy` does not take delivered values and leaves the suspension available.
 set -l trace_copy_values $dir/trace-copy-values

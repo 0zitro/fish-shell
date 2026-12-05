@@ -1359,6 +1359,26 @@ impl Parser {
         Some(handle)
     }
 
+    /// Give the task `id` the suspension record `record` as its identity and return its handle.
+    ///
+    /// The task was created with a Task-form identity record of its own; a command-form source
+    /// instead adopts the command-form record, so the handle the command returned and the handle a
+    /// `suspend` in the source writes are the same, and the continuation is recorded on the record
+    /// whose descriptors the command form published.
+    pub(crate) fn adopt_task_identity(
+        &mut self,
+        id: TaskId,
+        record: Arc<SuspensionRecord>,
+    ) -> Option<SuspensionHandle> {
+        if let Some((old_handle, _)) = self.task_mut(id)?.take_identity() {
+            self.forget_suspension(old_handle);
+        }
+        record.record_identity_task(id);
+        let handle = self.add_suspension(Arc::clone(&record));
+        self.task_mut(id)?.set_identity(handle, record);
+        Some(handle)
+    }
+
     /// Record the words a resume delivers to the task `id`'s suspended stage.
     pub(crate) fn set_task_delivered_values(&mut self, id: TaskId, values: Vec<WString>) {
         self.task_mut(id)
@@ -1940,6 +1960,11 @@ impl Parser {
                     }
                 })
             })
+    }
+
+    /// Return the job of the stage the enclosing task evaluates in place, while its builtin runs.
+    pub(crate) fn pending_stage_job(&self) -> Option<InternalJobId> {
+        self.pending_stage_job
     }
 
     /// Record the stage the enclosing task evaluates in place, with its variable assignments.

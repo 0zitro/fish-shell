@@ -4924,10 +4924,7 @@ impl Parser {
             }
             EvalOutcome::Suspended => {
                 self.record_task_evaluation_context(task_id, &execution_ctx);
-                if let Some(cursor) = self
-                    .task_mut(task_id)
-                    .and_then(Task::take_cursor_eval)
-                {
+                if let Some(cursor) = self.task_mut(task_id).and_then(Task::take_cursor_eval) {
                     // The source's suspension is the task's next continuation; the continuation the
                     // cursor peeked is consumed, and the source continues into the retained frames
                     // when it next completes.

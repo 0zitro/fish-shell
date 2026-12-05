@@ -305,11 +305,19 @@ impl FdMonitor {
         item_id
     }
 
-    pub fn with_fd(&self, item_id: FdMonitorItemId, cb: impl FnOnce(BorrowedFd)) {
+    /// Invoke `cb` with the item's file descriptor, and return whether the item is still monitored.
+    ///
+    /// A copy of an evaluation state can hold an item the original already finished, so the lookup
+    /// is not an assertion: the losing copy observes that the item is gone.
+    pub fn with_fd(&self, item_id: FdMonitorItemId, cb: impl FnOnce(BorrowedFd)) -> bool {
         let data = self.data.locked.lock().expect("Mutex poisoned!");
-        if let Some(fd) = &data.items.get(&item_id).unwrap().fd {
+        let Some(item) = data.items.get(&item_id) else {
+            return false;
+        };
+        if let Some(fd) = &item.fd {
             cb(fd.as_fd());
         }
+        true
     }
 
     /// Remove an item from the monitor and return its file descriptor.

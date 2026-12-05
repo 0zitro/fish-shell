@@ -1588,17 +1588,14 @@ fn push_syntax_error(errors: &mut ParseErrorList, source_start: usize, text: WSt
     });
 }
 
-/// Append a command-substitution error to `errors`, unless the same text is recorded already.
+/// Append a command-substitution error to `errors`.
 fn push_cmdsubst_error(errors: &mut ParseErrorList, cmdsub: &CommandSubstitution, text: WString) {
-    let error = ParseError {
+    errors.push(ParseError {
         source_start: cmdsub.opening_paren_offset(),
         source_length: cmdsub.end() - 1 - cmdsub.opening_paren_offset() + 1,
         code: ParseErrorCode::CmdSubst,
         text,
-    };
-    if !errors.iter().any(|recorded| recorded.text == error.text) {
-        errors.push(error);
-    }
+    });
 }
 
 /// Append an overflow error and return it.

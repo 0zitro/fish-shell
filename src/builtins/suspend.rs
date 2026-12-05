@@ -353,7 +353,9 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
         };
         let suspension = SuspensionRecord::new(SuspensionForm::Stream);
         suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::Out, shell_end);
-        let job = parser.current_stage_job();
+        let job = parser
+            .pending_stage_job()
+            .or_else(|| parser.current_stage_job());
         if let Some(job) = job {
             suspension.record_job(job);
         }
@@ -466,7 +468,7 @@ fn suspend_command_pipeline(
         stderr_pipe.write,
     )));
 
-    let suspension = SuspensionRecord::new(SuspensionForm::Command);
+    let suspension = Arc::new(SuspensionRecord::new(SuspensionForm::Command));
     suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::In, stdin_pipe.write);
     suspension.record_descriptor(STDOUT_FILENO, SuspensionDirection::Out, stdout_pipe.read);
     suspension.record_descriptor(STDERR_FILENO, SuspensionDirection::Out, stderr_pipe.read);
@@ -578,7 +580,8 @@ fn suspend_command_pipeline(
 
     // The source is one evaluation in one task: its job's single stage is the `eval` builtin, whose
     // task evaluates the joined source. The record names that job; the handle is written once the
-    // job exists.
+    // job exists. The task adopts the record as its identity, so a `suspend` in the source writes
+    // the handle the command form returned and records its continuation on the same record.
     let job = crate::exec::start_builtin_task_job(
         parser,
         parsed_source,
@@ -587,7 +590,14 @@ fn suspend_command_pipeline(
         io_chain,
     );
     suspension.record_job(job.internal_job_id);
-    let handle = parser.add_suspension(Arc::new(suspension));
+    let task_id = job.processes()[0]
+        .task_id
+        .get()
+        .copied()
+        .expect("the command form's source task is recorded");
+    let handle = parser
+        .adopt_task_identity(task_id, Arc::clone(&suspension))
+        .expect("the command form's source task is recorded");
     streams.out.appendln(&handle.to_wstring());
     Ok(SUCCESS)
 }

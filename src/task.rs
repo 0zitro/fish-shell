@@ -622,6 +622,11 @@ impl Task {
         self.identity.as_ref().map(|(_, record)| record)
     }
 
+    /// Take the handle and record that name this task.
+    pub fn take_identity(&mut self) -> Option<(SuspensionHandle, Arc<SuspensionRecord>)> {
+        self.identity.take()
+    }
+
     /// Record the suspension the task's evaluation requests once its current stage completes.
     pub fn request_suspension(&mut self, suspension: Arc<crate::proc::SuspensionRecord>) {
         let previous = self.suspension_request.replace(suspension);

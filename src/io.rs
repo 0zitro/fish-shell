@@ -372,7 +372,8 @@ impl IoBufferfill {
     }
 
     pub fn read_all_available(&self) {
-        fd_monitor().with_fd(self.item_id, |fd| self.buffer.read_all_available(fd));
+        // The item is absent when a copy of the evaluation state lost the capture to another copy.
+        let _ = fd_monitor().with_fd(self.item_id, |fd| self.buffer.read_all_available(fd));
     }
 
     /// Reset the receiver (possibly closing the write end of the pipe), and complete the fillthread
