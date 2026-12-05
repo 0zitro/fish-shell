@@ -64,11 +64,12 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
     let job_pos;
     let optind = opts.optind;
     if optind == argv.len() {
-        // Select last constructed job (i.e. first job in the job queue) that can be brought
-        // to the foreground.
+        // Select last constructed group root (i.e. first job in the job queue) that can be brought
+        // to the foreground. A child job of a task shares its group's id and has no spec of its own.
         let jobs = parser.jobs();
         match jobs.iter().enumerate().find(|(_pos, job)| {
-            job.is_constructed()
+            job.flags().is_group_root
+                && job.is_constructed()
                 && !job.is_completed()
                 && ((job.is_stopped() || parser.job_is_suspended(job) || !job.is_foreground())
                     && job.wants_job_control())

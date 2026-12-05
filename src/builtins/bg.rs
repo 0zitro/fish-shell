@@ -61,11 +61,13 @@ pub fn bg(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> B
     }
 
     if opts.optind == args.len() {
-        // No jobs were specified so use the most recent (i.e., last) job.
+        // No jobs were specified so use the most recent (i.e., last) group root. A child job of a
+        // task shares its group's id and has no spec of its own.
         let job_pos = {
             let jobs = parser.jobs();
             jobs.iter().position(|job| {
-                (job.is_stopped() || parser.job_is_suspended(job))
+                job.flags().is_group_root
+                    && (job.is_stopped() || parser.job_is_suspended(job))
                     && job.wants_job_control()
                     && !job.is_completed()
             })

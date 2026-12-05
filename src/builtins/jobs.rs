@@ -90,7 +90,13 @@ fn builtin_jobs_print(
                 out.push('\n');
             }
 
-            sprintf!(=> &mut out, "%d\t%s\t", j.job_id(), pgid);
+            let job_column = if j.flags().is_group_root {
+                j.job_id().to_wstring()
+            } else {
+                // A child job of a task shares its group's id and has no spec of its own.
+                L!("-").to_owned()
+            };
+            sprintf!(=> &mut out, "%s\t%s\t", job_column, pgid);
 
             if *HAVE_PROC_STAT {
                 sprintf!(=> &mut out, "%.0f%%\t", 100.0 * cpu_use(j));
@@ -242,9 +248,10 @@ pub fn jobs(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
     }
 
     if print_last {
-        // Ignore unconstructed jobs, i.e. ourself.
+        // Ignore unconstructed jobs, i.e. ourself. A child job shares its group's id, so the last
+        // job is the group root.
         for j in parser.jobs() {
-            if j.is_visible() {
+            if j.is_visible() && j.flags().is_group_root {
                 builtin_jobs_print(parser, j, mode, !streams.out_is_redirected, streams);
                 return Ok(SUCCESS);
             }

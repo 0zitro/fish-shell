@@ -163,5 +163,36 @@ status job-control none
 # CHECK: foreground_none=0
 # CHECK: background_none=0
 
+# A child job of a task shares its group's id and has no job spec: the listing marks its Job column
+# with '-', the no-operand selectors pick the group root, and the process/identity projections keep
+# the child.
+status job-control full
+begin
+    command sleep 0.5
+    command sleep 2
+end | command cat &
+for attempt in (seq 200)
+    test (count (jobs | string match -v '^Job')) -eq 2
+    and break
+    sleep 0.01
+end
+set -l columns (jobs | string replace -r '^([^\t]*)\t.*' '$1')
+echo child_job_columns=(count (string match -e -- '-' $columns))
+echo root_jobs=(string join , -- (string match -r '^[0-9]+$' -- $columns))
+echo process_ids=(count (jobs -p))
+echo stage_ids=(count (jobs -i))
+set -l last_row (jobs -l)
+echo last_job_is_root=(string match -q '*begin*' -- $last_row; echo $status)
+wait
+builtin jobs -q
+echo display_jobs_empty=$status
+status job-control none
+# CHECK: child_job_columns=1
+# CHECK: root_jobs=1
+# CHECK: process_ids=2
+# CHECK: stage_ids=3
+# CHECK: last_job_is_root=0
+# CHECK: display_jobs_empty=1
+
 jobs %abc
 # CHECKERR: jobs: '%abc' is not a valid job ID
