@@ -8,7 +8,7 @@
 
 use crate::ast;
 use crate::env::Statuses;
-use crate::event::Event;
+use crate::event::{Event, EventHandler};
 use crate::exec::{PartialPipes, PendingStage, TaskWriteOperation};
 use crate::expand::Expansion;
 use crate::function::{FunctionProperties, FunctionStore, PendingAutoload};
@@ -82,6 +82,8 @@ pub(crate) enum Frame {
     Stage(Box<StageFrame>),
     /// A begin or brace block, awaiting its body.
     Begin(BeginFrame),
+    /// An outcome awaiting delivery to the frame below it.
+    Result(ResultFrame),
     /// An `eval` source, awaiting its command list.
     Eval(EvalFrame),
     /// One if statement, at its current clause or body.
@@ -108,6 +110,7 @@ impl Frame {
             Frame::Job(frame) => frame.parsed_source.clone(),
             Frame::Stage(frame) => frame.parsed_source.clone(),
             Frame::Begin(frame) => frame.contents.parsed_source_ref(),
+            Frame::Result(frame) => frame.source.clone(),
             Frame::Eval(frame) => frame.jobs.parsed_source_ref(),
             Frame::If(frame) => frame.statement.parsed_source_ref(),
             Frame::While(frame) => frame.header.parsed_source_ref(),
@@ -439,6 +442,20 @@ pub(crate) struct BeginFrame {
     pub(crate) started: bool,
 }
 
+/// An outcome awaiting delivery to the frame below it.
+///
+/// An event handler the evaluation fired runs between a frame and the outcome that frame produced,
+/// so the outcome is recorded here and delivered when the handler completes.
+#[derive(Clone)]
+pub(crate) struct ResultFrame {
+    /// The outcome the frame below receives, or `None` when the frame below continues where it
+    /// stopped and receives no child outcome.
+    pub(crate) result: Option<EndExecutionReason>,
+
+    /// The parsed source the frame below evaluates.
+    pub(crate) source: ParsedSourceRef,
+}
+
 /// An `eval` source, awaiting its command list.
 #[derive(Clone)]
 pub(crate) struct EvalFrame {
@@ -460,6 +477,24 @@ pub(crate) enum EvalKind {
         /// The block type the source evaluates under.
         block_type: BlockType,
     },
+
+    /// A file the `source` builtin read, evaluated in the calling task's frames.
+    ///
+    /// The file's block, filename, non-interactive scope and `$argv` are established when the frame
+    /// starts and restored when it completes, so a suspension inside the file retains them.
+    File {
+        /// The file the source names.
+        filename: Arc<WString>,
+
+        /// The arguments the file reads as `$argv`.
+        argv: Vec<WString>,
+
+        /// The file semantics the evaluation replaced, once it starts.
+        file: Option<FileEvaluation>,
+    },
+
+    /// An event handler the task's evaluation fired.
+    Event(EventEvaluation),
 
     /// A source a `resume --eval` evaluates at a suspension's cursor.
     ///
@@ -488,17 +523,46 @@ pub(crate) enum EvalKind {
         /// The function store the evaluation replaced, once the evaluation starts.
         functions_before: Option<FunctionStore>,
         /// The file semantics the evaluation replaced, for an embedded function file.
-        file: Option<AutoloadFileEval>,
+        file: Option<FileEvaluation>,
     },
 }
 
-/// The file semantics an embedded function file evaluates under.
+/// The state of an event handler's evaluation in a task's frames.
 #[derive(Clone)]
-pub(crate) struct AutoloadFileEval {
+pub(crate) struct EventEvaluation {
+    /// The event the handler answers.
+    pub(crate) event: Event,
+
+    /// The handler this evaluation runs.
+    pub(crate) handler: Arc<EventHandler>,
+
+    /// The function store the handler's function comes from, when its definition captured one.
+    pub(crate) functions: Option<FunctionStore>,
+
+    /// The statuses the event carried when it fired.
+    pub(crate) statuses: Statuses,
+
+    /// The store the evaluation replaced, once it starts.
+    pub(crate) functions_before: Option<FunctionStore>,
+
+    /// The scoped evaluation data the handler replaced, once it starts.
+    pub(crate) scope_before: Option<ScopedData>,
+
+    /// The statuses the handler restores when it completes, once it starts.
+    pub(crate) statuses_before: Option<Statuses>,
+}
+
+/// The file semantics an evaluation replaces.
+#[derive(Clone)]
+pub(crate) struct FileEvaluation {
     /// The filename the evaluation replaces.
     pub(crate) filename_before: Option<Arc<WString>>,
+
     /// The scope the file evaluation replaces.
     pub(crate) scoped_before: ScopedData,
+
+    /// Whether the evaluation counts as a file evaluation, which `exit` and `return` observe.
+    pub(crate) counts_as_file: bool,
 }
 
 /// One job whose processes are being populated.

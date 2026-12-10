@@ -35,7 +35,7 @@ use crate::{
         DescriptorTable, Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle,
         TaskTable, WaitCondition, WaitReason,
     },
-    task_frame::{Frame, FrameStack, JobListFrame, StatementFrame},
+    task_frame::{EvalFrame, Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
     wait_handle::{TaskJobCompletion, WaitHandleStore},
     wutil::perror_nix,
@@ -451,8 +451,11 @@ pub struct Parser {
     /// The tasks whose frame stacks a native call holds.
     native_frame_holders: Vec<TaskId>,
 
-    /// The source an `eval` stage asked the evaluator to run as its child frame.
-    pending_eval: Option<ParsedSourceRef>,
+    /// The source a stage asked the evaluator to run as its child frame.
+    pending_eval: Option<EvalFrame>,
+
+    /// The event handlers the tasks have not evaluated yet, with the task whose frames run each.
+    pending_events: Vec<(TaskId, event::EventDispatch)>,
 
     /// The tasks that can run, in the order they were made runnable.
     scheduler: Scheduler,
@@ -525,6 +528,7 @@ impl Parser {
             file_evaluation_depth: 0,
             native_frame_holders: Vec::new(),
             pending_eval: None,
+            pending_events: Vec::new(),
             scheduler: Scheduler::new(),
             library_data: LibraryData::new(),
             syncs_uvars: false,
@@ -751,15 +755,79 @@ impl Parser {
         ret
     }
 
-    /// Queue the source an `eval` stage runs as the evaluator's child frame.
-    pub(crate) fn queue_eval(&mut self, source: ParsedSourceRef) {
-        let previous = self.pending_eval.replace(source);
+    /// Queue the source a stage runs as the evaluator's child frame.
+    pub(crate) fn queue_eval(&mut self, frame: EvalFrame) {
+        let previous = self.pending_eval.replace(frame);
         assert!(previous.is_none(), "one eval source is queued at a time");
     }
 
-    /// Take the source an `eval` stage queued for the evaluator.
-    pub(crate) fn take_pending_eval(&mut self) -> Option<ParsedSourceRef> {
+    /// Take the source a stage queued for the evaluator.
+    pub(crate) fn take_pending_eval(&mut self) -> Option<EvalFrame> {
         self.pending_eval.take()
+    }
+
+    /// Record that the task `task` evaluates the handler `dispatch` names before its next frame step.
+    pub(crate) fn queue_event(&mut self, task: TaskId, dispatch: event::EventDispatch) {
+        self.pending_events.push((task, dispatch));
+    }
+
+    /// Take the first event the task `task` has not evaluated yet.
+    pub(crate) fn take_pending_event(&mut self, task: TaskId) -> Option<event::EventDispatch> {
+        let index = self
+            .pending_events
+            .iter()
+            .position(|(target, _)| *target == task)?;
+        Some(self.pending_events.remove(index).1)
+    }
+
+    /// Return whether the task `task` has an event to evaluate.
+    pub(crate) fn has_pending_event(&self, task: TaskId) -> bool {
+        self.pending_events
+            .iter()
+            .any(|(target, _)| *target == task)
+    }
+
+    /// Drop the events the task `task` will never evaluate, returning them.
+    pub(crate) fn forget_pending_events(&mut self, task: TaskId) -> Vec<event::EventDispatch> {
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.pending_events.len());
+        for (target, dispatch) in self.pending_events.drain(..) {
+            if target == task {
+                dropped.push(dispatch);
+            } else {
+                kept.push((target, dispatch));
+            }
+        }
+        self.pending_events = kept;
+        dropped
+    }
+
+    /// Make the task `task` runnable so it can evaluate a queued event.
+    ///
+    /// The task evaluates the handler as a nested evaluation and records the wait it had again when
+    /// the handler completes, so the wait need not be satisfied for the handler to run.
+    pub(crate) fn wake_task_for_event(&mut self, task: TaskId) {
+        if self.scheduler.reason(task).is_none() {
+            return;
+        }
+        if !self
+            .task_mut(task)
+            .is_some_and(|task| task.transition_lifecycle_to(TaskLifecycle::Runnable))
+        {
+            return;
+        }
+        self.scheduler.wake(task);
+    }
+
+    /// Return whether the task `task` can evaluate an event in its frames.
+    pub(crate) fn task_accepts_event(&self, task: TaskId) -> bool {
+        self.task_lifecycle_of(task)
+            .is_some_and(|lifecycle| lifecycle != TaskLifecycle::Finished)
+    }
+
+    /// Return the session task's identity.
+    pub(crate) fn session_task_id(&self) -> TaskId {
+        self.session_task
     }
 
     /// Evaluates a node.
@@ -1905,6 +1973,11 @@ impl Parser {
     /// Remove the task `id` denotes, releasing the event handlers it registered.
     pub(crate) fn remove_task(&mut self, id: TaskId) -> Option<Task> {
         let mut task = self.tasks.remove(id)?;
+        // A task that is gone evaluates no queued event; the events a task queues are evaluated
+        // before its evaluation completes.
+        for dispatch in self.forget_pending_events(id) {
+            event::retire_dropped(&dispatch);
+        }
         for handler in task.take_event_handlers() {
             event::remove_handler(&handler);
         }

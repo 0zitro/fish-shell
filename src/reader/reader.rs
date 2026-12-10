@@ -923,10 +923,28 @@ fn read_i(parser: &mut Parser) {
     }
 }
 
-/// Read non-interactively.  Read input from stdin without displaying the prompt, using syntax
-/// highlighting. This is used for reading scripts and init files.
-/// The file is not closed.
+/// Read commands from the file non-interactively and evaluate them in the reading task's native
+/// evaluation.
 fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
+    let s = read_file_contents(parser, fd)?;
+    match parser.eval_wstr(s, io, None, BlockType::Top) {
+        Ok(_) => Ok(()),
+        Err(msg) => {
+            eprintf!("%s", msg);
+            Err(STATUS_CMD_ERROR)
+        }
+    }
+}
+
+/// Read the text `fd` holds, for a task that evaluates it in its own frames.
+pub(crate) fn reader_read_source(parser: &mut Parser, fd: RawFd) -> Result<WString, ErrorCode> {
+    signal_set_handlers_once(false);
+    read_file_contents(parser, fd)
+}
+
+/// Read the contents of `fd` and return its text, without evaluating it.
+/// The file is not closed.
+fn read_file_contents(parser: &mut Parser, fd: RawFd) -> Result<WString, ErrorCode> {
     let md = match fstat(fd) {
         Ok(md) => md,
         Err(err) => {
@@ -1001,14 +1019,7 @@ fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode
     if s.chars().next() == Some(UTF8_BOM_WCHAR) {
         s.remove(0);
     }
-
-    match parser.eval_wstr(s, io, None, BlockType::Top) {
-        Ok(_) => Ok(()),
-        Err(msg) => {
-            eprintf!("%s", msg);
-            Err(STATUS_CMD_ERROR)
-        }
-    }
+    Ok(s)
 }
 
 const FLOW_CONTROL_FLAGS: termios::InputFlags = {

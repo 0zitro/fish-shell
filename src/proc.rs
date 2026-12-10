@@ -1014,6 +1014,9 @@ pub struct Job {
 
     /// Flags associated with the job.
     pub job_flags: RefCell<JobFlags>,
+
+    /// The task whose evaluation launched the job, which evaluates the job's exit handlers.
+    owner_task: Option<crate::task::TaskId>,
 }
 
 impl Clone for Job {
@@ -1027,11 +1030,21 @@ impl Clone for Job {
             group: self.group.clone(),
             internal_job_id: Job::next_internal_job_id(),
             job_flags: RefCell::new(*self.job_flags.borrow()),
+            owner_task: self.owner_task,
         }
     }
 }
 
 impl Job {
+    /// Return the task whose evaluation launched this job.
+    pub(crate) fn owner_task(&self) -> Option<crate::task::TaskId> {
+        self.owner_task
+    }
+
+    /// Record the task whose evaluation launches this job.
+    pub(crate) fn set_owner_task(&mut self, owner: crate::task::TaskId) {
+        self.owner_task = Some(owner);
+    }
     /// Return a job identity no earlier job used.
     fn next_internal_job_id() -> InternalJobId {
         static NEXT_INTERNAL_JOB_ID: AtomicU64 = AtomicU64::new(1);
@@ -1817,7 +1830,7 @@ pub(crate) fn collect_finished_process_output(block_io: &IoChain) {
 }
 
 /// Generate process_exit events for any completed processes in `j`.
-fn generate_process_exit_events(j: &Job, out_evts: &mut Vec<Event>) {
+fn generate_process_exit_events(j: &Job, out_evts: &mut Vec<(Option<crate::task::TaskId>, Event)>) {
     // Historically we have avoided generating events for foreground jobs from event handlers, as an
     // event handler may itself produce a new event.
     if j.from_event_handler() && j.is_foreground() {
@@ -1842,26 +1855,29 @@ fn generate_process_exit_events(j: &Job, out_evts: &mut Vec<Event>) {
             continue;
         }
         p.posted_proc_exit.store(true);
-        out_evts.push(Event::process_exit(
-            p.pid().unwrap(),
-            p.status().status_value(),
+        out_evts.push((
+            j.owner_task(),
+            Event::process_exit(p.pid().unwrap(), p.status().status_value()),
         ));
     }
 }
 
 /// Given a job that has completed, generate job_exit and caller_exit events.
-fn generate_job_exit_events(j: &Job, out_evts: &mut Vec<Event>) {
+fn generate_job_exit_events(j: &Job, out_evts: &mut Vec<(Option<crate::task::TaskId>, Event)>) {
     // Generate proc and job exit events, except for foreground jobs originating in event handlers.
     if !j.from_event_handler() || !j.is_foreground() {
         // job_exit events.
         if j.posts_job_exit_events() {
             if let Some(last_pid) = j.last_pid() {
-                out_evts.push(Event::job_exit(last_pid, j.internal_job_id));
+                out_evts.push((j.owner_task(), Event::job_exit(last_pid, j.internal_job_id)));
             }
         }
     }
     // Generate caller_exit events.
-    out_evts.push(Event::caller_exit(j.internal_job_id, j.job_id()));
+    out_evts.push((
+        j.owner_task(),
+        Event::caller_exit(j.internal_job_id, j.job_id()),
+    ));
 }
 
 /// Return whether to emit a fish_job_summary call for a process.
@@ -2044,8 +2060,8 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
     remove_disowned_jobs(parser.jobs_mut());
 
     // Accumulate exit events into a new list, which we fire after the list manipulation is
-    // complete.
-    let mut exit_events = vec![];
+    // complete. An event names the task that launched the job, which evaluates its handlers.
+    let mut exit_events: Vec<(Option<crate::task::TaskId>, Event)> = vec![];
 
     // Defer processing under-construction jobs or jobs that want a message when we are not
     // interactive.
@@ -2128,8 +2144,8 @@ fn process_clean_after_marking(parser: &mut Parser, interactive: bool) -> bool {
     let printed = summarize_jobs(parser, &jobs_to_summarize);
 
     // Post pending exit events.
-    for evt in exit_events {
-        event::fire(parser, evt);
+    for (owner, evt) in exit_events {
+        event::fire_for_task(parser, evt, owner);
     }
 
     if printed {

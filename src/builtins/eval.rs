@@ -3,6 +3,8 @@
 use super::prelude::*;
 use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_tree::parse_source;
+use crate::parser::BlockType;
+use crate::task_frame::{EvalFrame, EvalKind};
 use fish_wcstringutil::join_strings;
 
 pub fn eval(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) -> BuiltinResult {
@@ -18,6 +20,12 @@ pub fn eval(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) ->
         eprintf!("%s", parser.get_backtrace(&source, &errors));
         return Err(STATUS_ILLEGAL_CMD);
     };
-    parser.queue_eval(parsed);
+    parser.queue_eval(EvalFrame {
+        jobs: parsed.top_job_list(),
+        kind: EvalKind::Source {
+            block_type: BlockType::Top,
+        },
+        block_id: None,
+    });
     Ok(SUCCESS)
 }

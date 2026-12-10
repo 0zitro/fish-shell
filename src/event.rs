@@ -13,6 +13,7 @@ use crate::{
     proc::{InternalJobId, Pid},
     reader::reader_update_termsize,
     signal::{RawSignal, signal_check_cancel, signal_handle},
+    task::TaskId,
 };
 use fish_common::{ScopeGuard, escape};
 use fish_widestring::str2wcstring;
@@ -154,7 +155,7 @@ impl EventHandler {
     }
 
     /// Return true if a handler is "one shot": it fires at most once.
-    fn is_one_shot(&self) -> bool {
+    pub(crate) fn is_one_shot(&self) -> bool {
         match self.desc {
             EventDescription::ProcessExit { pid } => pid.is_some(),
             EventDescription::JobExit { pid, .. } => pid.is_some(),
@@ -214,6 +215,11 @@ pub struct Event {
 }
 
 impl Event {
+    /// Return the arguments the event passes to a handler.
+    pub(crate) fn arguments(&self) -> &[WString] {
+        &self.arguments
+    }
+
     pub fn generic(desc: WString) -> Self {
         Self {
             desc: EventDescription::Generic { param: desc },
@@ -488,10 +494,43 @@ pub fn get_function_handlers(name: &wstr) -> EventHandlerList {
         .collect()
 }
 
-/// Perform the specified event. Since almost all event firings will not be matched by even a single
-/// event handler, we make sure to optimize the 'no matches' path. This means that nothing is
-/// allocated/initialized unless needed.
-fn fire_internal(parser: &mut Parser, event: &Event) {
+/// One handler an event names, with the context its evaluation reads.
+#[derive(Clone)]
+pub(crate) struct EventDispatch {
+    /// The event the handler answers.
+    pub(crate) event: Event,
+
+    /// The handler the event calls.
+    pub(crate) handler: Arc<EventHandler>,
+
+    /// The statuses the event carried when it fired.
+    pub(crate) statuses: crate::env::Statuses,
+}
+
+/// Fire the specified event, delivering the events that already waited for their moment first.
+///
+/// A handler the session task fires evaluates in a native call, which retains no continuation for
+/// it; a handler a task fires is queued for that task's frames, so a suspension inside it belongs to
+/// the task.
+pub fn fire(parser: &mut Parser, event: Event) {
+    fire_for_task(parser, event, None);
+}
+
+/// Fire `event` for the task `owner`, or for the task whose evaluation fires it when `owner` names
+/// none.
+pub(crate) fn fire_for_task(parser: &mut Parser, event: Event, owner: Option<TaskId>) {
+    // Fire events triggered by signals.
+    fire_delayed(parser);
+
+    if event.is_blocked(parser) {
+        BLOCKED_EVENTS.lock().expect("Mutex poisoned!").push(event);
+    } else {
+        dispatch_event(parser, &event, owner);
+    }
+}
+
+/// Hand `event` to the handlers that match it.
+fn dispatch_event(parser: &mut Parser, event: &Event, owner: Option<TaskId>) {
     // Suppress fish_trace during events.
     let _saved = parser.push_scope(|s| {
         s.is_event = true;
@@ -499,65 +538,157 @@ fn fire_internal(parser: &mut Parser, event: &Event) {
     });
 
     // Capture the event handlers that match this event.
-    let fire: Vec<_> = EVENT_HANDLERS
+    let handlers: Vec<_> = EVENT_HANDLERS
         .lock()
         .expect("event handler list should not be poisoned")
         .iter()
         .filter(|h| h.matches(event))
         .cloned()
         .collect();
-
-    // Iterate over our list of matching events. Fire the ones that are still present.
-    let mut fired_one_shot = false;
-    for handler in fire {
-        // A previous handler may have erased this one.
-        if handler.removed.load(Ordering::Relaxed) {
-            continue;
-        }
-
-        // Construct a buffer to evaluate, starting with the function name and then all the
-        // arguments.
-        let mut buffer = handler.function_name.clone();
-        for arg in &event.arguments {
-            buffer.push(' ');
-            buffer.push_utfstr(&escape(arg));
-        }
-
-        // Event handlers are not part of the main flow of code, so they are marked as
-        // non-interactive.
-        let _non_interactive = parser.push_scope(|s| s.is_interactive = false);
-        let saved_statuses = parser.last_statuses();
-        let parser = &mut **ScopeGuard::new(&mut *parser, |parser| {
-            parser.set_last_statuses(saved_statuses);
-        });
-
-        flog!(
-            event,
-            "Firing event '",
-            event.desc.str_param1().unwrap_or(L!("")),
-            "' to handler '",
-            handler.function_name,
-            "'"
-        );
-
-        let b = parser.push_block(Block::event_block(event.clone()));
-        if let Some(function_store) = &handler.function_store {
-            let saved_functions =
-                std::mem::replace(parser.functions_mut(), function_store.copy_for_task());
-            parser.eval(&buffer, &IoChain::new());
-            *parser.functions_mut() = saved_functions;
-        } else {
-            parser.eval(&buffer, &IoChain::new());
-        }
-        parser.pop_block(b);
-
-        handler.fired.store(true, Ordering::Relaxed);
-        fired_one_shot |= handler.is_one_shot();
+    if handlers.is_empty() {
+        return;
     }
 
+    if let Some(task) = dispatch_task(parser, owner) {
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG event {:?} owner={owner:?} current={:?} task={task:?} handlers={}",
+                event.desc,
+                parser.current_task_id(),
+                handlers.len()
+            );
+        }
+        queue_handlers(parser, event, handlers, task);
+    } else {
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG event {:?} owner={owner:?} current={:?} native handlers={}",
+                event.desc,
+                parser.current_task_id(),
+                handlers.len()
+            );
+        }
+        fire_handlers_natively(parser, event, handlers);
+    }
+}
+
+/// Return the task whose frames evaluate the handlers of an event `owner` names.
+fn dispatch_task(parser: &Parser, owner: Option<TaskId>) -> Option<TaskId> {
+    match owner {
+        Some(task) if task != parser.session_task_id() && parser.task_accepts_event(task) => {
+            Some(task)
+        }
+        // The session task evaluates its handlers in a native call, and a task that is gone has no
+        // frames to evaluate one.
+        Some(_) => None,
+        None => (!parser.current_task_is_session()).then(|| parser.current_task_id()),
+    }
+}
+
+/// Queue `handlers` for the task `task`, which evaluates them in its frames.
+fn queue_handlers(
+    parser: &mut Parser,
+    event: &Event,
+    handlers: Vec<Arc<EventHandler>>,
+    task: TaskId,
+) {
+    let statuses = parser.last_statuses();
+    for handler in handlers {
+        parser.queue_event(
+            task,
+            EventDispatch {
+                event: event.clone(),
+                handler: Arc::clone(&handler),
+                statuses: statuses.clone(),
+            },
+        );
+        // The handler fires when the task evaluates it; a one-shot handler retires as that
+        // evaluation ends.
+        handler.fired.store(true, Ordering::Relaxed);
+    }
+    parser.wake_task_for_event(task);
+}
+
+/// Retire a one-shot handler whose event is no longer evaluated.
+pub(crate) fn retire_dropped(dispatch: &EventDispatch) {
+    if dispatch.handler.is_one_shot() {
+        remove_handler(&dispatch.handler);
+    }
+}
+
+/// Evaluate every event the current task has queued in the task's current native call.
+pub(crate) fn fire_pending_events(parser: &mut Parser) {
+    let task = parser.current_task_id();
+    while let Some(dispatch) = parser.take_pending_event(task) {
+        fire_dispatch_natively(parser, &dispatch);
+    }
+}
+
+/// Evaluate `handlers` in the firing task's native call.
+fn fire_handlers_natively(parser: &mut Parser, event: &Event, handlers: Vec<Arc<EventHandler>>) {
+    let statuses = parser.last_statuses();
+    let mut fired_one_shot = false;
+    for handler in handlers {
+        fire_dispatch_natively(
+            parser,
+            &EventDispatch {
+                event: event.clone(),
+                handler: Arc::clone(&handler),
+                statuses: statuses.clone(),
+            },
+        );
+        fired_one_shot |= handler.is_one_shot();
+    }
     if fired_one_shot {
         remove_handlers_if(|h| h.fired.load(Ordering::Relaxed) && h.is_one_shot());
     }
+}
+
+/// Evaluate one handler in a native call; no suspension can continue through that call.
+fn fire_dispatch_natively(parser: &mut Parser, dispatch: &EventDispatch) {
+    let handler = &dispatch.handler;
+    // A previous handler may have erased this one.
+    if handler.removed.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // Construct a buffer to evaluate, starting with the function name and then all the
+    // arguments.
+    let mut buffer = handler.function_name.clone();
+    for arg in &dispatch.event.arguments {
+        buffer.push(' ');
+        buffer.push_utfstr(&escape(arg));
+    }
+
+    // Event handlers are not part of the main flow of code, so they are marked as
+    // non-interactive.
+    let _non_interactive = parser.push_scope(|s| s.is_interactive = false);
+    let saved_statuses = parser.last_statuses();
+    let parser = &mut **ScopeGuard::new(&mut *parser, |parser| {
+        parser.set_last_statuses(saved_statuses);
+    });
+
+    flog!(
+        event,
+        "Firing event '",
+        dispatch.event.desc.str_param1().unwrap_or(L!("")),
+        "' to handler '",
+        handler.function_name,
+        "'"
+    );
+
+    let b = parser.push_block(Block::event_block(dispatch.event.clone()));
+    if let Some(function_store) = &handler.function_store {
+        let saved_functions =
+            std::mem::replace(parser.functions_mut(), function_store.copy_for_task());
+        parser.eval(&buffer, &IoChain::new());
+        *parser.functions_mut() = saved_functions;
+    } else {
+        parser.eval(&buffer, &IoChain::new());
+    }
+    parser.pop_block(b);
+
+    handler.fired.store(true, Ordering::Relaxed);
 }
 
 /// Fire all delayed events attached to the given parser.
@@ -607,8 +738,8 @@ pub fn fire_delayed(parser: &mut Parser) {
             }
             blocked_events.as_mut().unwrap().push(event);
         } else {
-            // fire_internal() does not access BLOCKED_EVENTS so this call can't deadlock.
-            fire_internal(parser, &event);
+            // dispatch_event() does not access BLOCKED_EVENTS so this call can't deadlock.
+            dispatch_event(parser, &event, None);
         }
     }
 }
@@ -617,18 +748,6 @@ pub fn fire_delayed(parser: &mut Parser) {
 pub fn enqueue_signal(signal: libc::c_int) {
     // Beware, we are in a signal handler
     PENDING_SIGNALS.mark(signal);
-}
-
-/// Fire the specified event event, executing it on `parser`.
-pub fn fire(parser: &mut Parser, event: Event) {
-    // Fire events triggered by signals.
-    fire_delayed(parser);
-
-    if event.is_blocked(parser) {
-        BLOCKED_EVENTS.lock().expect("Mutex poisoned!").push(event);
-    } else {
-        fire_internal(parser, &event);
-    }
 }
 
 pub const EVENT_FILTER_NAMES: [&wstr; 7] = [

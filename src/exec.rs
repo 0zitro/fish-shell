@@ -852,6 +852,7 @@ pub(crate) fn start_builtin_task_job(
     process.is_last_in_job = true;
     process.set_argv(argv);
     job.processes = vec![process].into_boxed_slice();
+    job.set_owner_task(parser.current_task_id());
     crate::parse_execution::setup_job_group(parser, None, &mut job);
     let job = Rc::new(job);
     parser.job_add(Rc::clone(&job));

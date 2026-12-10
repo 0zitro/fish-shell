@@ -67,11 +67,12 @@ use crate::{
     signal::RawSignal,
     task::{PipelineResultDestination, StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
-        AndorJobListFrame, AutoloadFileEval, BeginFrame, ConjunctionFrame, EvalFrame, EvalKind,
-        ForFrame, ForHeaderExpansion, ForHeaderPhase, Frame, FrameStack, FunctionCallFrame,
-        FunctionResolution, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase, NotFoundState,
-        NotFoundStep, PopulateFrame, PopulateLevel, PopulatePhase, ProfileItemFinish,
-        SimpleBlockJobFrame, StageFrame, StatementFrame, SwitchFrame, WhileFrame, WhileStage,
+        AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, EvalKind, EventEvaluation,
+        FileEvaluation, ForFrame, ForHeaderExpansion, ForHeaderPhase, Frame, FrameStack,
+        FunctionCallFrame, FunctionResolution, IfFrame, IfStage, JobFrame, JobListFrame, JobPhase,
+        NotFoundState, NotFoundStep, PopulateFrame, PopulateLevel, PopulatePhase,
+        ProfileItemFinish, ResultFrame, SimpleBlockJobFrame, StageFrame, StatementFrame,
+        SwitchFrame, WhileFrame, WhileStage,
     },
     timer::push_timer,
     tokenizer::{PipeOrRedir, TokenType, variable_assignment_equals_pos},
@@ -176,6 +177,9 @@ enum FrameAction {
     /// The running task suspends; the frame retains the position that continues it.
     Suspend,
 
+    /// The frames above ended; the frame below continues where it stopped.
+    Resume,
+
     /// The frame ends the task's current evaluation without stepping the retained frames.
     ///
     /// `resume --eval` uses this when the source ends before a suspension: the task returns to its
@@ -201,6 +205,90 @@ pub(crate) enum EvalOutcome {
 /// Return a push action for `frame`.
 fn push_frame(frame: Frame) -> FrameAction {
     FrameAction::Push(Box::new(frame))
+}
+
+/// Enter a file evaluation: its block, filename, non-interactive scope and arguments.
+///
+/// The entries are recorded in `FileEvaluation` because they are part of the evaluation, not of the
+/// native call: a suspension inside the file continues with them in force.
+fn enter_file_evaluation(
+    parser: &mut Parser,
+    filename: &Arc<WString>,
+    argv: Option<Vec<WString>>,
+    counts_as_file: bool,
+) -> (BlockId, FileEvaluation) {
+    let block = parser.push_block(Block::source_block(fish_common::FilenameRef::new(
+        (**filename).clone(),
+    )));
+    let filename_before = parser.current_filename.replace(Some(Arc::clone(filename)));
+    let scoped_before = parser.scope();
+    parser.set_scope(ScopedData {
+        is_interactive: false,
+        ..scoped_before
+    });
+    if counts_as_file {
+        parser.enter_file_evaluation();
+    }
+    if let Some(argv) = argv {
+        parser.vars().set_argv(argv, parser.is_repainting());
+    }
+    (
+        block,
+        FileEvaluation {
+            filename_before,
+            scoped_before,
+            counts_as_file,
+        },
+    )
+}
+
+/// Leave a file evaluation: the file ends, not the task that evaluates it.
+fn leave_file_evaluation(parser: &mut Parser, file: FileEvaluation) {
+    if file.counts_as_file {
+        parser.leave_file_evaluation();
+    }
+    parser.current_filename.replace(file.filename_before);
+    parser.set_scope(file.scoped_before);
+    parser.libdata_mut().exit_current_script = false;
+}
+
+/// Enter an event handler's evaluation: its block, function store, scope and statuses.
+///
+/// The entries are recorded in `EventEvaluation` because they are part of the evaluation, not of the
+/// native call: a suspension inside the handler continues with them in force.
+fn enter_event_evaluation(parser: &mut Parser, event: &mut EventEvaluation) -> BlockId {
+    if let Some(store) = &event.functions {
+        let saved = std::mem::replace(parser.functions_mut(), store.copy_for_task());
+        event.functions_before = Some(saved);
+    }
+    let scoped_before = parser.scope();
+    parser.set_scope(ScopedData {
+        is_event: true,
+        suppress_fish_trace: true,
+        is_interactive: false,
+        ..scoped_before
+    });
+    event.scope_before = Some(scoped_before);
+    event.statuses_before = Some(parser.last_statuses());
+    parser.set_last_statuses(event.statuses.clone());
+    parser.push_block(Block::event_block(event.event.clone()))
+}
+
+/// Leave an event handler's evaluation, restoring the store, scope and statuses it replaced.
+fn leave_event_evaluation(parser: &mut Parser, event: &mut EventEvaluation) {
+    if let Some(store) = event.functions_before.take() {
+        *parser.functions_mut() = store;
+    }
+    if let Some(scope) = event.scope_before.take() {
+        parser.set_scope(scope);
+    }
+    if let Some(statuses) = event.statuses_before.take() {
+        parser.set_last_statuses(statuses);
+    }
+    // A one-shot handler answers one event, which this evaluation is.
+    if event.handler.is_one_shot() {
+        event::remove_handler(&event.handler);
+    }
 }
 
 /// The outcome of running one job.
@@ -242,6 +330,19 @@ impl ExecutionContext {
         let mut frame = initial;
         let mut child_result = None;
         loop {
+            // An event handler the evaluation fired runs at the next frame boundary: the outcome
+            // this boundary carries is recorded in a result frame and delivered once the handler
+            // ends.
+            if let Some(event) = self.take_event_frame(ctx) {
+                let source = frame.parsed_source();
+                frames.push(frame);
+                frames.push(Frame::Result(ResultFrame {
+                    result: child_result.take(),
+                    source,
+                }));
+                frame = event;
+                continue;
+            }
             let source = frame.parsed_source();
             self.pstree = source;
             ctx.job_group = self.job_group.clone();
@@ -268,7 +369,53 @@ impl ExecutionContext {
                 FrameAction::Stop => {
                     return EvalOutcome::Stopped;
                 }
+                FrameAction::Resume => match frames.pop() {
+                    Some(parent) => {
+                        child_result = None;
+                        frame = parent;
+                    }
+                    None => unreachable!("a result frame follows the frame it continues"),
+                },
             }
+        }
+    }
+
+    /// Return the evaluation of the next event the current task queued, when it has one.
+    fn take_event_frame(&mut self, ctx: &mut OperationContext<'_>) -> Option<Frame> {
+        let task = ctx.parser().current_task_id();
+        loop {
+            let dispatch = ctx.parser().take_pending_event(task)?;
+            // A handler an earlier handler erased does not run.
+            if dispatch
+                .handler
+                .removed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                continue;
+            }
+            let mut buffer = dispatch.handler.function_name.clone();
+            for argument in dispatch.event.arguments() {
+                buffer.push(' ');
+                buffer.push_utfstr(&escape(argument));
+            }
+            let parsed = ctx.parser().parse_eval_source(&buffer)?;
+            if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+                eprintln!("DBG event frame task={task:?} handler={:?}", buffer);
+            }
+            let functions = dispatch.handler.function_store.clone();
+            return Some(Frame::Eval(EvalFrame {
+                jobs: parsed.top_job_list(),
+                kind: EvalKind::Event(EventEvaluation {
+                    event: dispatch.event,
+                    handler: dispatch.handler,
+                    functions,
+                    statuses: dispatch.statuses,
+                    functions_before: None,
+                    scope_before: None,
+                    statuses_before: None,
+                }),
+                block_id: None,
+            }));
         }
     }
 
@@ -302,11 +449,20 @@ impl ExecutionContext {
             Frame::Job(frame) => self.step_job_frame(ctx, frame, child_result),
             Frame::Stage(frame) => self.step_stage_frame(ctx, frame, child_result),
             Frame::Begin(frame) => self.step_begin(ctx, frame, child_result),
+            Frame::Result(frame) => self.step_result(frame),
             Frame::Eval(frame) => self.step_eval(ctx, frame, child_result),
             Frame::If(frame) => self.step_if(ctx, frame, child_result),
             Frame::While(frame) => self.step_while(ctx, frame, child_result),
             Frame::For(frame) => self.step_for(ctx, frame, child_result),
             Frame::Switch(frame) => self.step_switch(ctx, frame, child_result),
+        }
+    }
+
+    /// Report the outcome a result frame carries to the frame below it.
+    fn step_result(&mut self, frame: &ResultFrame) -> FrameAction {
+        match frame.result {
+            Some(reason) => FrameAction::Done(reason),
+            None => FrameAction::Resume,
         }
     }
 
@@ -962,15 +1118,11 @@ impl ExecutionContext {
                     exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &chain);
                 ctx.parser()
                     .set_pending_stage(previous_pending_job, previous_assignments);
-                if let Some(parsed) = ctx.parser().take_pending_eval() {
-                    frame.eval_source_exec_count = Some(ctx.parser().libdata().exec_count);
-                    return FrameAction::Push(Box::new(Frame::Eval(EvalFrame {
-                        jobs: parsed.top_job_list(),
-                        kind: EvalKind::Source {
-                            block_type: BlockType::Top,
-                        },
-                        block_id: None,
-                    })));
+                if let Some(eval) = ctx.parser().take_pending_eval() {
+                    if matches!(&eval.kind, EvalKind::Source { .. }) {
+                        frame.eval_source_exec_count = Some(ctx.parser().libdata().exec_count);
+                    }
+                    return FrameAction::Push(Box::new(Frame::Eval(eval)));
                 }
                 let status = if status.is_empty() {
                     None
@@ -1027,12 +1179,18 @@ impl ExecutionContext {
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
         if let Some(reason) = child_result {
-            if let Some(block) = frame.block_id.take() {
-                ctx.parser().pop_block(block);
-            }
+            let block = frame.block_id.take();
             match &mut frame.kind {
-                EvalKind::Source { .. } => return FrameAction::Done(reason),
+                EvalKind::Source { .. } => {
+                    if let Some(block) = block {
+                        ctx.parser().pop_block(block);
+                    }
+                    return FrameAction::Done(reason);
+                }
                 EvalKind::Cursor { resumed } => {
+                    if let Some(block) = block {
+                        ctx.parser().pop_block(block);
+                    }
                     return if *resumed {
                         FrameAction::Done(reason)
                     } else {
@@ -1044,6 +1202,9 @@ impl ExecutionContext {
                     statuses,
                     ..
                 } => {
+                    if let Some(block) = block {
+                        ctx.parser().pop_block(block);
+                    }
                     if let Some(io) = io_before.take() {
                         self.block_io = io;
                         let block_io = self.block_io.clone();
@@ -1054,20 +1215,35 @@ impl ExecutionContext {
                     ctx.parser().set_last_statuses(statuses.clone());
                     return FrameAction::Done(EndExecutionReason::Ok);
                 }
+                EvalKind::File { file, .. } => {
+                    if let Some(block) = block {
+                        ctx.parser().pop_block(block);
+                    }
+                    if let Some(file) = file.take() {
+                        leave_file_evaluation(ctx.parser(), file);
+                    }
+                    return FrameAction::Done(EndExecutionReason::Ok);
+                }
+                EvalKind::Event(event) => {
+                    if let Some(block) = block {
+                        ctx.parser().pop_block(block);
+                    }
+                    leave_event_evaluation(ctx.parser(), event);
+                    return FrameAction::Done(EndExecutionReason::Ok);
+                }
                 EvalKind::Autoload {
                     functions_before,
                     file,
                     ..
                 } => {
+                    if let Some(block) = block {
+                        ctx.parser().pop_block(block);
+                    }
                     if let Some(store) = functions_before.take() {
                         *ctx.parser().functions_mut() = store;
                     }
                     if let Some(file) = file.take() {
-                        ctx.parser().leave_file_evaluation();
-                        ctx.parser().current_filename.replace(file.filename_before);
-                        ctx.parser().set_scope(file.scoped_before);
-                        // A file evaluation ends the file, not the task that evaluates it.
-                        ctx.parser().libdata_mut().exit_current_script = false;
+                        leave_file_evaluation(ctx.parser(), file);
                     }
                     let kind = std::mem::replace(
                         &mut frame.kind,
@@ -1108,6 +1284,24 @@ impl ExecutionContext {
                 frame.block_id = Some(block);
                 ctx.parser().set_last_statuses(statuses.clone());
             }
+            EvalKind::File {
+                filename,
+                argv,
+                file,
+            } => {
+                let (block, evaluation) = enter_file_evaluation(
+                    ctx.parser(),
+                    filename,
+                    Some(std::mem::take(argv)),
+                    false,
+                );
+                frame.block_id = Some(block);
+                *file = Some(evaluation);
+            }
+            EvalKind::Event(event) => {
+                let block = enter_event_evaluation(ctx.parser(), event);
+                frame.block_id = Some(block);
+            }
             EvalKind::Autoload {
                 autoload,
                 functions_before,
@@ -1125,18 +1319,10 @@ impl ExecutionContext {
                     }
                     function::AutoloadSource::File { filename, .. } => {
                         let filename = std::sync::Arc::clone(filename);
-                        let block = ctx.parser().push_block(Block::source_block(
-                            fish_common::FilenameRef::new((*filename).clone()),
-                        ));
+                        let (block, evaluation) =
+                            enter_file_evaluation(ctx.parser(), &filename, None, true);
                         frame.block_id = Some(block);
-                        let scoped_before = ctx.parser().scope();
-                        let filename_before = ctx.parser().current_filename.replace(Some(filename));
-                        ctx.parser().push_scope(|s| s.is_interactive = false);
-                        ctx.parser().enter_file_evaluation();
-                        *file = Some(AutoloadFileEval {
-                            filename_before,
-                            scoped_before,
-                        });
+                        *file = Some(evaluation);
                     }
                 }
             }
@@ -3757,6 +3943,7 @@ impl ExecutionContext {
         assert!(frame.job.group.is_some(), "Should have a group");
 
         // Now that we're done mutating the Job, we can stick it in an Arc
+        frame.job.set_owner_task(ctx.parser().current_task_id());
         let job = Rc::new(std::mem::take(&mut frame.job));
         let job_block_io = if job_is_background {
             crate::exec::background_job_io(&frame.block_io)
@@ -4868,6 +5055,12 @@ impl Parser {
             }
         }
 
+        if frames.is_empty() && self.has_pending_event(task_id) {
+            // A task with no frame to step evaluates a queued event in a native call: its stage's
+            // own work happens next, and no frame boundary runs the handler.
+            event::fire_pending_events(self);
+        }
+
         if frames_empty && let Some(finished) = self.deliver_pending_stage(task_id, previous_task) {
             // The stage completed before the task stopped; this resumption is its remainder.
             return finished;
@@ -4895,22 +5088,22 @@ impl Parser {
             } else {
                 Some(status.status_value())
             };
-            if let Some(parsed) = self.take_pending_eval() {
+            if self.has_pending_event(task_id) {
+                // The builtin's events have no frame boundary to run at: the stage completes next.
+                event::fire_pending_events(self);
+            }
+            if let Some(eval) = self.take_pending_eval() {
                 debug_assert!(
                     transfers.is_empty(),
                     "a builtin that starts an eval source writes no captured output"
                 );
-                let exec_count = self.libdata().exec_count;
-                if let Some(task) = self.task_mut(task_id) {
-                    task.set_eval_source_exec_count(exec_count);
+                if matches!(&eval.kind, EvalKind::Source { .. }) {
+                    let exec_count = self.libdata().exec_count;
+                    if let Some(task) = self.task_mut(task_id) {
+                        task.set_eval_source_exec_count(exec_count);
+                    }
                 }
-                frames.push(Frame::Eval(EvalFrame {
-                    jobs: parsed.top_job_list(),
-                    kind: EvalKind::Source {
-                        block_type: BlockType::Top,
-                    },
-                    block_id: None,
-                }));
+                frames.push(Frame::Eval(eval));
             } else {
                 if self
                     .task(task_id)
