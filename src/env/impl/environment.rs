@@ -461,7 +461,7 @@ impl EnvScopedImpl {
         EnvScopedImpl {
             locals: copy_node_chain(&self.locals),
             globals: copy_node_chain(&self.globals),
-            perproc_data: PerprocData::default(),
+            perproc_data: self.perproc_data.clone(),
             export_array: None,
             export_array_generations: Vec::new(),
         }
