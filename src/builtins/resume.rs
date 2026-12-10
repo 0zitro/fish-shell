@@ -304,6 +304,16 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     match suspension.form() {
         SuspensionForm::Task => Err(STATUS_CMD_ERROR),
         SuspensionForm::Stream | SuspensionForm::Command => {
+            // A stream record stops its producing job for the record's whole life; the consumer
+            // that resumes the record continues it. A command record's job is the source's own
+            // evaluation, whose state handles are the source's and are not consumed here.
+            if suspension.form() == SuspensionForm::Stream
+                && let Some(job) = suspension
+                    .job()
+                    .and_then(|job| parser.job_with_internal_id(job))
+            {
+                parser.resume_job_tasks(&job);
+            }
             let handoff = pipeline_handoff(parser, streams);
             let operation = descriptor_operation(parser, streams, &suspension, handoff);
             if std::env::var_os("FISH_TASK_DEBUG").is_some() {

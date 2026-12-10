@@ -12,15 +12,15 @@ use crate::event::EventHandler;
 use crate::exec::StageOperation;
 use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
-use crate::io::{IoBufferfill, IoChain, IoDataRef, IoFd};
+use crate::io::{IoChain, IoClose, IoFd, IoMode};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{Block, BlockId, ScopedData};
 use crate::prelude::*;
 use crate::proc::{InternalJobId, JobGroupRef, Pid, SuspensionHandle, SuspensionRecord};
-use crate::task_frame::{Frame, FrameStack};
+use crate::task_frame::FrameStack;
 use fish_common::{ScopedCell, ScopedRefCell};
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::raw::c_int;
 use std::sync::Arc;
 
@@ -84,11 +84,12 @@ impl TaskStore {
     }
 }
 
-/// The descriptors recorded for a task, keyed by file descriptor.
+/// The descriptors a task records, keyed by file descriptor.
 ///
 /// Descriptors 0, 1 and 2 occupy fixed slots; every other descriptor is recorded in a vector
 /// sorted by descriptor number. A table copy shares its entries until either side writes, and an
-/// entry is an `Arc<OwnedFd>`, so a copy never duplicates a kernel descriptor.
+/// entry is an `Arc<OwnedFd>`, so a copy never duplicates a kernel descriptor. A descriptor the
+/// table records as closed owns no descriptor; a stage launched from the table closes it.
 #[derive(Clone, Default)]
 pub(crate) struct DescriptorTable(Arc<DescriptorTableEntries>);
 
@@ -96,6 +97,45 @@ pub(crate) struct DescriptorTable(Arc<DescriptorTableEntries>);
 struct DescriptorTableEntries {
     standard: [Option<Arc<OwnedFd>>; 3],
     extra: Vec<(RawFd, Arc<OwnedFd>)>,
+    closed: Vec<RawFd>,
+}
+
+/// What a descriptor context binds for one descriptor.
+enum DescriptorBinding {
+    /// The context owns this descriptor.
+    Owned(Arc<OwnedFd>),
+    /// The context leaves the descriptor at the shell's descriptor of this number.
+    Shell(RawFd),
+    /// The context closes the descriptor.
+    Closed,
+}
+
+/// Return what `chain` binds for `fd`: the chain's redirections followed from `fd` down to a
+/// descriptor it owns, a descriptor of the shell, or a close.
+///
+/// An in-memory destination is not a descriptor, so it binds nothing for a table.
+fn chain_binding(chain: &IoChain, fd: RawFd) -> Option<DescriptorBinding> {
+    let mut current = fd;
+    for _ in 0..64 {
+        let Some(io) = chain.io_for_fd(current) else {
+            return Some(DescriptorBinding::Shell(current));
+        };
+        match io.io_mode() {
+            IoMode::Close => return Some(DescriptorBinding::Closed),
+            IoMode::BufferFill => return None,
+            IoMode::Pipe | IoMode::File => {
+                return Some(match io.shared_source_fd() {
+                    Some(descriptor) => DescriptorBinding::Owned(descriptor),
+                    None => DescriptorBinding::Shell(io.source_fd()),
+                });
+            }
+            IoMode::Fd if io.source_fd() == current => {
+                return Some(DescriptorBinding::Shell(current));
+            }
+            IoMode::Fd => current = io.source_fd(),
+        }
+    }
+    Some(DescriptorBinding::Shell(fd))
 }
 
 impl DescriptorTable {
@@ -115,11 +155,12 @@ impl DescriptorTable {
 
     /// Record `descriptor` for `fd`, replacing the record already present.
     pub fn insert(&mut self, fd: RawFd, descriptor: Arc<OwnedFd>) {
+        let entries = Arc::make_mut(&mut self.0);
+        entries.closed.retain(|recorded_fd| *recorded_fd != fd);
         if (0..3).contains(&fd) {
-            Arc::make_mut(&mut self.0).standard[fd as usize] = Some(descriptor);
+            entries.standard[fd as usize] = Some(descriptor);
             return;
         }
-        let entries = Arc::make_mut(&mut self.0);
         match entries
             .extra
             .binary_search_by_key(&fd, |(recorded_fd, _)| *recorded_fd)
@@ -132,16 +173,27 @@ impl DescriptorTable {
     /// Remove the record for `fd`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn remove(&mut self, fd: RawFd) {
+        let entries = Arc::make_mut(&mut self.0);
+        entries.closed.retain(|recorded_fd| *recorded_fd != fd);
         if (0..3).contains(&fd) {
-            Arc::make_mut(&mut self.0).standard[fd as usize] = None;
+            entries.standard[fd as usize] = None;
             return;
         }
-        let entries = Arc::make_mut(&mut self.0);
         if let Ok(index) = entries
             .extra
             .binary_search_by_key(&fd, |(recorded_fd, _)| *recorded_fd)
         {
             entries.extra.remove(index);
+        }
+    }
+
+    /// Record `fd` as closed, replacing the descriptor already present.
+    pub fn close(&mut self, fd: RawFd) {
+        self.remove(fd);
+        let entries = Arc::make_mut(&mut self.0);
+        match entries.closed.binary_search(&fd) {
+            Ok(_) => (),
+            Err(index) => entries.closed.insert(index, fd),
         }
     }
 
@@ -165,12 +217,32 @@ impl DescriptorTable {
         )
     }
 
-    /// Record the descriptor that `chain` resolves for every descriptor number it redirects.
+    /// Record the descriptors `chain` binds.
+    ///
+    /// The chain is a descriptor context: the descriptors a task inherits from the job that
+    /// launched it, or the descriptors a resume supplies. A descriptor the chain owns is recorded
+    /// as that descriptor, shared with the chain; a descriptor the chain leaves at its own number
+    /// stops being recorded, so a stage launched from the table inherits the shell's; a descriptor
+    /// the chain aliases to another shell descriptor is duplicated; a descriptor the chain closes
+    /// is recorded as closed.
     pub fn record_from_chain(&mut self, chain: &IoChain) {
         for io in &chain.0 {
             let fd = io.fd();
-            if let Some(descriptor) = chain.resolve_shared_fd(fd) {
-                self.insert(fd, descriptor);
+            match chain_binding(chain, fd) {
+                Some(DescriptorBinding::Owned(descriptor)) => self.insert(fd, descriptor),
+                Some(DescriptorBinding::Shell(source)) if source == fd => self.remove(fd),
+                Some(DescriptorBinding::Shell(source)) => {
+                    // SAFETY: `dup` only reads the descriptor table; a descriptor the chain names
+                    // but the shell has closed makes `dup` fail without dereferencing anything.
+                    let source = unsafe { BorrowedFd::borrow_raw(source) };
+                    match nix::unistd::dup(source) {
+                        Ok(descriptor) => self.insert(fd, Arc::new(descriptor)),
+                        Err(_) => self.remove(fd),
+                    }
+                }
+                Some(DescriptorBinding::Closed) => self.close(fd),
+                // An in-memory destination is part of the context, not of the task's descriptors.
+                None => (),
             }
         }
     }
@@ -184,6 +256,9 @@ impl DescriptorTable {
             if source_fd != fd {
                 chain.push(Arc::new(IoFd::new(fd, source_fd)));
             }
+        }
+        for fd in &self.0.closed {
+            chain.push(Arc::new(IoClose::new(*fd)));
         }
         chain
     }
@@ -245,8 +320,11 @@ pub(crate) enum PipelineResultDestination {
 /// The job stage a scheduled task evaluates.
 #[derive(Clone)]
 pub(crate) struct StageTask {
-    /// The descriptors the stage's evaluation reads.
-    pub(crate) io_chain: IoChain,
+    /// The descriptors the task inherits from the job that launched it.
+    pub(crate) base_io: IoChain,
+
+    /// The redirections the stage's own command applies over the inherited descriptors.
+    pub(crate) evaluation_io: IoChain,
 
     /// The job whose stage this task is.
     pub(crate) job: InternalJobId,
@@ -256,9 +334,6 @@ pub(crate) struct StageTask {
 
     /// Where the stage's pipeline result goes.
     pub(crate) pipeline_result_destination: PipelineResultDestination,
-
-    /// The buffer that holds output piped into a later stage.
-    pub(crate) buffered_output: Option<Arc<IoBufferfill>>,
 
     /// The variable assignments the stage applies while it evaluates.
     pub(crate) variable_assignments: Vec<crate::proc::ConcreteAssignment>,
@@ -300,9 +375,11 @@ pub(crate) struct Task {
     pending_stage_delivery: Option<PipelineResultDestination>,
     /// The handle that names this task's current state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
-    /// The descriptors a resume appended for the resumed segment.
-    resumed_chain: Vec<IoDataRef>,
-    /// The block descriptors the task's evaluation writes through.
+    /// The block descriptors the task's evaluation writes through over its recorded descriptors.
+    ///
+    /// The task's descriptors are its table; this chain holds only the redirections the evaluation
+    /// itself applies. A job launch composes the two, so a resume that replaces the table reaches
+    /// every later statement while the evaluation's own redirections stay.
     block_io: IoChain,
     /// The job group nested jobs reuse.
     job_group: Option<JobGroupRef>,
@@ -340,7 +417,6 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            resumed_chain: Vec::new(),
             block_io: IoChain::new(),
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
@@ -367,7 +443,6 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
@@ -402,7 +477,6 @@ impl Task {
             delivered_values: self.delivered_values.clone(),
             pending_stage_delivery: self.pending_stage_delivery.clone(),
             identity: None,
-            resumed_chain: self.resumed_chain.clone(),
             block_io: self.block_io.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
@@ -565,7 +639,6 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            resumed_chain: Vec::new(),
             block_io: self.block_io.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
@@ -666,63 +739,6 @@ impl Task {
     /// Take what remains of a stage that completed before the task stopped.
     pub fn take_pending_stage_delivery(&mut self) -> Option<PipelineResultDestination> {
         self.pending_stage_delivery.take()
-    }
-
-    /// Append the descriptors a resume supplies to the task's active context and to the contexts
-    /// its retained stages restore to.
-    ///
-    /// A resumed segment writes through the descriptors of the resuming command, so those
-    /// descriptors are the outermost layer of the task's descriptor chain for the rest of the
-    /// evaluation: they are appended to the active context and to the saved context of every
-    /// stage that will restore it.
-    pub fn append_resumed_chain(&mut self, chain: &[IoDataRef]) {
-        self.block_io.0.extend_from_slice(chain);
-        if let Some(stage) = self.stage.as_mut() {
-            stage.io_chain.0.extend_from_slice(chain);
-            if let PipelineResultDestination::Enclosing(enclosing) =
-                &mut stage.pipeline_result_destination
-            {
-                enclosing.0.extend_from_slice(chain);
-            }
-        }
-        for frame in self.frames.iter_mut() {
-            if let Frame::Stage(stage_frame) = frame
-                && let Some(saved) = stage_frame.block_io_before.as_mut()
-            {
-                saved.0.extend_from_slice(chain);
-            }
-        }
-        self.resumed_chain.extend_from_slice(chain);
-    }
-
-    /// Remove the descriptors a previous resume appended, so the next suspension retains the
-    /// task's own descriptor chain.
-    pub fn clear_resumed_chain(&mut self) {
-        if self.resumed_chain.is_empty() {
-            return;
-        }
-        let resumed = std::mem::take(&mut self.resumed_chain);
-        fn retain_own(chain: &mut IoChain, resumed: &[IoDataRef]) {
-            chain
-                .0
-                .retain(|io| !resumed.iter().any(|recorded| Arc::ptr_eq(recorded, io)));
-        }
-        retain_own(&mut self.block_io, &resumed);
-        if let Some(stage) = self.stage.as_mut() {
-            retain_own(&mut stage.io_chain, &resumed);
-            if let PipelineResultDestination::Enclosing(enclosing) =
-                &mut stage.pipeline_result_destination
-            {
-                retain_own(enclosing, &resumed);
-            }
-        }
-        for frame in self.frames.iter_mut() {
-            if let Frame::Stage(stage_frame) = frame
-                && let Some(saved) = stage_frame.block_io_before.as_mut()
-            {
-                retain_own(saved, &resumed);
-            }
-        }
     }
 
     /// Return this task's lifecycle stage.
@@ -1004,7 +1020,7 @@ mod tests {
     use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _};
     use crate::fd_ready_set::Readiness;
     use crate::fds::make_autoclose_pipes;
-    use crate::io::{IoChain, IoFd, IoPipe};
+    use crate::io::{IoChain, IoClose, IoFd, IoMode, IoPipe};
     use crate::proc::InternalJobId;
     use crate::tests::prelude::*;
     use fish_widestring::L;
@@ -1281,6 +1297,43 @@ mod tests {
         assert_eq!(launch.io_for_fd(1).unwrap().source_fd(), write_fd);
         assert_eq!(launch.io_for_fd(2).unwrap().source_fd(), write_fd);
         assert!(launch.io_for_fd(0).is_none());
+    }
+
+    #[test]
+    fn test_descriptor_table_rebinds_a_context_chain() {
+        // A context replaces the descriptor it owns and records the descriptors it aliases and
+        // closes; a descriptor it leaves at the shell's own number stops being recorded.
+        let pipes = make_autoclose_pipes().expect("a pipe");
+        let write_fd = pipes.write.as_raw_fd();
+        let mut chain = IoChain::new();
+        chain.push(Arc::new(IoPipe::new(1, false, pipes.write)));
+        chain.push(Arc::new(IoFd::new(2, 1)));
+        chain.push(Arc::new(IoFd::new(3, 3)));
+        chain.push(Arc::new(IoClose::new(9)));
+
+        let mut table = DescriptorTable::default();
+        table.insert(
+            1,
+            Arc::new(make_autoclose_pipes().expect("the replaced pipe").write),
+        );
+        table.insert(
+            3,
+            Arc::new(make_autoclose_pipes().expect("the reset pipe").write),
+        );
+        table.record_from_chain(&chain);
+
+        assert_eq!(table.get(1).unwrap().as_raw_fd(), write_fd);
+        assert_eq!(table.get(2).unwrap().as_raw_fd(), write_fd);
+        assert!(table.get(3).is_none());
+        assert!(table.get(9).is_none());
+
+        let launch = table.to_io_chain();
+        assert!(
+            launch
+                .0
+                .iter()
+                .any(|io| { io.io_mode() == IoMode::Close && io.fd() == 9 })
+        );
     }
 
     #[test]

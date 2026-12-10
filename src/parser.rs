@@ -1283,9 +1283,6 @@ impl Parser {
     }
 
     /// Suspend the task `id`, retaining `frames` as the evaluation state `suspension` continues.
-    ///
-    /// A resumed segment appends descriptors to the task's chain; the chain loses them here, so a
-    /// later resume starts from the task's own descriptors.
     pub(crate) fn suspend_task(
         &mut self,
         id: TaskId,
@@ -1294,17 +1291,16 @@ impl Parser {
     ) {
         if let Some(task) = self.task_mut(id) {
             *task.frames_mut() = frames;
-            task.clear_resumed_chain();
             let _ = task.transition_lifecycle_to(TaskLifecycle::Suspended);
         }
         suspension.record_continuation(id);
     }
 
-    /// Make the task `continuation` names runnable and hand it the segment's descriptors.
+    /// Make the task `continuation` names runnable and give it the segment's descriptors.
     ///
-    /// `segment_chain` supplies the descriptors the resumed segment writes through; they are
-    /// appended to the task's active context, except standard input, which a resume does not
-    /// replace. Return the task's identity and the job whose stage it evaluates.
+    /// `segment_chain` supplies the descriptors the resumed segment writes through: they become
+    /// the task's descriptors, except standard input, which a resume does not replace. Return the
+    /// task's identity and the job whose stage it evaluates.
     pub(crate) fn start_resumed_task(
         &mut self,
         continuation: TaskId,
@@ -1313,13 +1309,15 @@ impl Parser {
         let task_id = continuation;
         let job_id = {
             let task = self.task_mut(task_id)?;
-            let segment: Vec<crate::io::IoDataRef> = segment_chain
-                .0
-                .iter()
-                .filter(|io| io.fd() != libc::STDIN_FILENO)
-                .cloned()
-                .collect();
-            task.append_resumed_chain(&segment);
+            let mut segment = IoChain::new();
+            for io in &segment_chain.0 {
+                if io.fd() != libc::STDIN_FILENO {
+                    segment.push(Arc::clone(io));
+                }
+            }
+            task.descriptors_mut()
+                .descriptor_table_mut()
+                .record_from_chain(&segment);
             let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
             task.stage().map(|stage| stage.job)
         };
@@ -1818,6 +1816,14 @@ impl Parser {
             .descriptor_table_mut()
     }
 
+    /// Return the descriptors a statement launched under `context` writes through: the current
+    /// task's recorded descriptors beneath the evaluation's own redirections.
+    pub(crate) fn evaluation_chain(&self, context: &IoChain) -> IoChain {
+        let mut chain = self.descriptor_table().to_io_chain();
+        chain.append(context);
+        chain
+    }
+
     /// Remove the current task's frame stack for evaluation.
     pub(crate) fn take_frame_stack(&mut self) -> FrameStack {
         std::mem::take(self.current_task_mut().frames_mut())
@@ -1829,6 +1835,10 @@ impl Parser {
     }
 
     /// Create a task that evaluates a job stage's `frames`.
+    ///
+    /// The task inherits the descriptors the stage was launched with; the stage's own redirections
+    /// are the evaluation context the body runs under. A job launched from the task composes the
+    /// two, so the task's descriptors stay the base a resume replaces.
     pub(crate) fn create_stage_task(&mut self, frames: FrameStack, stage: StageTask) -> TaskId {
         let job = stage.job;
         let mut task = if stage.shares_variables {
@@ -1838,11 +1848,11 @@ impl Parser {
         };
         task.descriptors_mut()
             .descriptor_table_mut()
-            .record_from_chain(&stage.io_chain);
+            .record_from_chain(&stage.base_io);
         // A stage task evaluates at one block level below the task that launched it.
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
-        let block_io = stage.io_chain.clone();
+        let block_io = stage.evaluation_io.clone();
         let job_group = stage.job_group.clone();
         task.set_stage(stage);
         task.set_evaluation_context(block_io, job_group);

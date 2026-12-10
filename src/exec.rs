@@ -761,17 +761,17 @@ type ProcPerformer =
     dyn FnOnce(&mut Parser, Option<&mut OutputStream>, Option<&mut OutputStream>) -> ProcStatus;
 
 /// Schedule a task stage: build its frames and make its task runnable.
+///
+/// `base_io` is the context the stage was launched in, which the task's recorded descriptors come
+/// from; `evaluation_io` is the stage's own redirections, which the body evaluates under.
 fn exec_task_process(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    io_chain: IoChain,
+    base_io: IoChain,
+    evaluation_io: IoChain,
     result_destination: PipelineResultDestination,
 ) -> LaunchResult {
-    // A task stage writes through readiness frames, so its output reaches the next stage without a
-    // capture held between the stages.
-    let buffered_output = None;
-
     let (frames, source) = match &p.typ {
         ProcessType::Function { props: Some(props) } => {
             let mut frames = FrameStack::new();
@@ -806,11 +806,11 @@ fn exec_task_process(
     let task_id = parser.create_stage_task(
         frames,
         StageTask {
-            io_chain,
+            base_io,
+            evaluation_io,
             job: j.internal_job_id,
             job_group: j.group.clone(),
             pipeline_result_destination: result_destination,
-            buffered_output,
             variable_assignments: p.variable_assignments.clone(),
             parsed_source: source,
             shares_variables: !j.is_initially_background(),
@@ -862,6 +862,7 @@ pub(crate) fn start_builtin_task_job(
         &job,
         &job.processes()[0],
         io_chain,
+        IoChain::new(),
         pipeline_result_destination,
     );
     job
@@ -1270,7 +1271,11 @@ pub(crate) struct PartialPipes {
 #[derive(Clone)]
 pub(crate) struct PendingStage {
     pub process_index: usize,
+    /// The descriptors the stage's command writes through.
     pub chain: IoChain,
+    /// The descriptors the stage's body evaluates under: the enclosing evaluation's redirections
+    /// over the stage's own.
+    pub(crate) evaluation_io: IoChain,
     /// The pipe whose reader is the stage after this one, when the job has one.
     pub(crate) output_pipe: Option<Arc<OwnedFd>>,
     pub piped_output_needs_buffering: bool,
@@ -1318,6 +1323,10 @@ fn process_io_chain(
 }
 
 /// Launch one stage, recording a shell-evaluated stage instead of running it.
+///
+/// `block_io` is the context the stage is launched in. The task's recorded descriptors are
+/// composed beneath it, and the stage's own redirections are the evaluation context the stage's
+/// body runs under; a task the stage starts inherits the former and evaluates under the latter.
 pub(crate) fn launch_stage(
     parser: &mut Parser,
     j: &Job,
@@ -1333,10 +1342,18 @@ pub(crate) fn launch_stage(
     } else {
         pipes.write.clone()
     };
+    // The descriptors the stage inherits are the task's recorded descriptors beneath the context
+    // it is launched in; the stage's own redirections are appended over both.
+    let table_io = parser.descriptor_table().to_io_chain();
+    let table_len = table_io.0.len();
+    let mut inherited = table_io;
+    inherited.append(&block_io);
+    let inherited_len = inherited.0.len();
     let pipeline_result_destination = match &output_pipe {
         Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
-        None => PipelineResultDestination::Enclosing(block_io.clone()),
+        None => PipelineResultDestination::Enclosing(inherited.clone()),
     };
+    let chain = process_io_chain(parser, p, inherited, pipes, deferred_pipes).ok_or(())?;
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {
         eprintln!(
             "DBG launch_stage '{}' chain={chain:?} task={}",
@@ -1344,6 +1361,8 @@ pub(crate) fn launch_stage(
             p.is_task_stage()
         );
     }
+    let stage_redirections = IoChain(chain.0[inherited_len..].to_vec());
+    let evaluation_io = IoChain(chain.0[table_len..].to_vec());
 
     if !p.evaluates_block_statement() {
         parser.libdata_mut().exec_count += 1;
@@ -1361,7 +1380,14 @@ pub(crate) fn launch_stage(
         .expect("the stage belongs to the job");
 
     if p.is_task_stage() {
-        exec_task_process(parser, j, p, chain, pipeline_result_destination)?;
+        exec_task_process(
+            parser,
+            j,
+            p,
+            block_io,
+            stage_redirections,
+            pipeline_result_destination,
+        )?;
         return Ok(None);
     }
 
@@ -1378,6 +1404,7 @@ pub(crate) fn launch_stage(
         ProcessType::Builtin => Ok(Some(PendingStage {
             process_index,
             chain,
+            evaluation_io,
             output_pipe,
             piped_output_needs_buffering,
             variable_assignments: assignments,
@@ -1389,6 +1416,7 @@ pub(crate) fn launch_stage(
             Ok(Some(PendingStage {
                 process_index,
                 chain,
+                evaluation_io,
                 output_pipe,
                 piped_output_needs_buffering,
                 variable_assignments: assignments,
@@ -1397,6 +1425,7 @@ pub(crate) fn launch_stage(
         ProcessType::BlockNode(_) => Ok(Some(PendingStage {
             process_index,
             chain,
+            evaluation_io,
             output_pipe,
             piped_output_needs_buffering,
             variable_assignments: assignments,
@@ -1608,7 +1637,10 @@ fn exec_subshell_internal(
         return Err(STATUS_CMD_ERROR);
     };
 
-    let mut io_chain = IoChain::new();
+    // The substitution replaces its standard output with the capture and inherits the rest of the
+    // enclosing evaluation's descriptors.
+    let (context, _) = parser.current_task_evaluation_context();
+    let mut io_chain = context;
     io_chain.push(bufferfill.clone());
     let eval_res = parser.eval_with(cmd, &io_chain, job_group, BlockType::Subst);
     let evaluation = match finish_subshell_capture(

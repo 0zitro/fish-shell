@@ -357,13 +357,9 @@ impl ExecutionContext {
                             // A task's exec starts the command as a process stage and discards the
                             // task's evaluation.
                             let process = &frame.job.processes()[0];
-                            if exec_external_command(
-                                ctx.parser(),
-                                &frame.job,
-                                process,
-                                &frame.block_io,
-                            )
-                            .is_err()
+                            let chain = ctx.parser().evaluation_chain(&frame.block_io);
+                            if exec_external_command(ctx.parser(), &frame.job, process, &chain)
+                                .is_err()
                             {
                                 process.mark_aborted_before_launch();
                                 remove_job(ctx.parser(), &frame.job);
@@ -669,12 +665,8 @@ impl ExecutionContext {
             }
             let parser = ctx.parser();
             let is_repainting = parser.is_repainting();
-            internal_exec(
-                parser.vars(),
-                is_repainting,
-                &frame.job,
-                frame.block_io.clone(),
-            );
+            let chain = parser.evaluation_chain(&frame.block_io);
+            internal_exec(parser.vars(), is_repainting, &frame.job, chain);
             let status = if frame.job.flags().negate { 0 } else { 1 };
             ctx.parser().set_last_statuses(Statuses::just(status));
         }
@@ -808,7 +800,12 @@ impl ExecutionContext {
                 // execution context's block IO is the enclosing output the result belongs to.
                 let pipeline_result_destination = match &frame.stage.output_pipe {
                     Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
-                    None => PipelineResultDestination::Enclosing(self.block_io.clone()),
+                    None => {
+                        let context = self.block_io.clone();
+                        PipelineResultDestination::Enclosing(
+                            ctx.parser().evaluation_chain(&context),
+                        )
+                    }
                 };
                 let transfers =
                     crate::exec::delivered_value_transfers(&values, &pipeline_result_destination);
@@ -941,7 +938,11 @@ impl ExecutionContext {
             frame.stage_scope_block =
                 Some(ctx.parser().push_block(Block::scope_block(BlockType::Top)));
         }
-        frame.block_io_before = Some(std::mem::replace(&mut self.block_io, chain));
+        let mut evaluation_io = frame.stage.evaluation_io.clone();
+        if let Some(bufferfill) = &frame.output_bufferfill {
+            evaluation_io.push(bufferfill.clone());
+        }
+        frame.block_io_before = Some(std::mem::replace(&mut self.block_io, evaluation_io));
         let block_io = self.block_io.clone();
         let job_group = self.job_group.clone();
         ctx.parser()
@@ -3762,22 +3763,17 @@ impl ExecutionContext {
         } else {
             frame.block_io.clone()
         };
-        // A task's recorded descriptors are the base of every process it starts; the block's and
-        // the command's redirections apply over them.
-        let mut job_base_io = ctx.parser().descriptor_table().to_io_chain();
-        job_base_io.append(&job_block_io);
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
-                "DBG launch job base={:?} table={:?} block={:?}",
-                job_base_io,
+                "DBG launch job evaluation={:?} table={:?}",
+                job_block_io,
                 ctx.parser().descriptor_table().to_io_chain(),
-                job_block_io
             );
         }
         let job_frame = JobFrame {
             job: Rc::clone(&job),
             node: frame.node.clone(),
-            block_io: job_base_io,
+            block_io: job_block_io,
             parsed_source: frame.parsed_source.clone(),
             profile_item: frame.profile_item.take(),
             suspended_at: None,
@@ -4349,7 +4345,9 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
             return SourceStart::Break(STATUS_CMD_ERROR);
         };
         let block_io_before = self.execution_ctx.block_io.clone();
-        let mut io_chain = IoChain::new();
+        // The substitution replaces its standard output with the capture and inherits the rest of
+        // the enclosing evaluation's descriptors.
+        let mut io_chain = block_io_before.clone();
         io_chain.push(capture.clone());
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!("DBG subst begin before={block_io_before:?} capture={io_chain:?}");
@@ -4737,7 +4735,8 @@ impl ExecutionContext {
                 );
                 let mut outs = OutputStream::Fd(FdOutputStream::new(STDOUT_FILENO));
                 let mut errs = OutputStream::Fd(FdOutputStream::new(STDERR_FILENO));
-                let mut streams = IoStreams::new(&mut outs, &mut errs, &self.block_io);
+                let chain = ctx.parser().evaluation_chain(&self.block_io);
+                let mut streams = IoStreams::new(&mut outs, &mut errs, &chain);
                 handle_env_return(set_result, get_program_name(), variable_name, &mut streams);
                 if set_result != EnvStackSetResult::Ok {
                     return AssignmentExpansionStep::Completed(EndExecutionReason::Error);
@@ -4834,7 +4833,6 @@ impl Parser {
             return false;
         };
         let source = stage_task.parsed_source.clone();
-        let io_chain = stage_task.io_chain.clone();
         let job_id = stage_task.job;
         let variable_assignments = stage_task.variable_assignments.clone();
         let builtin_stage = self
@@ -4889,6 +4887,8 @@ impl Parser {
                 .iter()
                 .find(|process| process.task_id.get() == Some(&task_id))
                 .expect("the builtin stage records its process");
+            let (context, _) = self.current_task_evaluation_context();
+            let io_chain = self.evaluation_chain(&context);
             let (status, transfers) = exec_builtin_process_for_task(self, &job, process, &io_chain);
             let status = if status.is_empty() {
                 None
@@ -4956,7 +4956,7 @@ impl Parser {
                 match frame {
                     Frame::Job(job) => eprintln!("DBG   job frame block_io={:?}", job.block_io),
                     Frame::Populate(populate) => {
-                        eprintln!("DBG   populate frame block_io={:?}", populate.block_io)
+                        eprintln!("DBG   populate frame block_io={:?}", populate.block_io);
                     }
                     Frame::Stage(stage) => eprintln!(
                         "DBG   stage frame block_io_before={:?} chain={:?}",
@@ -5206,12 +5206,7 @@ impl Parser {
             process.status.set(ProcStatus::from_exit_code(status));
         }
 
-        let mut io_chain = stage.io_chain;
-        let mut buffered = vec![];
-        if let Some(bufferfill) = stage.buffered_output {
-            io_chain.remove(&*bufferfill);
-            buffered = IoBufferfill::finish(bufferfill).newline_serialized();
-        }
-        run_internal_process_or_short_circuit(self, &job, process, buffered, vec![], &io_chain);
+        // A task stage produces no buffered output, so its completion only records the status.
+        run_internal_process_or_short_circuit(self, &job, process, vec![], vec![], &IoChain::new());
     }
 }

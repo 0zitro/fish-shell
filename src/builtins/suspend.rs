@@ -367,6 +367,8 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
             suspension.record_job(job);
         }
         let handle = parser.add_suspension(Arc::new(suspension));
+        // The producing job is stopped for the record's whole life; the consumer that resumes the
+        // record continues it. A process stage has no task state to stop here.
         if let Some(job) = job.and_then(|job| parser.job_with_internal_id(job)) {
             parser.suspend_job_tasks(&job);
         }
