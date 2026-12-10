@@ -43,7 +43,7 @@ set -l bg_job (task_job_spec)
 set -l bg_handle (cat $handle_file)
 bg $bg_handle 2>/dev/null
 echo bg_status=$status
-wait %$bg_job
+builtin wait
 echo bg_wait=$status
 begin
     echo fg_first
@@ -75,11 +75,11 @@ sleep 0.3
 set -l kill_handle (cat $handle_file)
 kill -TERM $kill_handle
 echo kill_status=$status
-wait $kill_handle
-echo kill_wait=$status
+builtin jobs -q
+echo kill_gone=$status
 # CHECK: kill_first
 # CHECK: kill_status=0
-# CHECK: kill_wait=143
+# CHECK: kill_gone=1
 
 # disown accepts a task suspension handle: the entry is removed and the handle denotes no
 # suspension afterwards.
@@ -202,16 +202,16 @@ echo consumed_disown=$status
 # CHECK: consumed_bg=1
 # CHECK: consumed_fg=2
 # CHECK: consumed_kill=1
-# CHECK: consumed_wait=0
+# CHECK: consumed_wait=1
 # CHECK: consumed_fg_distinct=1
 # CHECK: consumed_fg_reported=0
 # CHECK: consumed_kill_distinct=1
 # CHECK: consumed_kill_reported=0
 # CHECK: consumed_wait_distinct=1
-# CHECK: consumed_wait_reported=1
+# CHECK: consumed_wait_reported=0
 # CHECK: consumed_bg_distinct=1
 # CHECK: consumed_bg_reported=0
-# CHECK: consumed_disown=0
+# CHECK: consumed_disown=1
 
 # `suspend SOURCE` publishes a command-form record and runs the source as a detached task; wait
 # observes the source's first point and reports the source's status there.

@@ -376,11 +376,9 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
             ));
             return Err(STATUS_CMD_ERROR);
         }
-        let handle = parser.ensure_current_task_identity();
-        let suspension = parser
-            .current_task_identity()
-            .expect("the current task has its identity")
-            .1;
+        let (handle, suspension) = parser
+            .transition_current_task_state()
+            .expect("the current task has its identity");
         streams.out.appendln(&handle.to_wstring());
         parser.request_task_suspension(suspension);
         // The suspended command keeps the status it was given; the values a resume delivers are
@@ -579,9 +577,10 @@ fn suspend_command_pipeline(
     }
 
     // The source is one evaluation in one task: its job's single stage is the `eval` builtin, whose
-    // task evaluates the joined source. The record names that job; the handle is written once the
-    // job exists. The task adopts the record as its identity, so a `suspend` in the source writes
-    // the handle the command form returned and records its continuation on the same record.
+    // task evaluates the joined source. The record names that job and its recorded descriptors; the
+    // handle is written once the job exists. The source task keeps its own state handle, so a
+    // `suspend` in the source publishes the identity of that later state rather than reusing the
+    // command form's handle.
     let job = crate::exec::start_builtin_task_job(
         parser,
         parsed_source,
@@ -590,14 +589,7 @@ fn suspend_command_pipeline(
         io_chain,
     );
     suspension.record_job(job.internal_job_id);
-    let task_id = job.processes()[0]
-        .task_id
-        .get()
-        .copied()
-        .expect("the command form's source task is recorded");
-    let handle = parser
-        .adopt_task_identity(task_id, Arc::clone(&suspension))
-        .expect("the command form's source task is recorded");
+    let handle = parser.add_suspension(Arc::clone(&suspension));
     streams.out.appendln(&handle.to_wstring());
     Ok(SUCCESS)
 }

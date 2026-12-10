@@ -233,7 +233,7 @@ set -l bg_job (task_job_spec)
 set -l bg_handle (cat $handle_file)
 bg $bg_handle 2>/dev/null
 echo bg_status=$status
-wait $bg_handle
+builtin wait
 echo bg_wait=$status
 begin
     echo fg_first
@@ -270,7 +270,7 @@ set -l stopped_listing (builtin jobs)
 string match -q '*suspended*' -- $stopped_listing
 echo stopped_listing=$status
 kill -CONT $stop_handle
-wait $stop_handle
+builtin wait
 echo continued=$status
 # CHECK: stopped_listing=0
 # CHECK: stop_done

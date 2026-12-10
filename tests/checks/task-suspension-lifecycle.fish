@@ -30,7 +30,7 @@ wait
 echo stop_bare_wait=$status
 kill -CONT $stop_handle
 echo cont_status=$status
-wait $stop_targets
+builtin wait
 echo stop_waited=$status
 # CHECK: stop_first
 # CHECK: stop_status=0
@@ -58,7 +58,7 @@ for n in 1 2 3
     echo cycle_bg$n=$status
     sleep 0.2
 end
-wait $cycle_targets
+builtin wait
 echo cycle_wait=$status
 # CHECK: cycle1
 # CHECK: cycle_bg1=0
@@ -214,8 +214,9 @@ sleep 0.2
 test -e $stop_child_marker
 echo stop_child_running=$status
 kill -CONT $stop_outer_targets
-kill -TERM $stop_outer_targets
-wait $stop_outer_targets
+set -l continued_targets (job_targets %$stop_outer_job)
+kill -TERM $continued_targets
+wait $continued_targets
 echo stop_child_parent=$status
 wait
 echo stop_child_wait=$status

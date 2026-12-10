@@ -750,9 +750,9 @@ pub struct SuspensionRecord {
     payload: Arc<SuspensionPayload>,
     /// The task whose retained evaluation is this handle's continuation.
     continuation: Mutex<Option<TaskId>>,
-    /// Whether a resume took the continuation.
+    /// Whether a resume or state transition consumed this handle.
     continuation_consumed: Mutex<bool>,
-    /// The task this handle names in every state.
+    /// The task this handle names.
     identity_task: Mutex<Option<TaskId>>,
 }
 
@@ -837,7 +837,41 @@ impl SuspensionRecord {
         }
     }
 
-    /// Record the task this handle names in every state.
+    /// Return a record for the next state of the same task.
+    ///
+    /// The descriptor entries and the job link are the task's fixed transport and follow it from
+    /// state to state; availability is per state, so consuming the previous state's handle does
+    /// not consume the next state's.
+    pub(crate) fn successor_for_state(&self) -> SuspensionRecord {
+        let payload = self
+            .payload
+            .descriptors
+            .lock()
+            .expect("the suspension descriptor lock is not poisoned");
+        let descriptors = payload
+            .iter()
+            .map(|(fd, (direction, end))| (*fd, (*direction, Arc::clone(end))))
+            .collect();
+        let form = self.payload.form;
+        let job = *self
+            .payload
+            .job
+            .lock()
+            .expect("the suspension job lock is not poisoned");
+        SuspensionRecord {
+            payload: Arc::new(SuspensionPayload {
+                form,
+                descriptors: Mutex::new(descriptors),
+                availability: Mutex::new(SuspensionAvailability::Available),
+                job: Mutex::new(job),
+            }),
+            continuation: Mutex::new(None),
+            continuation_consumed: Mutex::new(false),
+            identity_task: Mutex::new(None),
+        }
+    }
+
+    /// Record the task this handle names.
     pub(crate) fn record_identity_task(&self, task: TaskId) {
         let previous = self
             .identity_task
@@ -847,7 +881,7 @@ impl SuspensionRecord {
         assert!(previous.is_none(), "the suspension names one identity task");
     }
 
-    /// Return the task this handle names in every state.
+    /// Return the task this handle names.
     pub(crate) fn identity_task(&self) -> Option<TaskId> {
         *self
             .identity_task
@@ -922,6 +956,20 @@ impl SuspensionRecord {
             .job
             .lock()
             .expect("the suspension job lock is not poisoned")
+    }
+
+    /// Consume the task state this handle names. Return `false` when the state was already left.
+    pub(crate) fn consume_state(&self) -> bool {
+        let mut consumed = self
+            .continuation_consumed
+            .lock()
+            .expect("the suspension continuation lock is not poisoned");
+        if *consumed {
+            false
+        } else {
+            *consumed = true;
+            true
+        }
     }
 
     /// Consume this suspension. Return `false` when an operation already consumed it.

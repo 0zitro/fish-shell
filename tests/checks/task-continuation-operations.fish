@@ -43,7 +43,7 @@ resume $second_handle
 echo eval_suspend_resume_status=$status
 echo eval_suspend_trace=(string join , -- (cat $trace_suspend))
 # CHECK: eval_suspend_status=0
-# CHECK: eval_same_handle=0
+# CHECK: eval_same_handle=1
 # CHECK: eval_suspend_resume_status=0
 # CHECK: eval_suspend_trace=before,injected,source_after,original
 
@@ -67,7 +67,7 @@ resume --eval $next_loop_handle -- "echo at2 >>$trace_loop"
 resume $next_loop_handle
 echo loop_status=$status
 echo loop_trace=(string join , -- (cat $trace_loop))
-# CHECK: loop_handle_stable=0
+# CHECK: loop_handle_stable=1
 # CHECK: loop_status=0
 # CHECK: loop_trace=loop1,at1,loop2,at2
 
@@ -131,12 +131,12 @@ set -l command_handle (suspend "begin; echo before >>$trace_command; suspend >$c
 wait_file $command_control
 set -l source_handle (cat $command_control)
 echo command_handle_matches=(test "$command_handle" = "$source_handle"; echo $status)
-resume --eval $command_handle -- "echo cursor >>$trace_command"
+resume --eval $source_handle -- "echo cursor >>$trace_command"
 echo command_eval_status=$status
-resume $command_handle
+resume $source_handle
 echo command_resume_status=$status
 echo command_trace=(string join , -- (cat $trace_command))
-# CHECK: command_handle_matches=0
+# CHECK: command_handle_matches=1
 # CHECK: command_eval_status=0
 # CHECK: command_resume_status=0
 # CHECK: command_trace=before,cursor,after
@@ -160,11 +160,11 @@ echo composed_handle_stable=(test "$composed_handle" = "$composed_new_handle"; e
 resume $preserved_handle
 echo preserved_resume_status=$status
 echo composed_after_copy=(string join , -- (cat $trace_composed))
-resume $composed_handle
+resume $composed_new_handle
 echo composed_resume_status=$status
 echo composed_trace=(string join , -- (cat $trace_composed))
 # CHECK: composed_eval_status=0
-# CHECK: composed_handle_stable=0
+# CHECK: composed_handle_stable=1
 # CHECK: preserved_resume_status=0
 # CHECK: composed_after_copy=pre,cursor,post
 # CHECK: composed_resume_status=0

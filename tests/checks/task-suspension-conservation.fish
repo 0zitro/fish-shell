@@ -21,7 +21,7 @@ function form_task_resume
     wait_file $form_handle
     set -l handle (cat $form_handle)
     resume $handle >/dev/null
-    wait $handle 2>/dev/null
+    builtin wait
     set -l waited $status
     test $waited = 0; and string match -q resumed (cat $form_trace)
 end

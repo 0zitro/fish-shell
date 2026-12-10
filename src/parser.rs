@@ -1186,6 +1186,13 @@ impl Parser {
         let Some(record) = self.suspensions.get(&handle) else {
             return SuspensionResolution::Unknown;
         };
+        if record.identity_task().is_some() {
+            return if record.continuation_consumed() {
+                SuspensionResolution::Consumed
+            } else {
+                SuspensionResolution::Available(Arc::clone(record))
+            };
+        }
         match record.availability() {
             SuspensionAvailability::Available => {
                 SuspensionResolution::Available(Arc::clone(record))
@@ -1198,10 +1205,12 @@ impl Parser {
     pub fn consume_suspension(&mut self, handle: SuspensionHandle) -> SuspensionResolution {
         match self.find_suspension(handle) {
             SuspensionResolution::Available(record) => {
-                if record.identity_task().is_some() {
-                    return SuspensionResolution::Available(record);
-                }
-                if record.consume() {
+                let available = if record.identity_task().is_some() {
+                    record.consume_state()
+                } else {
+                    record.consume()
+                };
+                if available {
                     SuspensionResolution::Available(record)
                 } else {
                     SuspensionResolution::Consumed
@@ -1359,24 +1368,41 @@ impl Parser {
         Some(handle)
     }
 
-    /// Give the task `id` the suspension record `record` as its identity and return its handle.
-    ///
-    /// The task was created with a Task-form identity record of its own; a command-form source
-    /// instead adopts the command-form record, so the handle the command returned and the handle a
-    /// `suspend` in the source writes are the same, and the continuation is recorded on the record
-    /// whose descriptors the command form published.
-    pub(crate) fn adopt_task_identity(
+    /// Replace the handle that names the current state of task `id`.
+    fn replace_task_identity(
         &mut self,
         id: TaskId,
         record: Arc<SuspensionRecord>,
     ) -> Option<SuspensionHandle> {
-        if let Some((old_handle, _)) = self.task_mut(id)?.take_identity() {
-            self.forget_suspension(old_handle);
-        }
+        let previous = self.task_mut(id)?.take_identity();
         record.record_identity_task(id);
         let handle = self.add_suspension(Arc::clone(&record));
         self.task_mut(id)?.set_identity(handle, record);
+        if let Some((_, old)) = previous {
+            old.consume_state();
+        }
         Some(handle)
+    }
+
+    /// Move the current task to a new state, returning the handle and record that name it.
+    pub(crate) fn transition_current_task_state(
+        &mut self,
+    ) -> Option<(SuspensionHandle, Arc<SuspensionRecord>)> {
+        let id = self.current_task_id();
+        let previous = self.task_identity_record(id)?;
+        let record = Arc::new(previous.successor_for_state());
+        let handle = self.replace_task_identity(id, Arc::clone(&record))?;
+        Some((handle, record))
+    }
+
+    /// Move task `id` to a new state, returning the handle that names it.
+    pub(crate) fn advance_task_state(
+        &mut self,
+        id: TaskId,
+        previous: &SuspensionRecord,
+    ) -> Option<SuspensionHandle> {
+        let record = Arc::new(previous.successor_for_state());
+        self.replace_task_identity(id, record)
     }
 
     /// Record the words a resume delivers to the task `id`'s suspended stage.
@@ -1420,7 +1446,7 @@ impl Parser {
             .collect()
     }
 
-    /// Return the handle that names the task `id` in every state.
+    /// Return the handle that names the task `id`'s current state.
     pub(crate) fn task_identity_handle(&self, id: TaskId) -> Option<SuspensionHandle> {
         self.task(id).and_then(Task::identity_handle)
     }
@@ -1430,35 +1456,6 @@ impl Parser {
         self.task(id)
             .and_then(Task::identity_record)
             .map(Arc::clone)
-    }
-
-    /// Return the handle and record that name the current task.
-    pub(crate) fn current_task_identity(
-        &self,
-    ) -> Option<(SuspensionHandle, Arc<SuspensionRecord>)> {
-        let task = self.task(self.current_task_id())?;
-        Some((task.identity_handle()?, Arc::clone(task.identity_record()?)))
-    }
-
-    /// Give the current task its handle identity if it has none, and return the handle.
-    pub(crate) fn ensure_current_task_identity(&mut self) -> SuspensionHandle {
-        if let Some(handle) = self
-            .task(self.current_task_id())
-            .and_then(Task::identity_handle)
-        {
-            return handle;
-        }
-        let task_id = self.current_task_id();
-        let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
-        record.record_identity_task(task_id);
-        if let Some(job) = self.current_stage_job() {
-            record.record_job(job);
-        }
-        let handle = self.add_suspension(Arc::clone(&record));
-        self.task_mut(task_id)
-            .expect("the current task is present")
-            .set_identity(handle, record);
-        handle
     }
 
     /// Return the task-form suspension that retains the evaluation state of the task `id`.
@@ -1557,6 +1554,7 @@ impl Parser {
                 if record.take_continuation().is_none() {
                     continue;
                 }
+                self.advance_task_state(task_id, &record);
             }
             self.scheduler.forget(task_id);
             if let Some(task) = self.task_mut(task_id) {
@@ -1610,10 +1608,10 @@ impl Parser {
         signal: Option<RawSignal>,
         preserve_identity: bool,
     ) {
-        let _continuation = self
-            .suspension_of_task(id)
-            .and_then(|record| record.take_continuation());
         if !preserve_identity {
+            let _continuation = self
+                .suspension_of_task(id)
+                .and_then(|record| record.take_continuation());
             self.forget_task_suspensions(id);
         }
         let frames = self.take_task_frames(id).unwrap_or_default();
@@ -1990,6 +1988,9 @@ impl Parser {
 
     /// Finish the task the evaluator runs.
     pub(crate) fn finish_current_task(&mut self) {
+        if let Some((_, record)) = self.current_task_mut().take_identity() {
+            record.consume_state();
+        }
         let _ = self
             .current_task_mut()
             .transition_lifecycle_to(TaskLifecycle::Finished);

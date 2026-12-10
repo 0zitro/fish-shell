@@ -298,7 +298,7 @@ pub(crate) struct Task {
     /// evaluation the resumption inserts, deliver the words to the stage's pipeline result
     /// destination and finish the stage.
     pending_stage_delivery: Option<PipelineResultDestination>,
-    /// The handle that names this task in every state, and the record it denotes.
+    /// The handle that names this task's current state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
     /// The descriptors a resume appended for the resumed segment.
     resumed_chain: Vec<IoDataRef>,
@@ -606,13 +606,13 @@ impl Task {
         self.stage.take()
     }
 
-    /// Record the handle and record that name this task in every state.
+    /// Record the handle and record that name this task's current state.
     pub fn set_identity(&mut self, handle: SuspensionHandle, record: Arc<SuspensionRecord>) {
         let previous = self.identity.replace((handle, record));
         assert!(previous.is_none(), "a task has one handle identity");
     }
 
-    /// Return the handle that names this task in every state.
+    /// Return the handle that names this task's current state.
     pub fn identity_handle(&self) -> Option<SuspensionHandle> {
         self.identity.as_ref().map(|(handle, _)| *handle)
     }

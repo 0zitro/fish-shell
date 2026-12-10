@@ -29,13 +29,15 @@ function run_body
         $argv[1]
     end &
     set -l spec (task_job_spec)
-    set -l identity (jobs -i %$spec)
     set -l points 0
+    set -l status_of_job 0
     while true
+        builtin jobs -q %$spec 2>/dev/null
+        or break
+        set -l identity (jobs -i %$spec)
         wait $identity 2>/dev/null
-        set -l status_of_job $status
+        set status_of_job $status
         if not builtin jobs -q %$spec 2>/dev/null
-            echo $status_of_job >$argv[6]
             break
         end
         # A suspended job has written its handle; drive that point and reach the next one.
@@ -47,8 +49,12 @@ function run_body
             sleep 0.01
         end
         resume (cat $case_handle) >/dev/null
+        set status_of_job $status
         set points (math $points + 1)
+        builtin jobs -q %$spec 2>/dev/null
+        or break
     end
+    echo $status_of_job >$argv[6]
     echo $points >$argv[5]
 end
 

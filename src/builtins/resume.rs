@@ -330,6 +330,15 @@ fn resume_task(
     let Some(continuation) = suspension.take_continuation() else {
         return Err(STATUS_CMD_ERROR);
     };
+    if parser
+        .advance_task_state(continuation, suspension)
+        .is_none()
+    {
+        streams
+            .err
+            .appendln(wgettext!("resume: the suspended task is gone"));
+        return Err(STATUS_CMD_ERROR);
+    }
     if streams.err.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
@@ -538,13 +547,6 @@ fn descriptor_operation(
     suspension: &SuspensionRecord,
     handoff: Option<PipelineHandoff>,
 ) -> ResumeOperation {
-    if let Some(job) = suspension
-        .job()
-        .and_then(|job| parser.job_with_internal_id(job))
-        && parser.job_is_suspended(&job)
-    {
-        parser.resume_job_tasks(&job);
-    }
     let descriptors = suspension.take_all_descriptors();
     let destinations = captured_destinations(streams.io_chain);
     let stdin_source = streams
