@@ -407,6 +407,13 @@ impl ExecutionContext {
                         }
 
                         let deferred_pipes = &frame.deferred_pipes;
+                        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+                            eprintln!(
+                                "DBG jobframe launch index={index} chain={:?} proc={:?}",
+                                frame.block_io,
+                                process.argv0()
+                            );
+                        }
                         match launch_stage(
                             ctx.parser(),
                             &frame.job,
@@ -787,6 +794,12 @@ impl ExecutionContext {
         child_result: Option<EndExecutionReason>,
     ) -> FrameAction {
         if frame.stage_completed {
+            if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+                eprintln!(
+                    "DBG stage-completed block_io={:?} before={:?}",
+                    self.block_io, frame.block_io_before
+                );
+            }
             // The words a resume delivers are the resumed command's result: the stage's downstream
             // pipe when it feeds one, otherwise the enclosing evaluation's output. The stage's own
             // redirections select only its output, not its result.
@@ -2664,6 +2677,13 @@ impl ExecutionContext {
 
         // We are going to construct Process structures for every statement in the job.
         // Create processes. Each one may fail.
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG populate '{}' block_io={:?}",
+                self.node_source(job_node),
+                self.block_io
+            );
+        }
         let mut frame = PopulateFrame {
             job,
             node: unsafe { NodeRef::new(Arc::clone(self.pstree()), job_node) },
@@ -3746,6 +3766,14 @@ impl ExecutionContext {
         // the command's redirections apply over them.
         let mut job_base_io = ctx.parser().descriptor_table().to_io_chain();
         job_base_io.append(&job_block_io);
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG launch job base={:?} table={:?} block={:?}",
+                job_base_io,
+                ctx.parser().descriptor_table().to_io_chain(),
+                job_block_io
+            );
+        }
         let job_frame = JobFrame {
             job: Rc::clone(&job),
             node: frame.node.clone(),
@@ -4323,6 +4351,9 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
         let block_io_before = self.execution_ctx.block_io.clone();
         let mut io_chain = IoChain::new();
         io_chain.push(capture.clone());
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!("DBG subst begin before={block_io_before:?} capture={io_chain:?}");
+        }
         self.execution_ctx.set_block_io(ctx, io_chain);
 
         // The source is parsed where the native path parses it: before its evaluation starts.
@@ -4372,6 +4403,12 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
             scoped_data_before,
             split,
         } = awaiting;
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG subst finish current={:?} restore={:?}",
+                self.execution_ctx.block_io, block_io_before
+            );
+        }
         self.execution_ctx.set_block_io(ctx, block_io_before);
         ctx.parser().set_scope(scoped_data_before);
         let status = ctx.parser().last_status();
@@ -4728,6 +4765,12 @@ impl ExecutionContext {
 impl Parser {
     /// Record the evaluation context the evaluator of the task `id` writes through.
     fn record_task_evaluation_context(&mut self, id: TaskId, execution_ctx: &ExecutionContext) {
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG record context task={id:?} block_io={:?}",
+                execution_ctx.block_io
+            );
+        }
         if let Some(task) = self.task_mut(id) {
             task.set_evaluation_context(
                 execution_ctx.block_io.clone(),
@@ -4904,6 +4947,30 @@ impl Parser {
             .task(task_id)
             .map(|task| (task.block_io().clone(), task.job_group().cloned()))
             .expect("the stepped task is recorded");
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG step task={task_id:?} block_io={task_block_io:?} frames={}",
+                frames.iter().count()
+            );
+            for frame in frames.iter() {
+                match frame {
+                    Frame::Job(job) => eprintln!("DBG   job frame block_io={:?}", job.block_io),
+                    Frame::Populate(populate) => {
+                        eprintln!("DBG   populate frame block_io={:?}", populate.block_io)
+                    }
+                    Frame::Stage(stage) => eprintln!(
+                        "DBG   stage frame block_io_before={:?} chain={:?}",
+                        stage.block_io_before, stage.stage.chain
+                    ),
+                    Frame::Eval(eval) => {
+                        if let EvalKind::NotFound { io_before, .. } = &eval.kind {
+                            eprintln!("DBG   eval frame io_before={:?}", io_before);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut execution_ctx = ExecutionContext::new(source, task_block_io);
         execution_ctx.job_group = task_job_group;
         let outcome = {
@@ -4989,6 +5056,12 @@ impl Parser {
 
     /// Advance the blocking operation of the stage task `task_id`; return whether it finished.
     fn step_task_operation(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG step operation task={task_id:?} operations={:?}",
+                self.task(task_id).map(|task| task.operation_count())
+            );
+        }
         match step_stage_operation(self) {
             OperationStep::Done(status) => {
                 if self
@@ -5066,6 +5139,14 @@ impl Parser {
 
     /// Suspend the stage task `task_id`, retaining the continuation of its evaluation.
     fn suspend_stage_task(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG suspend stage task={task_id:?} block_io={:?} frames={}",
+                self.task(task_id).map(|task| task.block_io()),
+                self.task(task_id)
+                    .map_or(0, |task| task.frames().iter().count())
+            );
+        }
         let suspension = self
             .task_mut(task_id)
             .and_then(|task| task.take_suspension_request())

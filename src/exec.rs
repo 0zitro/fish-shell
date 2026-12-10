@@ -1337,7 +1337,13 @@ pub(crate) fn launch_stage(
         Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
         None => PipelineResultDestination::Enclosing(block_io.clone()),
     };
-    let chain = process_io_chain(parser, p, block_io, pipes, deferred_pipes).ok_or(())?;
+    if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+        eprintln!(
+            "DBG launch_stage '{}' chain={chain:?} task={}",
+            p.argv0().unwrap_or_default(),
+            p.is_task_stage()
+        );
+    }
 
     if !p.evaluates_block_statement() {
         parser.libdata_mut().exec_count += 1;

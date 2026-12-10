@@ -356,6 +356,13 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
         let job = parser
             .pending_stage_job()
             .or_else(|| parser.current_stage_job());
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG stream suspend: job={job:?} pending={:?} current={:?}",
+                parser.pending_stage_job(),
+                parser.current_stage_job()
+            );
+        }
         if let Some(job) = job {
             suspension.record_job(job);
         }
@@ -368,6 +375,13 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
     }
 
     if !parser.current_task_is_session() {
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            eprintln!(
+                "DBG suspend task: native_held={} status={}",
+                parser.current_task_frames_held_natively(),
+                parser.last_status()
+            );
+        }
         // A task suspends its own evaluation: the suspension retains the frames that continue it,
         // and a resume writes the handle to the standard output of the `suspend` command.
         if parser.current_task_frames_held_natively() {

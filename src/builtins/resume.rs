@@ -306,6 +306,14 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
         SuspensionForm::Stream | SuspensionForm::Command => {
             let handoff = pipeline_handoff(parser, streams);
             let operation = descriptor_operation(parser, streams, &suspension, handoff);
+            if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+                eprintln!(
+                    "DBG descriptor operation task={:?} endpoints={} job={:?}",
+                    parser.current_task_id(),
+                    operation.endpoints.len(),
+                    operation.job
+                );
+            }
             parser.set_task_operation(
                 parser.current_task_id(),
                 StageOperation::Resume(Box::new(operation)),
@@ -547,7 +555,17 @@ fn descriptor_operation(
     suspension: &SuspensionRecord,
     handoff: Option<PipelineHandoff>,
 ) -> ResumeOperation {
+    if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+        eprintln!(
+            "DBG descriptor operation: form={:?} continuation={}",
+            suspension.form(),
+            suspension.continuation_task().is_some()
+        );
+    }
     let descriptors = suspension.take_all_descriptors();
+    if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+        eprintln!("DBG descriptor operation: recorded={}", descriptors.len());
+    }
     let destinations = captured_destinations(streams.io_chain);
     let stdin_source = streams
         .stdin_file
@@ -799,6 +817,26 @@ pub(crate) fn step_resume_operation(
                 !job.is_completed() && !job.is_stopped() && !parser.job_is_suspended(&job)
             })
         });
+        if std::env::var_os("FISH_TASK_DEBUG").is_some() {
+            let state = operation.job.and_then(|id| {
+                parser.job_with_internal_id(id).map(|job| {
+                    (
+                        job.is_completed(),
+                        job.is_stopped(),
+                        parser.job_is_suspended(&job),
+                        job.processes().len(),
+                    )
+                })
+            });
+            eprintln!(
+                "DBG resume-op pending={pending} sink_blocked={sink_blocked} \
+                 producer_stopped={producer_stopped} outputs_closed={outputs_closed} \
+                 job={:?} state={state:?} waits={} endpoints={}",
+                operation.job,
+                waits.len(),
+                operation.endpoints.len()
+            );
+        }
         return match wait_reason(&waits, job_wake) {
             Some(reason) => OperationStep::Blocked(reason),
             None => OperationStep::Done(Some(producer_status(parser, operation.job))),

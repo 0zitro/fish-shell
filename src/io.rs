@@ -527,6 +527,20 @@ pub type IoDataRef = Arc<dyn IoData>;
 #[derive(Clone, Default)]
 pub struct IoChain(pub Vec<IoDataRef>);
 
+// TEMPORARY investigation aid: render a chain as its descriptor bindings.
+impl std::fmt::Debug for IoChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[")?;
+        for (index, io) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "({}, {:?}, {})", io.fd(), io.io_mode(), io.source_fd())?;
+        }
+        f.write_str("]")
+    }
+}
+
 impl IoChain {
     pub fn new() -> Self {
         Default::default()
