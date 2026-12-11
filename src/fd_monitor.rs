@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::os::unix::prelude::*;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 cfg_if!(
     if #[cfg(have_eventfd)] {
@@ -290,19 +290,59 @@ impl FdMonitor {
 
         if start_thread {
             flog!(fd_monitor, "Thread starting");
-            let background_monitor = BackgroundFdMonitor {
-                data: Arc::clone(&self.data),
-                change_signaller: Arc::clone(&self.change_signaller),
-            };
-            crate::threads::spawn(move || {
-                background_monitor.run();
-            });
+            start_background_thread(&self.data, &self.change_signaller);
         }
 
         // Tickle our signaller.
         self.change_signaller.post();
 
         item_id
+    }
+
+    /// Stop servicing items and wait for the background thread to exit, bounded by `deadline`.
+    ///
+    /// The worker is woken out of its wait rather than observing the stop on the next wait-lap, so
+    /// a monitor with items stops as quickly as one without. Return whether it exited within the
+    /// bound.
+    pub fn stop_and_wait(&self, deadline: Instant) -> bool {
+        {
+            let mut data = self.data.locked.lock().expect("Mutex poisoned!");
+            data.terminate = true;
+        }
+        self.change_signaller.post();
+
+        let (gen_lock, gen_cond) = &self.data.select_generation;
+        let mut generation = *gen_lock.lock().expect("Mutex poisoned!");
+        loop {
+            if !self.data.locked.lock().expect("Mutex poisoned!").running {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let lock = gen_lock.lock().expect("Mutex poisoned!");
+            let (lock, _timeout) = gen_cond
+                .wait_timeout_while(lock, deadline - now, |value| *value == generation)
+                .expect("Mutex poisoned!");
+            generation = *lock;
+        }
+    }
+
+    /// Start the background thread again after [`stop_and_wait`](Self::stop_and_wait).
+    pub fn restart(&self) {
+        let start = {
+            let mut data = self.data.locked.lock().expect("Mutex poisoned!");
+            data.terminate = false;
+            let already_running = data.running;
+            data.running = true;
+            !already_running
+        };
+        if start {
+            flog!(fd_monitor, "Thread starting");
+            start_background_thread(&self.data, &self.change_signaller);
+        }
+        self.change_signaller.post();
     }
 
     /// Invoke `cb` with the item's file descriptor, and return whether the item is still monitored.
@@ -320,17 +360,20 @@ impl FdMonitor {
         true
     }
 
-    /// Remove an item from the monitor and return its file descriptor.
-    /// Note we may remove an item whose fd is currently being waited on in select(); this is
-    /// considered benign because the underlying item will no longer be present and so its
-    /// callback will not be invoked.
+    /// Remove an item from the monitor and return its file descriptor, or `None` when the item was
+    /// already removed.
+    ///
+    /// A copy of an evaluation state holds a registration another copy already released, so the
+    /// removal is not an assertion. Removing an item from a stopped monitor does not wait for a
+    /// worker: there is none, and its wait set is only recomputed when one starts again.
     pub fn remove_item(&self, item_id: FdMonitorItemId) -> Option<OwnedFd> {
         assert!(item_id.0 > 0, "Invalid item id!");
 
         let (gen_lock, gen_cond) = &self.data.select_generation;
 
         let mut data = self.data.locked.lock().expect("Mutex poisoned!");
-        let removed = data.items.remove(&item_id).expect("Item ID not found");
+        let removed = data.items.remove(&item_id)?;
+        let running = data.running;
         let generation = *gen_lock.lock().expect("Mutex poisoned!");
         drop(data);
 
@@ -340,7 +383,7 @@ impl FdMonitor {
         // Wait for select() to return since we do not know when the caller will close
         // the descriptor and doing so has unspecified results (e.g. occasionally
         // Cygwin returns EFAULT)
-        {
+        if running {
             let lock = gen_lock.lock().expect("Mutex poisoned!");
             drop(gen_cond.wait_while(lock, |val| *val == generation));
         }
@@ -362,6 +405,17 @@ impl FdMonitor {
             last_id: AtomicU64::new(0),
         }
     }
+}
+
+/// Start the monitor's background half over the shared data.
+fn start_background_thread(data: &Arc<SharedData>, change_signaller: &Arc<FdEventSignaller>) {
+    let background_monitor = BackgroundFdMonitor {
+        data: Arc::clone(data),
+        change_signaller: Arc::clone(change_signaller),
+    };
+    crate::threads::spawn(move || {
+        background_monitor.run();
+    });
 }
 
 impl BackgroundFdMonitor {
@@ -502,6 +556,11 @@ impl BackgroundFdMonitor {
                     );
                     flog!(fd_monitor, "Thread exiting");
                     data.running = false;
+                    // Announce the exit to a thread waiting in remove_item() or stop_and_wait():
+                    // the select below this loop is the last one it observes.
+                    let (gen_lock, gen_cond) = &self.data.select_generation;
+                    *gen_lock.lock().expect("Mutex poisoned!") += 1;
+                    gen_cond.notify_all();
                     break;
                 }
             }

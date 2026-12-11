@@ -1,4 +1,4 @@
-use std::{os::fd::RawFd, sync::LazyLock};
+use std::{os::fd::RawFd, sync::Mutex};
 
 #[cfg(apple)]
 mod notifyd;
@@ -67,8 +67,22 @@ pub fn create_notifier() -> Box<dyn UniversalNotifier> {
     Box::new(NullNotifier)
 }
 
+/// The notifier this process watches the universal-variable file with.
+///
+/// The slot is replaceable because a fork's child inherits a notifier whose kernel watch is shared
+/// with the parent: each process needs its own, or one side consumes the other's notifications.
+static DEFAULT_NOTIFIER: Mutex<Option<&'static dyn UniversalNotifier>> = Mutex::new(None);
+
 pub fn default_notifier() -> &'static dyn UniversalNotifier {
-    // Default instance. Other instances are possible for testing.
-    static DEFAULT_NOTIFIER: LazyLock<Box<dyn UniversalNotifier>> = LazyLock::new(create_notifier);
-    &**DEFAULT_NOTIFIER
+    let mut slot = DEFAULT_NOTIFIER.lock().expect("Mutex poisoned!");
+    if slot.is_none() {
+        *slot = Some(&*Box::leak(create_notifier()));
+    }
+    slot.expect("the notifier is installed")
+}
+
+/// Install a fresh notifier for this process, replacing the one a fork inherited.
+pub fn replace_default_notifier() {
+    let replacement = &*Box::leak(create_notifier());
+    *DEFAULT_NOTIFIER.lock().expect("Mutex poisoned!") = Some(replacement);
 }

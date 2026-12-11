@@ -329,7 +329,22 @@ pub struct IoBufferfill {
 
     /// The id of the item in the fd monitor, used to stop the background fillthread operation.
     item_id: FdMonitorItemId,
+
+    /// The monitor that services the read end.
+    ///
+    /// A copy of an evaluation state can register a capture in one monitor and be released in
+    /// another process, so the registration names the monitor that owns it.
+    monitor: &'static FdMonitor,
 }
+
+impl Drop for IoBufferfill {
+    fn drop(&mut self) {
+        // The item is the registration of the read end; releasing it closes the read end. A capture
+        // a finish already released leaves nothing to remove.
+        let _ = self.monitor.remove_item(self.item_id);
+    }
+}
+
 impl IoBufferfill {
     /// Create an IoBufferfill which, when written from, fills a buffer with the contents.
     /// Returns an error on failure, e.g. too many open fds.
@@ -358,12 +373,14 @@ impl IoBufferfill {
         }
         // Our fillthread gets the read end of the pipe. Our returned Bufferfill gets the write end.
         let buffer = IoBuffer::new(buffer_limit);
-        let item_id = begin_filling(buffer.clone(), pipes.read);
+        let monitor = fd_monitor();
+        let item_id = begin_filling(monitor, buffer.clone(), pipes.read);
         Ok(Arc::new(Self {
             target,
             write_fd: pipes.write,
             buffer,
             item_id,
+            monitor,
         }))
     }
 
@@ -373,7 +390,9 @@ impl IoBufferfill {
 
     pub fn read_all_available(&self) {
         // The item is absent when a copy of the evaluation state lost the capture to another copy.
-        let _ = fd_monitor().with_fd(self.item_id, |fd| self.buffer.read_all_available(fd));
+        let _ = self
+            .monitor
+            .with_fd(self.item_id, |fd| self.buffer.read_all_available(fd));
     }
 
     /// Reset the receiver (possibly closing the write end of the pipe), and complete the fillthread
@@ -381,8 +400,9 @@ impl IoBufferfill {
     pub fn finish(filler: Arc<Self>) -> SeparatedBuffer {
         // The io filler is passed in. This typically holds the only instance of the write side of the
         // pipe used by the buffer's fillthread (except for that side held by other processes).
-        // Then allow the buffer to finish.
-        let fd = fd_monitor().remove_item(filler.item_id);
+        // Then allow the buffer to finish. A copy of the evaluation state may have released the
+        // registration already; it then owns no read end to drain.
+        let fd = filler.monitor.remove_item(filler.item_id);
         filler.buffer.complete_and_take_buffer(fd)
     }
 }
@@ -491,7 +511,7 @@ impl IoBuffer {
 
 /// Begin the fill operation, reading from the given fd in the background.
 /// Return item ID of the newly created item in the fd monitor.
-fn begin_filling(iobuffer: IoBuffer, fd: OwnedFd) -> FdMonitorItemId {
+fn begin_filling(monitor: &'static FdMonitor, iobuffer: IoBuffer, fd: OwnedFd) -> FdMonitorItemId {
     // We want to fill iobuffer by reading from fd. fd is the read end of a pipe; the write end is
     // owned by another process, or something else writing in fish.
     // Pass fd to the FdMonitor. It will add fd to its select() loop, and give us a callback when
@@ -519,7 +539,7 @@ fn begin_filling(iobuffer: IoBuffer, fd: OwnedFd) -> FdMonitorItemId {
         }
     });
 
-    fd_monitor().add(fd, item_callback)
+    monitor.add(fd, item_callback)
 }
 
 pub type IoDataRef = Arc<dyn IoData>;

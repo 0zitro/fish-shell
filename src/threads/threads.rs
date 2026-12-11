@@ -3,8 +3,8 @@ use crate::flog::{FloggableDebug, flog};
 use nix::errno::Errno;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThreadId(usize);
@@ -19,6 +19,28 @@ const THREAD_ASSERTS_CFG_FOR_TESTING: bool = cfg!(test);
 /// This allows us to notice when we've forked.
 static IS_FORKED_PROC: AtomicBool = AtomicBool::new(false);
 
+/// The number of live fish threads, including the main thread.
+///
+/// A fork's child inherits the address space but none of the other threads, so a child may run
+/// arbitrary evaluator code only when this count is one: every lock an absent thread held would
+/// otherwise stay held forever.
+static LIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Guards [`LIVE_THREADS`] changes, so a waiting thread observes every one of them.
+static LIVE_THREADS_LOCK: Mutex<()> = Mutex::new(());
+static LIVE_THREADS_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Decrements the live-thread count when a spawned thread ends.
+struct LiveThread;
+
+impl Drop for LiveThread {
+    fn drop(&mut self) {
+        let _guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
+        LIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
+        LIVE_THREADS_CHANGED.notify_all();
+    }
+}
+
 /// How long an idle [`ThreadPool`] thread will wait for work (against the condition variable)
 /// before exiting.
 const IO_WAIT_FOR_WORK_DURATION: Duration = Duration::from_millis(500);
@@ -32,6 +54,7 @@ pub fn init() {
         .set(thread_id())
         .map_err(|_| ())
         .expect("threads::init() must only be called once (at startup)!");
+    LIVE_THREADS.store(1, Ordering::Relaxed);
 
     extern "C" fn child_post_fork() {
         IS_FORKED_PROC.store(true, Ordering::Relaxed);
@@ -113,6 +136,35 @@ pub fn is_forked_child() -> bool {
     IS_FORKED_PROC.load(Ordering::Relaxed)
 }
 
+/// Clear the state that records the fork in a child that continues an evaluation.
+///
+/// The `pthread_atfork` hook marks every forked process, and the assertions on that mark refuse
+/// operations a child that only execs must not perform. A child that stays a shell performs them.
+pub fn reset_after_fork() {
+    IS_FORKED_PROC.store(false, Ordering::Relaxed);
+}
+
+/// Wait until the only live fish thread is the caller, bounded by `deadline`.
+///
+/// Ask every [`ThreadPool`] to stop first: a worker that exits on its own is not guaranteed to do so
+/// within the bound. Return whether the count reached one.
+pub fn wait_for_single_thread(deadline: Instant) -> bool {
+    let mut guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
+    loop {
+        if LIVE_THREADS.load(Ordering::Relaxed) <= 1 {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, _timeout) = LIVE_THREADS_CHANGED
+            .wait_timeout(guard, deadline - now)
+            .expect("Mutex poisoned!");
+        guard = next;
+    }
+}
+
 #[inline(always)]
 pub fn assert_is_not_forked_child() {
     #[cold]
@@ -156,7 +208,14 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
     // extant requests. So we can ignore failure with some confidence.
     // We don't have to port the PTHREAD_CREATE_DETACHED logic. Rust threads are detached
     // automatically if the returned join handle is dropped.
-    let result = match std::thread::Builder::new().spawn(callback) {
+    {
+        let _guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
+        LIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+    }
+    let result = match std::thread::Builder::new().spawn(move || {
+        let _live = LiveThread;
+        callback();
+    }) {
         Ok(handle) => {
             let thread_id = thread_id();
             flog!(iothread, "rust thread", thread_id, "spawned");
@@ -166,6 +225,9 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
         }
         Err(e) => {
             eprintf!("rust thread spawn failure: %s\n", e);
+            let _guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
+            LIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
+            LIVE_THREADS_CHANGED.notify_all();
             false
         }
     };
@@ -187,6 +249,8 @@ struct ThreadPoolProtected {
     pub total_threads: usize,
     /// The number of threads waiting for more work (i.e. idle threads)
     pub waiting_threads: usize,
+    /// Whether the pool is stopping: its workers finish the queue and then exit.
+    pub terminate: bool,
 }
 
 pub struct ThreadPool {
@@ -202,6 +266,17 @@ pub struct ThreadPool {
     max_threads: usize,
 }
 
+/// Every live thread pool, so a fork can stop and restart them without naming their owners.
+static THREAD_POOLS: Mutex<Vec<Weak<ThreadPool>>> = Mutex::new(Vec::new());
+
+/// Return the pools that are still alive, dropping the records of the ones that are not.
+fn live_thread_pools() -> Vec<Arc<ThreadPool>> {
+    let mut pools = THREAD_POOLS.lock().expect("Mutex poisoned!");
+    let live: Vec<Arc<ThreadPool>> = pools.iter().filter_map(Weak::upgrade).collect();
+    pools.retain(|pool| pool.strong_count() > 0);
+    live
+}
+
 impl std::fmt::Debug for ThreadPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThreadPool")
@@ -214,12 +289,71 @@ impl std::fmt::Debug for ThreadPool {
 impl ThreadPool {
     /// Construct a new `ThreadPool` instance with the specified min and max num of threads.
     pub fn new(soft_min_threads: usize, max_threads: usize) -> Arc<Self> {
-        Arc::new(ThreadPool {
+        let pool = Arc::new(ThreadPool {
             shared: Default::default(),
             cond_var: Default::default(),
             soft_min_threads,
             max_threads,
-        })
+        });
+        THREAD_POOLS
+            .lock()
+            .expect("Mutex poisoned!")
+            .push(Arc::downgrade(&pool));
+        pool
+    }
+
+    /// Ask every live pool to stop, bounded by `deadline`.
+    pub fn stop_all(deadline: Instant) -> bool {
+        live_thread_pools()
+            .iter()
+            .all(|pool| pool.stop_and_wait(deadline))
+    }
+
+    /// Let every live pool spawn workers again.
+    pub fn restart_all() {
+        for pool in live_thread_pools() {
+            pool.restart();
+        }
+    }
+
+    /// Finish the queued requests and wait for every worker to exit, bounded by `deadline`.
+    ///
+    /// A worker observes the stop only when the queue is empty, so a queued request is run rather
+    /// than discarded and a stopped pool holds no request. Return whether every worker exited
+    /// within the bound.
+    pub fn stop_and_wait(&self, deadline: Instant) -> bool {
+        let mut data = self.shared.lock().expect("Mutex poisoned!");
+        data.terminate = true;
+        self.cond_var.notify_all();
+        loop {
+            if data.total_threads == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _timeout) = self
+                .cond_var
+                .wait_timeout(data, deadline - now)
+                .expect("Mutex poisoned!");
+            data = next;
+        }
+    }
+
+    /// Let a stopped pool spawn workers again.
+    ///
+    /// A request queued after the pool stopped was not serviced by a worker; the restart spawns
+    /// one for it.
+    pub fn restart(self: &Arc<Self>) {
+        let spawn = {
+            let mut data = self.shared.lock().expect("Mutex poisoned!");
+            data.terminate = false;
+            data.total_threads == 0 && !data.request_queue.is_empty()
+        };
+        if spawn {
+            let _ = self.spawn_worker();
+        }
     }
 
     /// Enqueue a new work item onto the thread pool.
@@ -252,7 +386,6 @@ impl ThreadPool {
             } else if data.total_threads < self.max_threads {
                 // No threads are idle waiting but we can or must spawn a new thread to service the
                 // request.
-                data.total_threads += 1;
                 ThreadAction::Spawn
             } else {
                 // There is no need to do anything because we've reached the max number of threads.
@@ -274,16 +407,25 @@ impl ThreadPool {
                 // able to handle the incoming request. This means we can ignore the failure with
                 // some degree of confidence. (This is also not an error we expect to routinely run
                 // into under normal, non-resource-starved circumstances.)
-                if self.spawn_thread() {
+                if self.spawn_worker() {
                     flog!(iothread, "pthread spawned");
-                } else {
-                    // We failed to spawn a thread; decrement the thread count.
-                    self.shared.lock().expect("Mutex poisoned!").total_threads -= 1;
                 }
             }
         }
 
         local_thread_count
+    }
+
+    /// Start one worker, counting it before it runs.
+    fn spawn_worker(self: &Arc<Self>) -> bool {
+        self.shared.lock().expect("Mutex poisoned!").total_threads += 1;
+        if self.spawn_thread() {
+            return true;
+        }
+        let mut data = self.shared.lock().expect("Mutex poisoned!");
+        data.total_threads -= 1;
+        self.cond_var.notify_all();
+        false
     }
 
     /// Attempt to spawn a new worker thread.
@@ -345,6 +487,14 @@ impl ThreadPool {
     fn dequeue_work_or_commit_to_exit(&self) -> Option<WorkItem> {
         let mut data = self.shared.lock().expect("Mutex poisoned!");
 
+        // A stopping pool runs what is queued and then exits; the request is not discarded, so a
+        // stop leaves the pool holding no work.
+        if data.terminate && data.request_queue.is_empty() {
+            data.total_threads -= 1;
+            self.cond_var.notify_all();
+            return None;
+        }
+
         // If the queue is empty, check to see if we should wait. We should wait if our exiting
         // would drop us below our soft thread count minimum.
         if data.request_queue.is_empty()
@@ -369,6 +519,7 @@ impl ThreadPool {
         // decrement the thread count while holding the lock as we have effectively already exited.
         if result.is_none() {
             data.total_threads -= 1;
+            self.cond_var.notify_all();
         }
 
         result

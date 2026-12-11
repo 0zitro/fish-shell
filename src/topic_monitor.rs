@@ -616,6 +616,20 @@ pub fn init() {
         .unwrap();
 }
 
+/// Install a fresh principal monitor.
+///
+/// A fork's child inherits a monitor whose semaphore and wakeup descriptors are shared with the
+/// parent, so either process's post would wake the other's waiter. The child installs its own
+/// before any handler can post. The inherited monitor is leaked for the process's lifetime.
+pub fn replace_principal() {
+    let replacement = Box::into_raw(Box::default());
+    let previous = PRINCIPAL.swap(replacement, Ordering::AcqRel);
+    assert!(
+        !previous.is_null(),
+        "Principal topic monitor not initialized"
+    );
+}
+
 pub fn principal() -> &'static TopicMonitor {
     let principal = PRINCIPAL.load(Ordering::Acquire);
     assert!(

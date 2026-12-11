@@ -193,35 +193,45 @@ pub fn child_setup_process(
 /// FORK_LAPS times, with a very slight delay between each lap. If fork fails even then, the process
 /// will exit with an error message.
 pub fn execute_fork() -> pid_t {
+    match try_execute_fork() {
+        Ok(pid) => pid,
+        Err(err) => {
+            match err {
+                Errno::EAGAIN => {
+                    flog_safe!(
+                        error,
+                        "fork: Out of resources. Check RLIMIT_NPROC and pid_max."
+                    );
+                }
+                Errno::ENOMEM => {
+                    flog_safe!(error, "fork: Out of memory.");
+                }
+                _ => {
+                    flog_safe!(error, "fork: Unknown error number", err as i32);
+                }
+            }
+            exit_without_destructors(1)
+        }
+    }
+}
+
+/// Fork, retrying a resource failure [`FORK_LAPS`] times.
+///
+/// A caller that can decline its operation reports the error instead of ending the process.
+pub fn try_execute_fork() -> Result<pid_t, Errno> {
     let mut i = 0;
-    let err = loop {
+    loop {
         let pid = unsafe { libc::fork() };
         if pid >= 0 {
-            return pid;
+            return Ok(pid);
         }
         let err = Errno::last();
         if err != Errno::EAGAIN || (i == FORK_LAPS - 1) {
-            break err;
+            return Err(err);
         }
         std::thread::sleep(FORK_SLEEP_TIME);
         i += 1;
-    };
-
-    match err {
-        Errno::EAGAIN => {
-            flog_safe!(
-                error,
-                "fork: Out of resources. Check RLIMIT_NPROC and pid_max."
-            );
-        }
-        Errno::ENOMEM => {
-            flog_safe!(error, "fork: Out of memory.");
-        }
-        _ => {
-            flog_safe!(error, "fork: Unknown error number", err as i32);
-        }
     }
-    exit_without_destructors(1)
 }
 
 pub(crate) fn signal_safe_report_exec_error(
