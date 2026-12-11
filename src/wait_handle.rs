@@ -19,6 +19,12 @@ pub struct WaitHandle {
 
     /// The status, if completed; None if not completed.
     status: Cell<Option<i32>>,
+
+    /// Whether processification created this process, which therefore has no job entry.
+    ///
+    /// A wait without operands prunes the handles of jobs it does not observe; a detached process
+    /// has no job, so its handle is the only record by which a later `wait` can join it.
+    detached: bool,
 }
 
 impl WaitHandle {
@@ -35,6 +41,11 @@ impl WaitHandle {
     pub fn status(&self) -> Option<i32> {
         self.status.get()
     }
+
+    /// Return whether processification created the process this handle records.
+    pub fn is_detached(&self) -> bool {
+        self.detached
+    }
 }
 
 impl WaitHandle {
@@ -45,6 +56,18 @@ impl WaitHandle {
             internal_job_id,
             base_name,
             status: Default::default(),
+            detached: false,
+        })
+    }
+
+    /// Construct the handle of a process processification created, which no job entry collects.
+    pub fn new_detached(pid: Pid, base_name: WString) -> WaitHandleRef {
+        Rc::new(WaitHandle {
+            pid,
+            internal_job_id: InternalJobId::default(),
+            base_name,
+            status: Default::default(),
+            detached: true,
         })
     }
 }
@@ -111,6 +134,11 @@ impl WaitHandleStore {
     /// Remove the wait handle for a pid, if present in this store.
     pub fn remove_by_pid(&mut self, pid: Pid) {
         self.cache.pop(&pid);
+    }
+
+    /// Remove every wait handle.
+    pub fn clear(&mut self) {
+        self.cache.clear();
     }
 
     /// Iterate over wait handles.

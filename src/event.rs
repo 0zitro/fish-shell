@@ -616,6 +616,11 @@ pub(crate) fn retire_dropped(dispatch: &EventDispatch) {
     }
 }
 
+/// Drop every blocked event, because the evaluation states that retained them are gone.
+pub(crate) fn clear_blocked_events() {
+    BLOCKED_EVENTS.lock().expect("Mutex poisoned!").clear();
+}
+
 /// Evaluate every event the current task has queued in the task's current native call.
 pub(crate) fn fire_pending_events(parser: &mut Parser) {
     let task = parser.current_task_id();

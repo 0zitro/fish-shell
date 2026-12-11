@@ -392,6 +392,14 @@ impl TtyHandoff {
         }
     }
 
+    /// Become the handoff of a detached process: it owns no terminal and changes no protocols.
+    ///
+    /// The process that owned the terminal is not this one, so this handoff would otherwise hand the
+    /// terminal to the detached process's own group when it completes.
+    pub fn sanitize_for_detached_process(&mut self) {
+        *self = self.copy_for_evaluation();
+    }
+
     /// Mark terminal modes as enabled.
     pub fn enable_tty_protocols(&mut self) {
         if self.tty_protocols_applied {

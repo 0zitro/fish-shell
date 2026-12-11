@@ -425,6 +425,35 @@ impl Task {
         }
     }
 
+    /// Return the task that records a detached process's completion.
+    ///
+    /// The process's evaluations are its roots; when they finish, the process still fires its
+    /// completion events, and their handlers read the store the evaluation wrote.
+    pub fn completion_session(source: &Task) -> Task {
+        Task {
+            store: source.store.shared_view(),
+            descriptors: source.descriptors.copy_for_task(),
+            frames: FrameStack::new(),
+            lifecycle: TaskLifecycle::Running,
+            stage: None,
+            blocks: source.blocks.clone(),
+            assignment_block: None,
+            event_handlers: Vec::new(),
+            operations: Vec::new(),
+            completion_status: source.completion_status,
+            eval_source_exec_count: None,
+            suspension_request: None,
+            delivered_values: None,
+            pending_stage_delivery: None,
+            identity: None,
+            block_io: IoChain::new(),
+            job_group: None,
+            scoped_data: ScopedCell::new(source.scoped_data.get()),
+            current_node: ScopedRefCell::new(None),
+            cursor_eval: None,
+        }
+    }
+
     /// Return a task started from this one: a copy of its store, descriptors and blocks.
     pub fn start_from(&self) -> Task {
         Task {
@@ -899,10 +928,16 @@ impl Scheduler {
     pub fn blocked(&self) -> impl Iterator<Item = (TaskId, &WaitReason)> + '_ {
         self.blocked.iter().map(|(id, reason)| (*id, reason))
     }
+
+    /// Keep only the runnable and blocked tasks the predicate accepts.
+    pub fn retain(&mut self, keep: impl Fn(TaskId) -> bool) {
+        self.runnable.retain(|id| keep(*id));
+        self.blocked.retain(|id, _| keep(*id));
+    }
 }
 
 /// The identity of one task. A slot's generation changes when the slot is reused.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct TaskId {
     index: u32,
     generation: u32,
@@ -973,6 +1008,18 @@ impl TaskTable {
             return None;
         }
         slot.task.as_ref()
+    }
+
+    /// Return the identity of every recorded task.
+    pub fn ids(&self) -> impl Iterator<Item = TaskId> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.task.is_some())
+            .map(|(index, slot)| TaskId {
+                index: u32::try_from(index).expect("a task slot index fits u32"),
+                generation: slot.generation,
+            })
     }
 
     /// Return the task `id` denotes for modification, or `None` when the identity is stale.

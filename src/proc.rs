@@ -33,19 +33,17 @@ use libc::{
     WIFEXITED, WIFSIGNALED, WIFSTOPPED, WNOHANG, WSTOPSIG, WTERMSIG, WUNTRACED,
 };
 use nix::{
-    sys::{
-        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, killpg},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
-    },
+    errno::Errno,
+    sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, killpg},
     unistd::{Pid as NullablePid, getpgrp},
 };
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write as _,
     num::NonZeroU32,
-    os::fd::{OwnedFd, RawFd},
+    os::fd::{AsRawFd as _, OwnedFd, RawFd},
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -403,6 +401,12 @@ pub struct Process {
     /// True if process has stopped.
     pub stopped: RelaxedAtomicBool,
 
+    /// Whether the parent process reaps this child and reports its status to this process.
+    ///
+    /// A detached process continues an evaluation whose in-flight children are the parent's: it
+    /// cannot wait for them, so it observes their statuses on a channel instead.
+    pub forwarded: RelaxedAtomicBool,
+
     /// If set, this process is (or will become) the pgroup leader.
     /// This is only meaningful for external processes.
     pub leads_pgrp: bool,
@@ -571,6 +575,16 @@ impl Process {
         self.stopped.load()
     }
 
+    /// Return whether another process reaps this child and reports its status.
+    pub fn is_forwarded(&self) -> bool {
+        self.forwarded.load()
+    }
+
+    /// Record that another process reaps this child and reports its status.
+    pub fn mark_forwarded(&self) {
+        self.forwarded.store(true);
+    }
+
     pub fn is_completed(&self) -> bool {
         self.completed.load()
     }
@@ -627,6 +641,12 @@ pub struct JobFlags {
 
     // Indicates that we are the "group root." Any other jobs using this tree are nested.
     pub is_group_root: bool,
+
+    /// Whether the entry was carried across a detach.
+    ///
+    /// Such an entry evaluates the continuation's frames, but it has no job spec and is not listed:
+    /// the process that could name it is the shell it left.
+    pub carried: bool,
 }
 
 /// The non user-visible, never-recycled job ID.
@@ -1104,6 +1124,8 @@ impl Job {
         !(
             // Can't reap twice.
             p.is_completed() ||
+            // A process another process reaps reports its status itself.
+            p.is_forwarded() ||
             // Can't reap the group leader in an under-construction job.
             (!self.is_constructed() && self.pgid() == p.pid())
         )
@@ -1238,6 +1260,7 @@ impl Job {
         !self.is_completed()
             && self.is_constructed()
             && !self.flags().disown_requested
+            && !self.flags().carried
             && (!self.is_foreground() || self.is_stopped())
     }
     pub fn skip_notification(&self) -> bool {
@@ -1389,12 +1412,30 @@ pub fn set_interactive_session(flag: bool) {
 }
 static IS_INTERACTIVE_SESSION: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
+/// Whether this process continues an evaluation by processification.
+///
+/// A detached process is not a shell: the evaluation it runs is the whole process, so an operation
+/// that a shell performs in-process because it has no process to perform it waits for the kernel
+/// instead. The task terminal read is the case that observes it, because this process group is a
+/// background process group and the kernel stops it with SIGTTIN.
+pub fn is_detached_process() -> bool {
+    IS_DETACHED_PROCESS.load()
+}
+pub(crate) fn mark_detached_process() {
+    IS_DETACHED_PROCESS.store(true);
+}
+static IS_DETACHED_PROCESS: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
+
 /// Whether we are a login shell.
 pub fn get_login() -> bool {
     IS_LOGIN.load()
 }
 pub fn mark_login() {
     IS_LOGIN.store(true);
+}
+/// Record that this process is not a login shell.
+pub fn unmark_login() {
+    IS_LOGIN.store(false);
 }
 static IS_LOGIN: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
@@ -1615,36 +1656,263 @@ pub fn hup_jobs(jobs: &[Rc<Job>]) {
     }
 }
 
-/// Add a job to the list of PIDs/PGIDs we wait on even though they are not associated with any
-/// jobs. Used to avoid zombie processes after disown.
-pub fn add_disowned_job(j: &Job) {
-    let mut disowned_pids = DISOWNED_PIDS.lock().unwrap();
-    for process in j.external_procs() {
-        disowned_pids.push(process.pid().unwrap());
+/// Where the status of a process the shell has no job entry for goes.
+///
+/// A disowned job's processes leave the job table, and processification creates a process the shell
+/// never lists; the registration says what the reaper does with the status it collects.
+pub(crate) enum DisownedOutcome {
+    /// The detached process that continues the evaluation receives the status.
+    Forward(Rc<ForwardSink>),
+    /// The wait handle is completed, so a wait naming the pid observes the status.
+    Join(WaitHandleRef),
+    /// The status is collected and discarded.
+    Discard,
+}
+
+/// The channel that reports a detached process's carried processes' statuses to it.
+///
+/// A record is one process identifier and one wait status, written as one atomic pipe write. The
+/// write end closes when the last registered process has been reported, so the detached process
+/// observes end of file exactly when no status remains to arrive.
+pub(crate) struct ForwardSink {
+    /// The write end, while a process remains to report.
+    write: RefCell<Option<OwnedFd>>,
+    /// The number of processes whose status is still to be written.
+    remaining: Cell<usize>,
+}
+
+impl ForwardSink {
+    /// Return a sink for `count` processes, writing on `write`.
+    pub(crate) fn new(write: OwnedFd, count: usize) -> Rc<ForwardSink> {
+        let sink = Rc::new(ForwardSink {
+            write: RefCell::new(Some(write)),
+            remaining: Cell::new(count),
+        });
+        sink.close_if_complete();
+        sink
+    }
+
+    /// Report the wait status of the process `pid`.
+    fn report(&self, pid: Pid, status: libc::c_int) {
+        let mut record = [0_u8; 2 * size_of::<libc::c_int>()];
+        record[..4].copy_from_slice(&pid.get().to_ne_bytes());
+        record[4..].copy_from_slice(&status.to_ne_bytes());
+        let failed = match self.write.borrow().as_ref() {
+            Some(write) => nix::unistd::write(write, &record).is_err(),
+            None => false,
+        };
+        if failed {
+            // The detached process is gone; nothing remains to report to it.
+            self.write.borrow_mut().take();
+        }
+        self.finish_one();
+    }
+
+    /// Record that one registered process will not be reported.
+    fn abandon(&self) {
+        self.finish_one();
+    }
+
+    fn finish_one(&self) {
+        self.remaining.set(self.remaining.get().saturating_sub(1));
+        self.close_if_complete();
+    }
+
+    /// Close the write end once every registered process has been reported.
+    fn close_if_complete(&self) {
+        if self.remaining.get() == 0 {
+            self.write.borrow_mut().take();
+        }
     }
 }
 
-// Reap any pids in our disowned list that have exited. This is used to avoid zombies.
-fn reap_disowned_pids() {
-    let mut disowned_pids = DISOWNED_PIDS.lock().unwrap();
-    // Remove the pid/pgid if it has exited or an error occurs (presumably ECHILD because the child does not exist).
-    disowned_pids.retain(
-        |pid| match waitpid(pid.as_nullable_pid(), Some(WaitPidFlag::WNOHANG)) {
-            Ok(wait_status) => match wait_status {
-                WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _) => {
-                    flogf!(proc_reap_external, "Reaped disowned PID or PGID %d", pid);
-                    false
-                }
-                _ => true,
-            },
-            Err(_) => false,
-        },
-    );
+/// The channel a detached process receives its carried processes' statuses on.
+pub(crate) struct StatusForwarding {
+    /// The read end of the channel.
+    read: OwnedFd,
+    /// The processes whose status has not arrived.
+    outstanding: BTreeSet<Pid>,
 }
 
-/// A list of pids that have been disowned. They are kept around until either they exit or
-/// we exit. Poll these from time-to-time to prevent zombie processes from happening (#5342).
-static DISOWNED_PIDS: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+impl StatusForwarding {
+    /// Return the forwarding state for the process `read` reports, owing `outstanding` statuses.
+    pub(crate) fn new(read: OwnedFd, outstanding: BTreeSet<Pid>) -> StatusForwarding {
+        StatusForwarding { read, outstanding }
+    }
+
+    /// Return the descriptor that becomes readable when a status arrives.
+    pub(crate) fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+}
+
+/// Record `outcome` as what the shell does with the status of the process `pid`.
+pub(crate) fn register_disowned_process(parser: &mut Parser, pid: Pid, outcome: DisownedOutcome) {
+    parser.disowned_processes().insert(pid, outcome);
+}
+
+/// Record every process of `job` as one the shell reaps without a job entry, discarding its status.
+pub(crate) fn register_disowned_processes(parser: &mut Parser, job: &Job) {
+    for process in job.external_procs() {
+        if let Some(pid) = process.pid() {
+            register_disowned_process(parser, pid, DisownedOutcome::Discard);
+        }
+    }
+}
+
+/// Reap the processes that have no job entry, and dispatch each status to its outcome.
+///
+/// This is the shell's only collector of such a process: the entry that named it is gone, so a
+/// status that is not dispatched here is a zombie.
+fn reap_disowned_processes(parser: &mut Parser) {
+    let pids: Vec<Pid> = parser.disowned_processes().keys().copied().collect();
+    for pid in pids {
+        let mut raw: libc::c_int = 0;
+        // SAFETY: `waitpid` reads its two scalar arguments and writes the status it is given.
+        let reaped = unsafe { libc::waitpid(pid.as_pid_t(), &mut raw, WNOHANG) };
+        if reaped == 0 {
+            // The process is still running.
+            continue;
+        }
+        if reaped < 0 {
+            let err = Errno::last();
+            if err == Errno::EINTR {
+                continue;
+            }
+            // The process is no longer this shell's child, so it has no status to report.
+            if let Some(DisownedOutcome::Forward(sink)) = parser.disowned_processes().remove(&pid) {
+                sink.abandon();
+            }
+            continue;
+        }
+        let Some(outcome) = parser.disowned_processes().remove(&pid) else {
+            continue;
+        };
+        flogf!(proc_reap_external, "Reaped disowned PID %d", pid);
+        match outcome {
+            DisownedOutcome::Discard => {}
+            DisownedOutcome::Join(handle) => {
+                if !handle.is_completed() {
+                    handle.set_status_and_complete(ProcStatus::from_waitpid(raw).status_value());
+                }
+            }
+            DisownedOutcome::Forward(sink) => sink.report(pid, raw),
+        }
+    }
+}
+
+/// Apply the status the parent forwarded for the process `pid`.
+fn apply_forwarded_status(parser: &mut Parser, pid: Pid, raw_status: libc::c_int) {
+    let status = ProcStatus::from_waitpid(raw_status);
+    let Some(job) = parser
+        .jobs()
+        .iter()
+        .find(|job| {
+            job.external_procs()
+                .any(|process| process.pid() == Some(pid))
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let Some(process) = job
+        .processes()
+        .iter()
+        .find(|process| process.pid() == Some(pid))
+    else {
+        return;
+    };
+    process.status.set(status);
+    process.stopped.store(false);
+    process.completed.store(true);
+    topic_monitor::principal().post(Topic::SigChld);
+}
+
+/// Abandon the process `pid`, whose status the parent did not report before the channel closed.
+///
+/// It cannot arrive any more, so the job that carries it leaves the table and the evaluation that
+/// waits for it finishes through the missing-entry path, keeping the status it already had.
+fn abandon_forwarded_process(parser: &mut Parser, pid: Pid) {
+    let Some(job) = parser
+        .jobs()
+        .iter()
+        .find(|job| {
+            job.external_procs()
+                .any(|process| process.pid() == Some(pid))
+        })
+        .cloned()
+    else {
+        return;
+    };
+    crate::parse_execution::remove_job(parser, &job);
+}
+
+/// Read every status the detached process's parent has forwarded, and apply it.
+///
+/// Return whether a status arrived. End of file is the parent's last word: a process whose status
+/// has not arrived by then has none to report.
+pub(crate) fn drain_forwarded_statuses(parser: &mut Parser) -> bool {
+    if parser.status_forwarding().is_none() {
+        return false;
+    }
+    let mut records: Vec<(Pid, libc::c_int)> = Vec::new();
+    let mut at_end = false;
+    {
+        let forwarding = parser
+            .status_forwarding()
+            .as_ref()
+            .expect("the channel is open");
+        loop {
+            let mut record = [0_u8; 2 * size_of::<libc::c_int>()];
+            match nix::unistd::read(&forwarding.read, &mut record) {
+                Ok(0) => {
+                    at_end = true;
+                    break;
+                }
+                Ok(n) if n == record.len() => {
+                    let pid = i32::from_ne_bytes(record[..4].try_into().unwrap());
+                    let status = i32::from_ne_bytes(record[4..].try_into().unwrap());
+                    records.push((Pid::new(pid), status));
+                }
+                // A record is one atomic write, so a short read is the channel's end.
+                Ok(_) => {
+                    at_end = true;
+                    break;
+                }
+                Err(Errno::EINTR) => continue,
+                Err(err) if [Errno::EAGAIN, Errno::EWOULDBLOCK].contains(&err) => break,
+                Err(_) => {
+                    at_end = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let reported: BTreeSet<Pid> = records.iter().map(|(pid, _)| *pid).collect();
+    if at_end {
+        let outstanding = parser
+            .status_forwarding()
+            .take()
+            .map_or_else(BTreeSet::new, |forwarding| forwarding.outstanding);
+        for pid in outstanding {
+            if !reported.contains(&pid) {
+                abandon_forwarded_process(parser, pid);
+            }
+        }
+    } else if let Some(forwarding) = parser.status_forwarding() {
+        forwarding.outstanding.retain(|pid| !reported.contains(pid));
+        if forwarding.outstanding.is_empty() {
+            parser.status_forwarding().take();
+        }
+    }
+
+    let applied = !records.is_empty();
+    for (pid, status) in records {
+        apply_forwarded_status(parser, pid, status);
+    }
+    applied
+}
 
 /// See if any reapable processes have exited, and mark them accordingly.
 /// \param block_ok if no reapable processes have exited, block until one is (or until we receive a
@@ -1654,6 +1922,9 @@ pub(crate) fn process_mark_finished_children(
     block_ok: bool,
     block_io: Option<&IoChain>,
 ) {
+    // A detached process's carried children are another process's; their statuses arrive on the
+    // channel before the wait decision, so a status already reported is acted on.
+    drain_forwarded_statuses(parser);
     // Get the exit and signal generations of all reapable processes.
     // The exit generation tells us if we have an exit; the signal generation allows for detecting
     // SIGHUP and SIGINT.
@@ -1680,9 +1951,22 @@ pub(crate) fn process_mark_finished_children(
     }
 
     // Now check for changes, optionally waiting.
-    if !topic_monitor::principal().check(&mut reapgens, block_ok) {
-        // Nothing changed.
-        return;
+    if !topic_monitor::principal().check(&mut reapgens, /*wait=*/ false) {
+        if !block_ok {
+            return;
+        }
+        // Wait for a topic change, or for a status the detached process's parent forwards: the
+        // channel is a readiness source beside the topic monitor, and the drain above is what acts
+        // on a status that has already arrived.
+        loop {
+            parser.wait_for_status_sources();
+            if topic_monitor::principal().check(&mut reapgens, /*wait=*/ false) {
+                break;
+            }
+            if drain_forwarded_statuses(parser) {
+                break;
+            }
+        }
     }
 
     // We got some changes. Since we last checked we received SIGCHLD, and or HUP/INT.
@@ -1805,8 +2089,8 @@ pub(crate) fn process_mark_finished_children(
         }
     }
 
-    // Remove any zombies.
-    reap_disowned_pids();
+    // Collect the processes that have no job entry any more.
+    reap_disowned_processes(parser);
 }
 
 fn bufferfill_read_finished_process_output(block_io: &IoChain) {

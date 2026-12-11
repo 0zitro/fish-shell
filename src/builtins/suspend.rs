@@ -376,7 +376,7 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
         return Ok(SUCCESS);
     }
 
-    if !parser.current_task_is_session() {
+    if !parser.current_task_is_evaluation_root() {
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
                 "DBG suspend task: native_held={} status={}",

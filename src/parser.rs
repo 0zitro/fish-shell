@@ -404,6 +404,22 @@ pub struct Parser {
     /// and have been reaped, but may still be wait'ed on.
     wait_handles: WaitHandleStore,
 
+    /// The processes the shell reaps without a job entry, with what happens to each status.
+    ///
+    /// A disowned job's processes and the process a detachment creates leave the job table; this is
+    /// the shell's only record of them, so a status that is not dispatched here is a zombie.
+    disowned_processes: BTreeMap<Pid, crate::proc::DisownedOutcome>,
+
+    /// The channel a detached process receives its carried processes' statuses on.
+    status_forwarding: Option<crate::proc::StatusForwarding>,
+
+    /// The tasks this process's evaluator drives directly.
+    ///
+    /// The shell drives its session task; a detached process drives the evaluation it carried across
+    /// the detach, which the scheduler must not step: those tasks are the process's own evaluations,
+    /// so their `suspend` and `exec` have the process-level meaning.
+    evaluation_roots: BTreeSet<TaskId>,
+
     /// The completed background jobs whose stages are all tasks, in completion order.
     task_job_completions: Vec<TaskJobCompletion>,
 
@@ -515,6 +531,9 @@ impl Parser {
             current_filename: ScopedRefCell::new(None),
             job_list: Default::default(),
             wait_handles: Default::default(),
+            disowned_processes: Default::default(),
+            status_forwarding: None,
+            evaluation_roots: BTreeSet::from([session_task]),
             task_job_completions: Vec::new(),
             collected_job_statuses: BTreeSet::new(),
             suspensions: Default::default(),
@@ -1630,19 +1649,47 @@ impl Parser {
         }
     }
 
-    /// Remove the evaluation state of every suspended task of `job`.
-    pub(crate) fn discard_job_tasks(&mut self, job: &Job) {
-        for task_id in self.job_task_ids(job) {
-            if !self.task_is_suspended(task_id) {
+    /// Discard the evaluation state of the tasks `tasks`, leaving the processes they started.
+    pub(crate) fn discard_evaluation_closure(&mut self, tasks: &BTreeSet<TaskId>) {
+        for &task_id in tasks {
+            if self.task(task_id).is_some() {
+                self.discard_task_evaluation(task_id, None, false);
+            }
+        }
+    }
+
+    /// Drop every task whose identity `keep` does not accept.
+    pub(crate) fn retain_tasks(&mut self, keep: &BTreeSet<TaskId>) -> Vec<TaskId> {
+        let ids: Vec<TaskId> = self.tasks.ids().collect();
+        let mut dropped = Vec::new();
+        for id in ids {
+            if keep.contains(&id) {
                 continue;
             }
-            self.discard_task_evaluation(task_id, None, false);
-            if let Some(process) = job
-                .processes()
-                .iter()
-                .find(|process| process.task_id.get() == Some(&task_id))
-            {
-                process.mark_aborted_before_launch();
+            let _ = self.remove_task(id);
+            dropped.push(id);
+        }
+        dropped
+    }
+
+    /// Clear the records that name another process's workloads, keeping the evaluation's own state.
+    ///
+    /// A detached process starts with empty job-control namespaces: the shell's wait handles,
+    /// suspensions, task identities, completion records and disowned processes are not observable in
+    /// it, and its own are not observable in the shell.
+    pub(crate) fn reset_process_namespaces(&mut self) {
+        self.wait_handles.clear();
+        self.task_job_completions.clear();
+        self.collected_job_statuses.clear();
+        self.suspensions.clear();
+        self.suspensions_of_job.clear();
+        self.stage_handoffs.clear();
+        self.disowned_processes.clear();
+        event::clear_blocked_events();
+        let ids: Vec<TaskId> = self.tasks.ids().collect();
+        for id in ids {
+            if let Some(task) = self.task_mut(id) {
+                let _ = task.take_identity();
             }
         }
     }
@@ -2026,6 +2073,53 @@ impl Parser {
         self.current_task == self.session_task
     }
 
+    /// Return whether the current task is one of the process's own evaluations.
+    pub(crate) fn current_task_is_evaluation_root(&self) -> bool {
+        self.evaluation_roots.contains(&self.current_task)
+    }
+
+    /// Return whether the task `id` is one of the process's own evaluations.
+    pub(crate) fn is_evaluation_root(&self, id: TaskId) -> bool {
+        self.evaluation_roots.contains(&id)
+    }
+
+    /// Return the tasks the process's evaluator drives directly.
+    pub(crate) fn evaluation_roots(&self) -> impl Iterator<Item = TaskId> + '_ {
+        self.evaluation_roots.iter().copied()
+    }
+
+    /// Make `roots` the evaluations this process drives directly, with `session` as the session task.
+    ///
+    /// The session task records the process's completion after the roots finish, so the parser always
+    /// has a task to attribute the completion events to. Every root is the process's own evaluation,
+    /// so its `suspend` and `exec` have the process-level meaning. A root resumes from its retained
+    /// frames, and one whose wait is not satisfied blocks again.
+    pub(crate) fn install_evaluation_roots(&mut self, session: TaskId, roots: BTreeSet<TaskId>) {
+        assert!(self.task(session).is_some(), "the session task is recorded");
+        self.session_task = session;
+        self.current_task = session;
+        self.evaluation_roots = roots;
+        let roots = self.evaluation_roots.clone();
+        self.scheduler.retain(|id| roots.contains(&id));
+        self.native_frame_holders.clear();
+        self.pending_eval = None;
+        self.pending_stage_job = None;
+        self.pending_stage_assignments.clear();
+        let libdata = self.libdata_mut();
+        libdata.returning = false;
+        libdata.loop_status = LoopStatus::Normals;
+        libdata.exit_current_script = false;
+        libdata.within_fish_init = false;
+        let mut scope = self.scope();
+        scope.is_cleaning_procs = false;
+        self.set_scope(scope);
+        for id in roots {
+            if let Some(task) = self.task_mut(id) {
+                let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
+            }
+        }
+    }
+
     /// Return the job whose stage the current task evaluates.
     pub(crate) fn current_stage_job(&self) -> Option<InternalJobId> {
         self.current_task()
@@ -2153,7 +2247,11 @@ impl Parser {
             if !self.wait_reason_ready(&reason) {
                 continue;
             }
-            if id == self.session_task {
+            if self.is_evaluation_root(id) {
+                // The evaluator drives a root directly, so its lifecycle is what the driver reads.
+                if let Some(task) = self.task_mut(id) {
+                    let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
+                }
                 self.scheduler.forget(id);
                 continue;
             }
@@ -2186,7 +2284,7 @@ impl Parser {
         loop {
             let mut runnable = Vec::new();
             while let Some(task_id) = self.take_runnable_task() {
-                if task_id == self.session_task {
+                if self.is_evaluation_root(task_id) {
                     continue;
                 }
                 runnable.push(task_id);
@@ -2239,7 +2337,7 @@ impl Parser {
     }
 
     /// Wait for an event that satisfies a blocked task's wait.
-    fn wait_for_events(&mut self, extra_fd: Option<RawFd>) -> bool {
+    pub(crate) fn wait_for_events(&mut self, extra_fd: Option<RawFd>) -> bool {
         if self.scheduler.blocked().next().is_none() {
             return false;
         }
@@ -2261,6 +2359,9 @@ impl Parser {
         let topic = topic_monitor::principal();
         let mut fds = FdReadySet::new();
         fds.add(topic.wakeup_fd(), Readiness::Readable);
+        if let Some(fd) = self.forwarding_fd() {
+            fds.add(fd, Readiness::Readable);
+        }
         if let Some(fd) = extra_fd {
             fds.add(fd, Readiness::Readable);
         }
@@ -2331,6 +2432,11 @@ impl Parser {
         self.tasks.insert(task)
     }
 
+    /// Record `task` and return its identity.
+    pub(crate) fn insert_task(&mut self, task: Task) -> TaskId {
+        self.tasks.insert(task)
+    }
+
     /// Get a copy of the scoped data.
     #[inline(always)]
     pub fn scope(&self) -> ScopedData {
@@ -2360,6 +2466,40 @@ impl Parser {
     }
     pub fn mut_wait_handles(&mut self) -> &mut WaitHandleStore {
         &mut self.wait_handles
+    }
+
+    /// Return the processes the shell reaps without a job entry.
+    pub(crate) fn disowned_processes(
+        &mut self,
+    ) -> &mut BTreeMap<Pid, crate::proc::DisownedOutcome> {
+        &mut self.disowned_processes
+    }
+
+    /// Return the channel a detached process receives its carried statuses on.
+    pub(crate) fn status_forwarding(&mut self) -> &mut Option<crate::proc::StatusForwarding> {
+        &mut self.status_forwarding
+    }
+
+    /// Return the descriptor that becomes readable when a forwarded status arrives.
+    pub(crate) fn forwarding_fd(&self) -> Option<RawFd> {
+        self.status_forwarding
+            .as_ref()
+            .map(crate::proc::StatusForwarding::read_fd)
+    }
+
+    /// Wait for a topic change or for a status the detached process's parent forwards.
+    ///
+    /// This is the topic monitor's rule for a wait beside another readiness source: a notification
+    /// already reported is acted on before the wait decision.
+    pub(crate) fn wait_for_status_sources(&mut self) {
+        let topic = topic_monitor::principal();
+        let mut fds = FdReadySet::new();
+        fds.add(topic.wakeup_fd(), Readiness::Readable);
+        if let Some(fd) = self.forwarding_fd() {
+            fds.add(fd, Readiness::Readable);
+        }
+        fds.check(Timeout::Forever);
+        topic.consume_wakeup();
     }
 
     /// Return the recorded status of the child process `pid`.

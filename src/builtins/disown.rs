@@ -4,14 +4,18 @@ use super::prelude::*;
 use crate::builtins::Error;
 use crate::builtins::HelpOnlyCmdOpts;
 use crate::io::IoStreams;
-use crate::proc::{Job, SuspensionHandle, SuspensionResolution, add_disowned_job};
+use crate::proc::{Job, SuspensionHandle, SuspensionResolution};
 use crate::{err_fmt, err_str};
-use fish_widestring::wstr;
 use nix::sys::signal::{Signal, killpg};
 use std::rc::Rc;
 
-/// Helper for builtin_disown.
-fn disown_job(cmd: &wstr, streams: &mut IoStreams, parser: &mut Parser, j: &Job) {
+/// Give up `job`: the entry leaves the table and whatever it retains continues detached.
+///
+/// A stopped target is signalled to continue first, so every process the continuation inherits is
+/// running and only exit statuses need reporting. A job that retains a task continuation becomes a
+/// process of its own; a runnable or blocked one continues in this shell after its entry leaves the
+/// table. Nothing is terminated.
+fn disown_job(cmd: &wstr, streams: &mut IoStreams, parser: &mut Parser, j: &Rc<Job>) {
     // Nothing to do if already disowned.
     if j.flags().disown_requested {
         return;
@@ -32,11 +36,18 @@ fn disown_job(cmd: &wstr, streams: &mut IoStreams, parser: &mut Parser, j: &Job)
         .finish(streams);
     }
 
-    // We cannot directly remove the job from the jobs() list as `disown` might be called
-    // within the context of a subjob which will cause the parent job to crash in exec_job().
-    // Instead, we set a flag and the parser removes the job from the jobs list later.
+    // We cannot remove the job from the jobs() list here: `disown` might be called within the
+    // context of a subjob, which would then see its own job disappear. Instead we set a flag and the
+    // parser removes the job from the jobs list later. The detachment itself takes the evaluation
+    // closure out of this shell.
+    let detachment = crate::detach::detach(parser, j);
     j.flags_mut().disown_requested = true;
-    add_disowned_job(j);
+
+    // The created process is the shell's record of the detached evaluation, and the shell's channel
+    // for the last process it started hands it over.
+    if let crate::detach::Detachment::Process(pid) = detachment {
+        parser.vars().set_last_pid(pid.to_wstring());
+    }
 
     // Disowning the entry discards the suspensions that name it; their handles then denote no
     // suspension.
@@ -68,7 +79,6 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
         }
 
         if let Some(job) = job {
-            parser.discard_job_tasks(&job);
             disown_job(cmd, streams, parser, &job);
             retval = Ok(SUCCESS);
         } else {
@@ -133,7 +143,6 @@ pub fn disown(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
 
         // Disown all target jobs, then discard the suspensions whose handle names no entry.
         for j in jobs {
-            parser.discard_job_tasks(&j);
             disown_job(cmd, streams, parser, &j);
         }
         for handle in handles {

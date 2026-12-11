@@ -74,9 +74,9 @@ pub fn r#return(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]
     let retval = BuiltinResult::from_dynamic(retval);
 
     // If we're not in a function, exit the current script (but not an interactive shell) when the
-    // session task evaluates the return; any other task finishes at the return instead.
+    // process's own evaluation evaluates the return; any other task finishes at the return instead.
     if !has_function_block {
-        if parser.current_task_is_session() {
+        if parser.current_task_is_evaluation_root() {
             if !parser.scope().is_interactive {
                 parser.libdata_mut().exit_current_script = true;
             }
