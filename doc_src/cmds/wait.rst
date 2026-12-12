@@ -19,6 +19,7 @@ Description
 ``wait`` waits for child jobs to complete.
 
 If a *PID* is specified, the command waits for the job that the process with that process ID belongs to.
+A process ID that belongs to no job but names the process :doc:`disown <disown>` created for a detached task is waited for directly, and that process's exit status is returned.
 
 If a *PROCESS_NAME* is specified, the command waits for the jobs that the matched processes belong to.
 

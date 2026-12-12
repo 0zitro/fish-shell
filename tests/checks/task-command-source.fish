@@ -40,13 +40,19 @@ wait $handle
 echo point_status=$status
 string match -q '*suspended*' -- (builtin jobs)
 echo source_suspended=$status
-disown $handle
-echo disown_status=$status
+disown $handle 2>/dev/null
+set -l disown_status $status
+set -l detached_pid $last_pid
+wait $detached_pid
+set -l detached_status $status
+echo disown_status=$disown_status
+echo detached_status=$detached_status
 # CHECK: outer_count=1
 # CHECK: shell_continues
 # CHECK: point_status=0
 # CHECK: source_suspended=0
 # CHECK: disown_status=0
+# CHECK: detached_status=0
 
 # A resumed source state writes through the resuming command's descriptors: the words reach the
 # suspended command's capture, and the statements after it write to the resumer's streams.

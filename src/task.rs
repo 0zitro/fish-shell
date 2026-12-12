@@ -1415,4 +1415,57 @@ mod tests {
             assert_eq!(task.lifecycle(), TaskLifecycle::Finished);
         }
     }
+
+    #[test]
+    #[serial]
+    fn test_completion_session_shares_the_evaluations_store() {
+        test_init();
+        let mut parser = TestParser::new();
+        let source_id = parser.create_task();
+        let session = {
+            let source = parser.task(source_id).expect("the started task");
+            Task::completion_session(source)
+        };
+        assert_eq!(session.lifecycle(), TaskLifecycle::Running);
+        assert!(session.frames().is_empty());
+
+        // The completion events read the store the evaluation wrote: a write through either view is
+        // visible in the other.
+        session.store().variables().set_one(
+            L!("completion_probe"),
+            EnvSetMode::default(),
+            L!("session").to_owned(),
+        );
+        assert_eq!(
+            parser
+                .task(source_id)
+                .expect("the source task")
+                .store()
+                .variables()
+                .get(L!("completion_probe"))
+                .expect("the session's write is shared")
+                .as_string(),
+            L!("session")
+        );
+
+        parser
+            .task(source_id)
+            .expect("the source task")
+            .store()
+            .variables()
+            .set_one(
+                L!("completion_probe"),
+                EnvSetMode::default(),
+                L!("source").to_owned(),
+            );
+        assert_eq!(
+            session
+                .store()
+                .variables()
+                .get(L!("completion_probe"))
+                .expect("the source's write is shared")
+                .as_string(),
+            L!("source")
+        );
+    }
 }

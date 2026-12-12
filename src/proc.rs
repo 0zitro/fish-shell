@@ -1412,20 +1412,6 @@ pub fn set_interactive_session(flag: bool) {
 }
 static IS_INTERACTIVE_SESSION: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
 
-/// Whether this process continues an evaluation by processification.
-///
-/// A detached process is not a shell: the evaluation it runs is the whole process, so an operation
-/// that a shell performs in-process because it has no process to perform it waits for the kernel
-/// instead. The task terminal read is the case that observes it, because this process group is a
-/// background process group and the kernel stops it with SIGTTIN.
-pub fn is_detached_process() -> bool {
-    IS_DETACHED_PROCESS.load()
-}
-pub(crate) fn mark_detached_process() {
-    IS_DETACHED_PROCESS.store(true);
-}
-static IS_DETACHED_PROCESS: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
-
 /// Whether we are a login shell.
 pub fn get_login() -> bool {
     IS_LOGIN.load()
@@ -1760,6 +1746,15 @@ pub(crate) fn register_disowned_processes(parser: &mut Parser, job: &Job) {
     }
 }
 
+/// Return whether a job entry still names the process `pid`.
+fn job_entry_names_process(parser: &Parser, pid: Pid) -> bool {
+    parser.jobs().iter().any(|job| {
+        job.processes()
+            .iter()
+            .any(|process| process.pid() == Some(pid) && !process.is_completed())
+    })
+}
+
 /// Reap the processes that have no job entry, and dispatch each status to its outcome.
 ///
 /// This is the shell's only collector of such a process: the entry that named it is gone, so a
@@ -1767,6 +1762,19 @@ pub(crate) fn register_disowned_processes(parser: &mut Parser, job: &Job) {
 fn reap_disowned_processes(parser: &mut Parser) {
     let pids: Vec<Pid> = parser.disowned_processes().keys().copied().collect();
     for pid in pids {
+        if job_entry_names_process(parser, pid) {
+            // A process a live entry still names is that entry's to collect: taking the status here
+            // would leave the entry's own `waitpid` with none to read. Only a disowned process that
+            // its entry still names reaches this: a forwarded or joined one names no entry.
+            debug_assert!(
+                matches!(
+                    parser.disowned_processes().get(&pid),
+                    Some(DisownedOutcome::Discard)
+                ),
+                "a forwarded or joined process names no job entry"
+            );
+            continue;
+        }
         let mut raw: libc::c_int = 0;
         // SAFETY: `waitpid` reads its two scalar arguments and writes the status it is given.
         let reaped = unsafe { libc::waitpid(pid.as_pid_t(), &mut raw, WNOHANG) };
@@ -1925,6 +1933,11 @@ pub(crate) fn process_mark_finished_children(
     // A detached process's carried children are another process's; their statuses arrive on the
     // channel before the wait decision, so a status already reported is acted on.
     drain_forwarded_statuses(parser);
+    // The processes that have no job entry are reaped on every pass, not only when a job's own
+    // status changed: the shell's `wait` for the process a detachment created blocks on that
+    // handle, and a process nothing else observes would otherwise wait for a job-status change that
+    // never comes.
+    reap_disowned_processes(parser);
     // Get the exit and signal generations of all reapable processes.
     // The exit generation tells us if we have an exit; the signal generation allows for detecting
     // SIGHUP and SIGINT.
@@ -2088,9 +2101,6 @@ pub(crate) fn process_mark_finished_children(
             );
         }
     }
-
-    // Collect the processes that have no job entry any more.
-    reap_disowned_processes(parser);
 }
 
 fn bufferfill_read_finished_process_output(block_io: &IoChain) {
@@ -2449,11 +2459,19 @@ const CRASHSIGNALS: [libc::c_int; 6] = [SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV
 #[cfg(test)]
 mod tests {
     use super::{
-        InternalJobId, SuspensionAvailability, SuspensionDirection, SuspensionForm,
-        SuspensionHandle, SuspensionRecord,
+        ForwardSink, InternalJobId, Job, JobProperties, Pid, Process, ProcessType,
+        StatusForwarding, SuspensionAvailability, SuspensionDirection, SuspensionForm,
+        SuspensionHandle, SuspensionRecord, drain_forwarded_statuses,
     };
+    use crate::env::EnvStack;
+    use crate::fds::{make_autoclose_pipes, make_fd_nonblocking};
+    use crate::parser::{CancelBehavior, Parser};
     use crate::task::TaskId;
+    use crate::tests::prelude::*;
     use fish_widestring::{L, ToWString as _};
+    use std::collections::BTreeSet;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::rc::Rc;
     use std::sync::Arc;
 
     #[test]
@@ -2612,5 +2630,133 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Return the wait(2) status of a process that exited with `code`.
+    ///
+    /// This is re-derived from the ABI in the test: the exit code occupies the byte that
+    /// `WEXITSTATUS` reads, so the status is encoded one way on platforms where the code is the high
+    /// byte and the other where it is the low one.
+    fn raw_exit_status(code: libc::c_int) -> libc::c_int {
+        if libc::WEXITSTATUS(0x007f) == 0x007f {
+            code
+        } else {
+            code << 8
+        }
+    }
+
+    /// Write the forwarding record for the process `pid`.
+    fn write_forwarded_record(write: &OwnedFd, pid: Pid, raw_status: libc::c_int) {
+        let mut record = [0_u8; 8];
+        record[..4].copy_from_slice(&pid.get().to_ne_bytes());
+        record[4..].copy_from_slice(&raw_status.to_ne_bytes());
+        nix::unistd::write(write, &record).expect("the record is written");
+    }
+
+    /// Return a job whose only stage is the external process `pid`.
+    fn external_job(pid: Pid) -> Rc<Job> {
+        let mut process = Process::new();
+        process.typ = ProcessType::External;
+        process.set_argv(vec![L!("probe").to_owned()]);
+        process.set_pid(pid);
+        process.is_first_in_job = true;
+        process.is_last_in_job = true;
+        let mut job = Job::new(JobProperties::default(), L!("probe").to_owned());
+        job.processes = vec![process].into_boxed_slice();
+        job.mark_constructed();
+        Rc::new(job)
+    }
+
+    /// Read one forwarding record, returning its length.
+    fn read_record(read: &OwnedFd, record: &mut [u8; 8]) -> usize {
+        nix::unistd::read(read, record).expect("a record read")
+    }
+
+    #[test]
+    fn test_forward_sink_writes_one_record_per_process_and_closes() {
+        let pipes = make_autoclose_pipes().expect("a pipe");
+        let sink = ForwardSink::new(pipes.write, 2);
+        let code = 3;
+        sink.report(Pid::new(11), raw_exit_status(code));
+        sink.report(Pid::new(12), raw_exit_status(code + 1));
+
+        let mut record = [0_u8; 8];
+        assert_eq!(read_record(&pipes.read, &mut record), 8);
+        assert_eq!(i32::from_ne_bytes(record[..4].try_into().unwrap()), 11);
+        assert_eq!(
+            i32::from_ne_bytes(record[4..].try_into().unwrap()),
+            raw_exit_status(code)
+        );
+        assert_eq!(read_record(&pipes.read, &mut record), 8);
+        assert_eq!(i32::from_ne_bytes(record[..4].try_into().unwrap()), 12);
+
+        // The channel closes after the last registered process.
+        assert_eq!(read_record(&pipes.read, &mut record), 0);
+
+        // A report after the channel closed is not an error: the reader is gone.
+        sink.report(Pid::new(13), raw_exit_status(0));
+    }
+
+    #[test]
+    #[serial]
+    fn test_drain_forwarded_statuses_completes_the_carried_process() {
+        test_init();
+        let mut parser = Parser::new(EnvStack::new(), CancelBehavior::Return);
+        let pipes = make_autoclose_pipes().expect("a pipe");
+        make_fd_nonblocking(pipes.read.as_raw_fd()).expect("a nonblocking read end");
+        let pid = Pid::new(4242);
+        parser.jobs_mut().push(external_job(pid));
+        *parser.status_forwarding() =
+            Some(StatusForwarding::new(pipes.read, BTreeSet::from([pid])));
+
+        let code = 7;
+        write_forwarded_record(&pipes.write, pid, raw_exit_status(code));
+        drop(pipes.write);
+        assert!(
+            drain_forwarded_statuses(&mut parser),
+            "the status is reported"
+        );
+
+        let process = &parser.jobs()[0].processes()[0];
+        assert!(process.is_completed(), "the carried process completes");
+        assert_eq!(
+            process.status().status_value(),
+            code,
+            "the status is the carried process's own"
+        );
+        assert!(
+            parser.status_forwarding().is_none(),
+            "the channel is released when every status has arrived"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_drain_abandons_a_status_that_never_arrives() {
+        test_init();
+        let mut parser = Parser::new(EnvStack::new(), CancelBehavior::Return);
+        let pipes = make_autoclose_pipes().expect("a pipe");
+        make_fd_nonblocking(pipes.read.as_raw_fd()).expect("a nonblocking read end");
+        let pid = Pid::new(4343);
+        let job = external_job(pid);
+        parser.jobs_mut().push(Rc::clone(&job));
+        *parser.status_forwarding() =
+            Some(StatusForwarding::new(pipes.read, BTreeSet::from([pid])));
+
+        // The channel ends without the record: the status cannot arrive.
+        drop(pipes.write);
+        assert!(!drain_forwarded_statuses(&mut parser));
+        assert!(
+            parser.jobs().is_empty(),
+            "the job leaves the table so its wait finishes through the missing-entry path"
+        );
+        assert!(
+            !job.processes()[0].is_completed(),
+            "no status is fabricated for the abandoned process"
+        );
+        assert!(
+            parser.status_forwarding().is_none(),
+            "the channel is released at its end"
+        );
     }
 }

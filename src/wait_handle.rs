@@ -211,4 +211,23 @@ mod tests {
         assert_eq!(iter.next().unwrap().base_name, "2");
         assert!(iter.next().is_none());
     }
+
+    #[test]
+    fn test_detached_handle_names_no_job() {
+        let detached = WaitHandle::new_detached(Pid::new(9), L!("fish").to_owned());
+        assert!(detached.is_detached());
+        assert!(!detached.is_completed());
+        assert_eq!(
+            detached.internal_job_id,
+            InternalJobId::default(),
+            "the created process has no job entry to name"
+        );
+
+        let job = WaitHandle::new(
+            Pid::new(10),
+            InternalJobId::test_job(1),
+            L!("job").to_owned(),
+        );
+        assert!(!job.is_detached());
+    }
 }

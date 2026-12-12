@@ -218,7 +218,10 @@ impl FdMonitorItem {
 /// readable (or has been HUP'd).
 pub struct FdMonitor {
     /// Our self-signaller, used to wake up the background thread out of select().
-    change_signaller: Arc<FdEventSignaller>,
+    ///
+    /// A process continuing an inherited evaluation replaces it: a fork duplicates the descriptors of
+    /// the inherited one, so the two processes would consume each other's posts.
+    change_signaller: Mutex<Arc<FdEventSignaller>>,
     /// The data shared between the background thread and the `FdMonitor` instance.
     data: Arc<SharedData>,
     /// The last ID assigned or `0` if none.
@@ -290,13 +293,32 @@ impl FdMonitor {
 
         if start_thread {
             flog!(fd_monitor, "Thread starting");
-            start_background_thread(&self.data, &self.change_signaller);
+            start_background_thread(&self.data, &self.signaller());
         }
 
         // Tickle our signaller.
-        self.change_signaller.post();
+        self.signaller().post();
 
         item_id
+    }
+
+    /// The wake-up this monitor posts to and its worker waits on.
+    fn signaller(&self) -> Arc<FdEventSignaller> {
+        Arc::clone(&self.change_signaller.lock().expect("Mutex poisoned!"))
+    }
+
+    /// Give the monitor a wake-up of its own and service its items again.
+    ///
+    /// A fork duplicates the descriptors of the wake-up the child inherited, so the two processes
+    /// consume each other's posts and one of them waits for a post the other took. The monitor keeps
+    /// its items and its id counter.
+    pub fn replace_wakeup(&self) {
+        assert!(
+            !self.data.locked.lock().expect("Mutex poisoned!").running,
+            "The inherited monitor is stopped"
+        );
+        *self.change_signaller.lock().expect("Mutex poisoned!") = Arc::new(FdEventSignaller::new());
+        self.restart();
     }
 
     /// Stop servicing items and wait for the background thread to exit, bounded by `deadline`.
@@ -309,7 +331,7 @@ impl FdMonitor {
             let mut data = self.data.locked.lock().expect("Mutex poisoned!");
             data.terminate = true;
         }
-        self.change_signaller.post();
+        self.signaller().post();
 
         let (gen_lock, gen_cond) = &self.data.select_generation;
         let mut generation = *gen_lock.lock().expect("Mutex poisoned!");
@@ -340,9 +362,9 @@ impl FdMonitor {
         };
         if start {
             flog!(fd_monitor, "Thread starting");
-            start_background_thread(&self.data, &self.change_signaller);
+            start_background_thread(&self.data, &self.signaller());
         }
-        self.change_signaller.post();
+        self.signaller().post();
     }
 
     /// Invoke `cb` with the item's file descriptor, and return whether the item is still monitored.
@@ -378,7 +400,7 @@ impl FdMonitor {
         drop(data);
 
         // Allow it to recompute the wait set.
-        self.change_signaller.post();
+        self.signaller().post();
 
         // Wait for select() to return since we do not know when the caller will close
         // the descriptor and doing so has unspecified results (e.g. occasionally
@@ -401,7 +423,7 @@ impl FdMonitor {
                 }),
                 select_generation: Default::default(),
             }),
-            change_signaller: Arc::new(FdEventSignaller::new()),
+            change_signaller: Mutex::new(Arc::new(FdEventSignaller::new())),
             last_id: AtomicU64::new(0),
         }
     }
@@ -577,7 +599,7 @@ impl Drop for FdMonitor {
             assert!(cfg!(test));
         }
         self.data.locked.lock().expect("Mutex poisoned!").terminate = true;
-        self.change_signaller.post();
+        self.signaller().post();
 
         // Safety: see note above.
         while self.data.locked.lock().expect("Mutex poisoned!").running {

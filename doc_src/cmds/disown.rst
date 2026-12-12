@@ -16,6 +16,8 @@ This will make fish lose all knowledge of the job, so functions defined with ``-
 
 Jobs in the list of jobs are sent a hang-up signal when fish terminates, which usually causes the job to terminate; ``disown`` allows these processes to continue regardless.
 
+If the job contains a suspended task, that task's evaluation continues in a separate fish process, which is not a job: the process ID is recorded in :envvar:`last_pid`, a :doc:`wait <wait>` naming that process ID returns its exit status, and a :doc:`suspend <suspend>` inside it stops the process, which ``SIGCONT`` continues.
+
 If no process is specified, the most recently-used job is removed (like :doc:`bg <bg>` and :doc:`fg <fg>`).  If one or more PIDs are specified, jobs with the specified process IDs are removed from the job list. Invalid jobs are ignored and a warning is printed.
 
 If a job is stopped, it is sent a signal to continue running, and a warning is printed. It is not possible to use the :doc:`bg <bg>` builtin to continue a job once it has been disowned.

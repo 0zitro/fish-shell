@@ -84,25 +84,32 @@ function form_task_child_killed
     return 0
 end
 
-# A suspended task disowned; the entry leaves the table and the handle denotes nothing to resume.
+# A suspended task disowned; the entry leaves the table, the handle denotes nothing to resume, and
+# the continuation runs to completion in the process the shell created and joined.
 function form_task_disowned
     set -g form_handle (mktemp)
-    command rm -f $form_handle
+    set -g form_trace (mktemp)
+    command rm -f $form_handle $form_trace
     begin
         suspend >$form_handle
+        echo detached >>$form_trace
     end &
     set -l spec (task_job_spec)
     wait_file $form_handle
     wait_suspended
     or return 1
     set -l handle (cat $form_handle)
-    disown %$spec
+    disown %$spec 2>/dev/null
     set -l disowned $status
+    set -l detached_pid $last_pid
+    builtin wait $detached_pid
+    set -l joined $status
+    set -l continued (count (command cat $form_trace 2>/dev/null))
     jobs -q %$spec 2>/dev/null
     set -l gone $status
     resume $handle >/dev/null 2>&1
-    set -l invalid $status
-    test $disowned = 0 -a $gone = 1 -a $invalid = 1
+    set -l resume_status $status
+    test $disowned = 0 -a $gone = 1 -a $resume_status -ne 0 -a $joined = 0 -a $continued = 1
 end
 
 # A command-form source resumed into a capture: the source's stdout crosses the record.

@@ -31,8 +31,8 @@ use crate::parser::{Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::proc::{
     DisownedOutcome, ForwardSink, Job, Pid, StatusForwarding, get_job_control_mode,
-    mark_detached_process, register_disowned_process, register_disowned_processes,
-    set_interactive_session, set_job_control_mode, unmark_login,
+    register_disowned_process, register_disowned_processes, set_interactive_session,
+    set_job_control_mode, unmark_login,
 };
 use crate::signal::{signal_clear_cancel, signal_set_handlers, signal_unblock_all};
 use crate::task::{Task, TaskId, TaskLifecycle};
@@ -142,6 +142,13 @@ pub(crate) fn detach(parser: &mut Parser, job: &Rc<Job>) -> Detachment {
     if !retains_continuation {
         register_disowned_processes(parser, job);
         return Detachment::Continued;
+    }
+
+    // Only exit statuses are forwarded, so every in-flight process still runs when the child
+    // inherits it: a stopped one is continued here, before the fork.
+    for carried in closure.in_flight_processes() {
+        // SAFETY: `kill(2)` reads its two scalar arguments and reports failure through its result.
+        unsafe { libc::kill(carried.get(), libc::SIGCONT) };
     }
 
     let Ok(ends) = make_autoclose_pipes() else {
@@ -254,12 +261,20 @@ fn run_detached_process(
     set_interactive_session(false);
     unmark_login();
     set_job_control_mode(get_job_control_mode());
-    mark_detached_process();
+    // A non-interactive fish has the terminal-stop signals at their defaults; this process must
+    // not inherit the session's ignores, which exist so that the session may reclaim the terminal,
+    // nor its SIGTTIN handler. The kernel decides what a background process group may do.
+    for signal in [libc::SIGTTIN, libc::SIGTTOU, libc::SIGTSTP] {
+        // SAFETY: `signal(2)` changes one disposition and reads scalar arguments.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
 
-    // The carried jobs are this process's evaluation; the entry's own spec belonged to the shell.
+    // The carried jobs are this process's foreground evaluation, and the entry's own spec belonged
+    // to the shell. Foreground is the evaluation's standing within the process; the process group is
+    // a background group as far as the terminal's ownership rules are concerned.
     for carried_job in &closure.jobs {
         carried_job.flags_mut().carried = true;
-        carried_job.group().set_is_foreground(false);
+        carried_job.group().set_is_foreground(true);
         for process in carried_job.external_procs() {
             // The parent reaps these and reports their statuses; a stopped one was continued at the
             // detach, so from here it runs.
@@ -277,7 +292,9 @@ fn run_detached_process(
             .iter()
             .any(|carried| Rc::ptr_eq(carried, candidate))
     });
-    crate::io::fd_monitor().restart();
+    // The inherited wake-up names the shell's signal, which this process duplicated at the fork: both
+    // would consume each other's posts. The monitor keeps the retained captures and gets its own.
+    crate::io::fd_monitor().replace_wakeup();
     ThreadPool::restart_all();
 
     parser.reset_process_namespaces();
@@ -338,25 +355,22 @@ fn run_detached_process(
 /// Run the carried evaluations until they finish, and return the evaluation's status.
 ///
 /// A root is stepped by the evaluator itself, which is what makes its `suspend` the process's; the
-/// scheduler runs the tasks it starts, and this loop waits when a root blocks.
+/// scheduler runs the tasks it starts, and the loop waits when a root blocks. The process ends when
+/// every carried evaluation has finished, stage completion included.
 fn run_evaluation(parser: &mut Parser) -> c_int {
     loop {
-        let mut stepped = false;
-        for root in parser.evaluation_roots().collect::<Vec<_>>() {
-            if matches!(
-                parser.task_lifecycle_of(root),
-                Some(TaskLifecycle::Runnable | TaskLifecycle::Finished)
-            ) {
-                parser.step_stage_task(root);
-                stepped = true;
-            }
-        }
-        let ran = parser.run_scheduler(None);
-        if stepped || ran {
-            continue;
-        }
+        step_ready_roots(parser);
+        let _ = parser.run_scheduler(None);
         if evaluation_is_complete(parser) {
             break;
+        }
+        // The scheduler pass may have woken a root, and roots are not queued for it: a woken root is
+        // advanced by the next pass rather than slept through.
+        if parser
+            .evaluation_roots()
+            .any(|root| root_is_ready(parser, root))
+        {
+            continue;
         }
         if !parser.wait_for_events(None) {
             break;
@@ -365,13 +379,40 @@ fn run_evaluation(parser: &mut Parser) -> c_int {
     parser.last_status()
 }
 
-/// Return whether every carried evaluation has finished or is waiting for an event.
+/// Step every carried evaluation the evaluator can advance now.
+fn step_ready_roots(parser: &mut Parser) {
+    for root in parser.evaluation_roots().collect::<Vec<_>>() {
+        if root_is_ready(parser, root) {
+            parser.step_stage_task(root);
+        }
+    }
+}
+
+/// Return whether the root can be advanced now.
+fn root_is_ready(parser: &Parser, root: TaskId) -> bool {
+    match parser.task_lifecycle_of(root) {
+        Some(TaskLifecycle::Runnable) => true,
+        // A task that `exec`, `exit` or `return` finished still records its stage's completion
+        // until it is stepped once more.
+        Some(TaskLifecycle::Finished) => root_records_stage(parser, root),
+        _ => false,
+    }
+}
+
+/// Return whether the root still records the stage it evaluates.
+fn root_records_stage(parser: &Parser, root: TaskId) -> bool {
+    parser.task(root).and_then(|task| task.stage()).is_some()
+}
+
+/// Return whether every carried evaluation has finished, stage completion included.
+///
+/// A blocked root is live work, not completion: the process waits for the event that continues it.
 fn evaluation_is_complete(parser: &Parser) -> bool {
-    !parser.scheduler_has_runnable_tasks()
-        && parser.evaluation_roots().all(|root| {
-            !matches!(
-                parser.task_lifecycle_of(root),
-                Some(TaskLifecycle::Runnable | TaskLifecycle::Finished)
-            )
+    parser
+        .evaluation_roots()
+        .all(|root| match parser.task_lifecycle_of(root) {
+            None => true,
+            Some(TaskLifecycle::Finished) => !root_records_stage(parser, root),
+            Some(_) => false,
         })
 }

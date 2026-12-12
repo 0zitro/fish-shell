@@ -1735,7 +1735,7 @@ fish also provides additional information through the values of certain environm
 
 .. envvar:: last_pid
 
-   the process ID (PID) of the last background process.
+   the process ID (PID) of the last background process, or of the process :doc:`disown <cmds/disown>` created for a detached task.
 
 .. ENVVAR:: PWD
 

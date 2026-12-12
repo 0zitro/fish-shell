@@ -4415,12 +4415,10 @@ fn step_terminal_read_operation(
     parser: &mut Parser,
     terminal: &mut TerminalReadOperation,
 ) -> OperationStep {
-    // A shell stops the task at the read because a task has no process group to receive SIGTTIN. A
-    // detached process is its own: the read reaches the kernel, which stops the process.
     let background_job = parser
         .current_stage_job()
         .and_then(|job| parser.job_with_internal_id(job))
-        .filter(|job| !crate::proc::is_detached_process() && !job.is_foreground());
+        .filter(|job| !job.is_foreground());
     if let Some(job) = background_job {
         return OperationStep::Blocked(WaitReason::terminal_read(job.internal_job_id));
     }

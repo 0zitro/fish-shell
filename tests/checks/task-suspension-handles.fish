@@ -81,32 +81,41 @@ echo kill_gone=$status
 # CHECK: kill_status=0
 # CHECK: kill_gone=1
 
-# disown accepts a task suspension handle: the entry is removed and the handle denotes no
-# suspension afterwards.
+# disown accepts a task suspension handle: the remaining statements continue in the process the
+# shell creates, and the shell keeps neither the entry nor the handle.
+command rm -f $handle_file
 begin
     echo disown_first
     suspend > $handle_file
     echo disown_second
 end &
-sleep 0.3
+wait_suspended
 set -l disown_handle (cat $handle_file)
-disown $disown_handle
-echo disown_status=$status
-jobs -q
-echo disown_jobs=$status
+disown $disown_handle 2>/dev/null
+set -l disown_status $status
+set -l detached_pid $last_pid
+builtin wait $detached_pid
+set -l joined $status
+builtin jobs -q
+set -l disown_jobs $status
 resume $disown_handle 2>/dev/null
-echo disown_resume=$status
+set -l disown_resume $status
+test $disown_jobs -ne 0 -a $disown_resume -ne 0
+echo disowned_gone=$status
+echo disown_status=$disown_status
+echo joined=$joined
 # CHECK: disown_first
+# CHECK: disown_second
+# CHECK: disowned_gone=0
 # CHECK: disown_status=0
-# CHECK: disown_jobs=1
-# CHECK: disown_resume=1
+# CHECK: joined=0
 
 # A stream suspension keeps its job link; disown closes its recorded descriptors and removes the
 # entry, so the producer sees a closed consumer and the handle denotes no suspension.
 set -l stream_handle (seq 100000 | suspend)
 jobs -q
 echo stream_listed=$status
-disown $stream_handle
+disown $stream_handle 2>/dev/null
 echo stream_disown=$status
 jobs -q
 echo stream_gone=$status
@@ -135,7 +144,7 @@ command rm -f $closed_marker
 set -l closed_stream (begin
     command sh -c 'trap "" PIPE; sleep 0.2; echo x; echo closed > '$closed_marker 2>/dev/null
 end | suspend)
-disown $closed_stream
+disown $closed_stream 2>/dev/null
 sleep 0.5
 test -e $closed_marker
 echo stream_consumer_closed=$status
@@ -220,7 +229,7 @@ string match -qr '^\^[0-9]+$' -- $source_handle
 echo source_handle_shape=$status
 builtin wait --emit $source_handle
 echo source_point=$status
-disown $source_handle
+disown $source_handle 2>/dev/null
 echo source_disown=$status
 # CHECK: source_handle_shape=0
 # CHECK: {{^\^[0-9]+$}}

@@ -241,6 +241,11 @@ pub fn wait(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             })
             .collect();
         for handle in parser.wait_handles().get_list() {
+            if handle.is_detached() {
+                // The handle of a process processification created is the only record by which a
+                // later wait can join it: no job entry will ever collect it.
+                continue;
+            }
             if !target_jobs.contains(&handle.internal_job_id) {
                 parser.mut_wait_handles().remove(&handle);
             }

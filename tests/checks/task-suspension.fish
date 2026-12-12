@@ -1,14 +1,15 @@
 # RUN: fish=%fish %fish %s
 
-# A task that suspends stops at the suspension point, writes its handle to the suspend command's
-# redirection, and leaves the job listed as suspended.
+# A suspended job is listed as suspended and is not awaited by a wait without operands. Disowning it
+# continues its evaluation in a process of its own: the remaining statement runs there, exactly
+# once, and the shell keeps no entry.
 set -l handle_file (mktemp)
 begin
     echo first
     suspend > $handle_file
     echo second
 end &
-sleep 0.3
+wait_suspended
 set -l job (task_job_spec)
 set -l listing (builtin jobs)
 string match -q '*suspended*' -- $listing
@@ -16,16 +17,19 @@ echo listed_suspended=$status
 set -l handle (cat $handle_file)
 string match -qr "^\^[0-9]+\$" -- $handle
 echo handle_shape=$status
-# A suspended job is not awaited by a wait without operands.
 wait
 echo wait_status=$status
 disown %$job 2>/dev/null
+set -l detached_pid $last_pid
 jobs -q
-echo suspended_job_removed=$status
+set -l suspended_job_removed $status
+builtin wait $detached_pid 2>/dev/null
+echo suspended_job_removed=$suspended_job_removed
 # CHECK: first
 # CHECK: listed_suspended=0
 # CHECK: handle_shape=0
 # CHECK: wait_status=0
+# CHECK: second
 # CHECK: suspended_job_removed=1
 
 # resume consumes the suspension, continues the task and returns at the next point; the output of
@@ -68,7 +72,10 @@ task_suspension_counter | while read -l value; and read -l next_handle
 end
 echo pull_done
 set -l pull_job (task_job_spec)
-disown %$pull_job 2>/dev/null
+# The counter's task is still suspended, and its continuation suspends again: dispose of the job
+# rather than detach a generator that would stop at its next suspension in its own process.
+kill -TERM %$pull_job 2>/dev/null
+command sleep 0.05
 # CHECK: value=1
 # CHECK: value=2
 # CHECK: value=3
@@ -83,7 +90,10 @@ echo count=(count $data) last_is_handle=(string match -qr "^\^[0-9]+\$" -- $data
 set -l next $data[-1]
 set -l more (resume $next)
 echo more_count=(count $more) more_last_is_handle=(string match -qr "^\^[0-9]+\$" -- $more[-1]; echo $status)
-disown %$generator_job 2>/dev/null
+# The source's continuation suspends again, which a detached process would take as a process stop:
+# dispose of the job rather than detach it.
+kill -TERM %$generator_job 2>/dev/null
+command sleep 0.05
 # CHECK: count=2 last_is_handle=0
 # CHECK: more_count=2 more_last_is_handle=0
 
@@ -289,27 +299,45 @@ wait $term_handle
 echo terminated=$status
 # CHECK: terminated=143
 
-# disown on a suspended task discards its evaluation state and removes the job entry; the shell
-# continues and the handle denotes no suspension.
+# disown continues a suspended task's evaluation in a process of its own: the remaining statement
+# runs there exactly once, the entry leaves the shell, and the pid the shell records names a live
+# process that the wait joins.
+set -l detach_dir (mktemp -d)
+command mkfifo $detach_dir/gate
+command rm -f $handle_file
 begin
     echo disowned_first
     suspend > $handle_file
+    read -l detach_gate < $detach_dir/gate
+    echo disowned_second
 end &
-sleep 0.3
+wait_suspended
 set -l disowned_handle (cat $handle_file)
-disown $disowned_handle
-echo disown_status=$status
+disown $disowned_handle 2>/dev/null
+set -l disown_status $status
+set -l detached_pid $last_pid
+echo disown_status=$disown_status
+test -n "$detached_pid"; and echo detached_pid_given=0
+test "$detached_pid" != "$fish_pid"; and echo detached_pid_differs=0
+command kill -0 $detached_pid; and echo detached_pid_alive=0
 jobs -q
 echo disown_jobs=$status
 resume $disowned_handle 2>/dev/null
-echo disown_handle=$status
-echo shell_continues
+test $status -ne 0; and echo disown_handle_fails=0
+echo open > $detach_dir/gate
+builtin wait $detached_pid
+echo joined=$status
+command rm -rf $detach_dir
 command rm -f $handle_file
 # CHECK: disowned_first
 # CHECK: disown_status=0
+# CHECK: detached_pid_given=0
+# CHECK: detached_pid_differs=0
+# CHECK: detached_pid_alive=0
 # CHECK: disown_jobs=1
-# CHECK: disown_handle=1
-# CHECK: shell_continues
+# CHECK: disown_handle_fails=0
+# CHECK: disowned_second
+# CHECK: joined=0
 
 # The session task keeps the process-level behaviour: suspend stops the shell process.  The
 # process identifier is captured while the job is stopped.

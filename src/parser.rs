@@ -2717,13 +2717,15 @@ impl Parser {
     /// Return the job with the specified job ID. If id is none or 0, return the last job used.
     ///
     /// A job spec names the user-visible job, which is the group root. A nested job shares its
-    /// group's id and is found through that job's stages, not through the spec.
+    /// group's id and is found through that job's stages, not through the spec. An entry carried
+    /// across a detach has no spec: it exists for the continuation's frames to wait on, not as a
+    /// job of this process.
     pub fn job_with_id(&self, job_id: MaybeJobId) -> Option<Rc<Job>> {
         for job in self.jobs() {
             if job_id.is_some() && job_id != job.job_id() {
                 continue;
             }
-            if job.flags().is_group_root {
+            if job.flags().is_group_root && !job.flags().carried {
                 return Some(job.clone());
             }
         }
@@ -3146,16 +3148,22 @@ mod tests {
         },
         parse_util::{detect_errors_in_argument, detect_parse_errors},
         prelude::*,
-        proc::{InternalJobId, SuspensionHandle},
+        proc::{
+            InternalJobId, Pid, SuspensionForm, SuspensionHandle, SuspensionRecord,
+            SuspensionResolution,
+        },
         reader::{fake_scoped_reader, reader_reset_interrupted},
         signal::{signal_clear_cancel, signal_reset_handlers, signal_set_handlers},
         task::{TaskLifecycle, WaitCondition, WaitReason},
         tests::prelude::*,
+        wait_handle::WaitHandle,
     };
     use fish_wcstringutil::join_strings;
     use fish_widestring::str2wcstring;
     use libc::SIGINT;
+    use std::collections::BTreeSet;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// One live stage state a job can be in.
@@ -4473,5 +4481,89 @@ mod tests {
                 _ = traversal.parent(decorated_statement.unwrap());
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_install_evaluation_roots_drives_the_carried_tasks() {
+        test_init();
+        let mut parser = TestParser::new();
+        let session = parser.session_task_id();
+        let carried = parser.create_task();
+        let outsider = parser.create_task();
+        parser.block_task_for_test(outsider, WaitReason::job(InternalJobId::test_job(1)));
+        parser.block_task_for_test(carried, WaitReason::job(InternalJobId::test_job(2)));
+
+        parser.install_evaluation_roots(session, BTreeSet::from([session, carried]));
+
+        assert_eq!(parser.session_task_id(), session);
+        assert_eq!(parser.current_task_id(), session);
+        assert!(parser.current_task_is_evaluation_root());
+        assert!(parser.is_evaluation_root(carried));
+        assert!(!parser.is_evaluation_root(outsider));
+        assert_eq!(
+            parser.task_lifecycle_of(carried),
+            Some(TaskLifecycle::Runnable),
+            "a carried root resumes from its retained frames"
+        );
+
+        let blocked: Vec<_> = parser
+            .blocked_tasks()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(
+            blocked.contains(&carried),
+            "a carried task's wait is kept for the driver to satisfy"
+        );
+        assert!(
+            !blocked.contains(&outsider),
+            "a task outside the carried evaluation has no wait in this process"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_retain_tasks_drops_the_state_outside_the_evaluation() {
+        test_init();
+        let mut parser = TestParser::new();
+        let session = parser.session_task_id();
+        let kept = parser.create_task();
+        let dropped = parser.create_task();
+
+        let removed = parser.retain_tasks(&BTreeSet::from([session, kept]));
+
+        assert_eq!(removed, vec![dropped]);
+        assert!(parser.task(session).is_some());
+        assert!(parser.task(kept).is_some());
+        assert!(parser.task(dropped).is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn test_reset_process_namespaces_clears_the_parent_records() {
+        test_init();
+        let mut parser = TestParser::new();
+        let handle = parser.add_suspension(Arc::new(SuspensionRecord::new(SuspensionForm::Task)));
+        parser.mut_wait_handles().add(WaitHandle::new(
+            Pid::new(4321),
+            InternalJobId::test_job(1),
+            L!("probe").to_owned(),
+        ));
+
+        parser.reset_process_namespaces();
+
+        assert_eq!(
+            parser.wait_handles().size(),
+            0,
+            "the shell's wait handles are not the detached process's"
+        );
+        assert!(
+            matches!(
+                parser.find_suspension(handle),
+                SuspensionResolution::Unknown
+            ),
+            "the shell's suspensions are not the detached process's"
+        );
     }
 }

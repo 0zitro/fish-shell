@@ -112,3 +112,57 @@ stopped.expect_prompt("suspended")
 stopped.sendline("fg %1")
 stopped.expect_prompt("stop_done")
 
+# A detached continuation that reads its terminal descriptor is a background process group's read:
+# its attempt to take the terminal is refused, so it stops before printing a prompt or consuming any
+# of the session's input, and SIGCONT retries it into the same stop. Its process group is its own and
+# is not the terminal's foreground group, which stays the shell's.
+dread = SpawnedProc()
+dread.expect_prompt()
+dread.sendline("set -g dread_dir (mktemp -d)")
+dread.expect_prompt()
+dread.sendline(
+    "begin; suspend > $dread_dir/handle;"
+    " ps -o tpgid= -p $fish_pid > $dread_dir/tpgid;"
+    " ps -o pgid= -p $fish_pid > $dread_dir/pgid;"
+    " read -l line; echo got=$line; end &"
+)
+dread.expect_prompt()
+dread.sleep(0.2)
+dread.sendline(
+    "disown (cat $dread_dir/handle) 2>/dev/null;"
+    " set -g dread_pid $last_pid; echo dread_pid=$dread_pid"
+)
+detached_pid = int(dread.expect_re(r"dread_pid=(\d+)").group(1))
+dread.expect_prompt()
+dread.sendline("set -g dread_shell_pgid (string trim -- (ps -o pgid= -p $fish_pid))")
+dread.expect_prompt()
+# The child has written both process facts and is stopped at its terminal read.
+dread.sleep(0.2)
+dread.sendline(
+    'echo "groups=[$(string trim -- $(cat $dread_dir/pgid))]'
+    '[$(string trim -- $(cat $dread_dir/tpgid))][$dread_shell_pgid]"'
+)
+groups = dread.expect_re(r"groups=\[(\d+)\]\[(-?\d+)\]\[(\d+)\]")
+dread.expect_prompt()
+child_pgid, child_tpgid, shell_pgid = (int(g) for g in groups.groups())
+assert child_pgid == detached_pid
+assert child_tpgid == shell_pgid
+assert child_tpgid != detached_pid
+dread.sendline("echo stat=(string trim -- (ps -o stat= -p $dread_pid))")
+dread.expect_prompt(r"stat=T")
+# The stopped read consumes no input: the shell runs the next command normally.
+dread.sendline("echo separate")
+dread.expect_prompt("separate")
+assert "got=" not in dread.spawn.before
+dread.sendline("echo stat_again=(string trim -- (ps -o stat= -p $dread_pid))")
+dread.expect_prompt(r"stat_again=T")
+# Continuing the process retries the read, which stops again: it is still not foreground.
+dread.sendline("kill -CONT $dread_pid")
+dread.expect_prompt()
+dread.sleep(0.1)
+dread.sendline("echo stat_after=(string trim -- (ps -o stat= -p $dread_pid))")
+dread.expect_prompt(r"stat_after=T")
+# A stopped process does not run a termination handler: kill it while it is stopped.
+dread.sendline("kill -KILL $dread_pid")
+dread.expect_prompt()
+
