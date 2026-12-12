@@ -23,10 +23,10 @@ use crate::{
     exec::{
         PartialPipes, PendingStage, StageOperation, TaskBuiltinOutput, TaskReadOperation,
         TaskWriteOperation, TerminalReadOperation, abort_pipeline_from,
-        allow_exec_with_background_jobs, exec_builtin_process_for_task, exec_external_command,
-        finish_subshell_capture, function_prepare_environment, function_restore_environment,
-        get_deferred_process, internal_exec, launch_stage, pop_assignment_block,
-        push_assignment_block, run_internal_process_or_short_circuit,
+        allow_exec_with_background_jobs, complete_evaluated_process, exec_builtin_process_for_task,
+        exec_external_command, finish_subshell_capture, function_prepare_environment,
+        function_restore_environment, get_deferred_process, internal_exec, launch_stage,
+        pop_assignment_block, push_assignment_block,
     },
     expand::{
         self, AwaitingSource, CommandSubstitutionHost, ExpandFlags, ExpandResultCode, Expansion,
@@ -573,7 +573,6 @@ impl ExecutionContext {
                             frame.block_io.clone(),
                             proc_pipes,
                             deferred_pipes,
-                            false,
                         ) {
                             Ok(Some(mut stage)) => {
                                 frame.active_process_index = Some(index);
@@ -630,7 +629,6 @@ impl ExecutionContext {
                                     frame.block_io.clone(),
                                     pipes,
                                     &PartialPipes::default(),
-                                    true,
                                 ) {
                                     Ok(Some(mut stage)) => {
                                         frame.active_process_index = Some(dp);
@@ -798,7 +796,6 @@ impl ExecutionContext {
             node_before: None,
             scoped_data_before: None,
             job_group_before: None,
-            output_bufferfill: None,
             parsed_source,
             operation_depth,
             eval_source_exec_count: None,
@@ -890,8 +887,7 @@ impl ExecutionContext {
         match step_stage_operation(ctx.parser()) {
             OperationStep::Done(status) => {
                 let process_index = frame.stage.process_index;
-                let chain = frame.stage.chain.clone();
-                complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+                complete_stage_process(ctx.parser(), &frame.job, process_index, status);
                 if ctx.parser().current_task_requested_suspension() {
                     frame.stage_completed = true;
                     return FrameAction::Suspend;
@@ -915,8 +911,7 @@ impl ExecutionContext {
     ) -> FrameAction {
         if transfers.is_empty() {
             let process_index = frame.stage.process_index;
-            let chain = frame.stage.chain.clone();
-            complete_stage_process(ctx.parser(), &frame.job, process_index, &chain, status);
+            complete_stage_process(ctx.parser(), &frame.job, process_index, status);
             if ctx.parser().current_task_requested_suspension() {
                 frame.stage_completed = true;
                 return FrameAction::Suspend;
@@ -1005,7 +1000,6 @@ impl ExecutionContext {
                     .set_last_statuses(Statuses::just(STATUS_CMD_OK));
             }
             let process_index = frame.stage.process_index;
-            let chain = frame.stage.chain.clone();
             self.restore_stage_scope(ctx, frame);
             if let Some(stage_scope_block) = frame.stage_scope_block.take() {
                 ctx.parser().pop_block(stage_scope_block);
@@ -1015,60 +1009,13 @@ impl ExecutionContext {
                 self.set_block_io(ctx, saved);
             }
 
-            if let Some(bufferfill) = frame.output_bufferfill.take() {
-                // Finish the bufferfills - exhaust and close our pipes.
-                // Copy the output from the bufferfill back to the streams.
-                // Note it is important that we hold no other references to the bufferfills here - they need to
-                // deallocate to close.
-                let contents = IoBufferfill::finish(bufferfill).newline_serialized();
-                let process = &frame.job.processes()[process_index];
-                process
-                    .status
-                    .set(ProcStatus::from_exit_code(ctx.parser().last_status()));
-                run_internal_process_or_short_circuit(
-                    ctx.parser(),
-                    &frame.job,
-                    process,
-                    contents,
-                    vec![],
-                    &chain,
-                );
-                return FrameAction::Done(EndExecutionReason::Ok);
-            }
-
             let status = ctx.parser().last_status();
-            complete_stage_process(
-                ctx.parser(),
-                &frame.job,
-                process_index,
-                &chain,
-                Some(status),
-            );
+            complete_stage_process(ctx.parser(), &frame.job, process_index, Some(status));
             return FrameAction::Done(reason);
         }
 
         frame.started = true;
-        let mut chain = frame.stage.chain.clone();
         let assignments = &frame.stage.variable_assignments;
-
-        if frame.stage.piped_output_needs_buffering {
-            // If stdout is piped, then its output must go to the streams, not to the io_chain in our
-            // streams, because the pipe may be intended to be consumed by a process which
-            // is not yet launched (#6806). If stdout is NOT redirected, it must see the tty (#6955). So
-            // create a bufferfill for stdout if and only if stdout is piped.
-            // Note do not do this if stdout is merely redirected (say, to a file); we don't want to
-            // buffer in that case.
-            match IoBufferfill::create() {
-                Ok(bufferfill) => {
-                    chain.push(bufferfill.clone());
-                    frame.output_bufferfill = Some(bufferfill);
-                }
-                Err(_) => {
-                    abort_pipeline_from(&frame.job, frame.stage.process_index);
-                    return FrameAction::Done(EndExecutionReason::Error);
-                }
-            }
-        }
 
         // The stage runs with its job's node and one more evaluation level, so a diagnostic the
         // stage reports carries the command line it came from.
@@ -1094,10 +1041,7 @@ impl ExecutionContext {
             frame.stage_scope_block =
                 Some(ctx.parser().push_block(Block::scope_block(BlockType::Top)));
         }
-        let mut evaluation_io = frame.stage.evaluation_io.clone();
-        if let Some(bufferfill) = &frame.output_bufferfill {
-            evaluation_io.push(bufferfill.clone());
-        }
+        let evaluation_io = frame.stage.evaluation_io.clone();
         frame.block_io_before = Some(std::mem::replace(&mut self.block_io, evaluation_io));
         let block_io = self.block_io.clone();
         let job_group = self.job_group.clone();
@@ -3909,11 +3853,10 @@ impl ExecutionContext {
         if let Some(last) = frame.processes.last_mut() {
             last.is_last_in_job = true;
         }
-        // A function or block stage before the last stage of a pipeline records a task, as does
-        // every shell-evaluated stage of a background job. The last stage and every builtin
-        // stage of a foreground pipeline stay in the task that evaluates them, because their
-        // variable and function writes belong to that task; a single-stage foreground job stays
-        // there for the same reason.
+        // Every internal stage before the last of a multi-stage pipeline records a task, as does
+        // every shell-evaluated stage of a background job, so a stage's variable and function writes
+        // belong to its own task. The last stage of a foreground pipeline, and the only stage of a
+        // single-stage job, stay in the task that evaluates them.
         let job_is_background = frame.background;
         let pipeline_has_multiple_stages = frame.processes.len() > 1;
         let last_process_index = frame.processes.len() - 1;
@@ -4147,14 +4090,7 @@ pub(crate) fn abandon_stage_frame(parser: &mut Parser, frame: &mut StageFrame, s
     let process_index = frame.stage.process_index;
     let process = &frame.job.processes()[process_index];
     process.status.set(ProcStatus::from_signal(signal));
-    run_internal_process_or_short_circuit(
-        parser,
-        &frame.job,
-        process,
-        vec![],
-        vec![],
-        &IoChain::new(),
-    );
+    complete_evaluated_process(parser, &frame.job, process);
 }
 
 fn statement_is_redirectable_block(node: &ast::Statement) -> bool {
@@ -4489,14 +4425,13 @@ fn complete_stage_process(
     parser: &mut Parser,
     job: &Job,
     process_index: usize,
-    chain: &IoChain,
     status: Option<c_int>,
 ) {
     let process = &job.processes()[process_index];
     if let Some(status) = status {
         process.status.set(ProcStatus::from_exit_code(status));
     }
-    run_internal_process_or_short_circuit(parser, job, process, vec![], vec![], chain);
+    complete_evaluated_process(parser, job, process);
 }
 
 pub(crate) fn remove_job(parser: &mut Parser, job: &Rc<Job>) -> bool {
@@ -5399,7 +5334,6 @@ impl Parser {
             process.status.set(ProcStatus::from_exit_code(status));
         }
 
-        // A task stage produces no buffered output, so its completion only records the status.
-        run_internal_process_or_short_circuit(self, &job, process, vec![], vec![], &IoChain::new());
+        complete_evaluated_process(self, &job, process);
     }
 }

@@ -36,19 +36,19 @@ use crate::parse_tree::ParsedSourceRef;
 use crate::parser::{Block, BlockId, BlockType, Parser, ParserEnvSetMode};
 use crate::prelude::*;
 use crate::proc::{
-    InternalJobId, InternalProc, Job, JobGroupRef, JobProperties, Pid, ProcStatus, Process,
-    ProcessType, SuspensionDirection, hup_jobs, is_interactive_session,
-    jobs_requiring_warning_on_exit, print_exit_warning_for_jobs,
+    InternalJobId, Job, JobGroupRef, JobProperties, Pid, ProcStatus, Process, ProcessType,
+    SuspensionDirection, hup_jobs, is_interactive_session, jobs_requiring_warning_on_exit,
+    print_exit_warning_for_jobs,
 };
 use crate::reader::{reader_run_count, restore_term_mode};
 use crate::redirection::{Dup2List, dup2_list_resolve_chain};
 use crate::task::{PipelineResultDestination, StageTask};
 use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
-use crate::threads::{ThreadPool, is_forked_child};
+use crate::threads::is_forked_child;
 use crate::trace::trace_if_enabled_with_args;
 use crate::wait_operation::TaskWaitOperation;
-use crate::wutil::{fish_wcstol, perror_nix};
-use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul, write_loop};
+use crate::wutil::fish_wcstol;
+use fish_common::{ScopeGuard, exit_without_destructors, truncate_at_nul};
 use fish_widestring::{ToWString as _, WString, bytes2wcstring, wcs2bytes, wcs2zstring};
 use libc::{EXIT_FAILURE, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, c_int};
 use nix::{
@@ -57,7 +57,6 @@ use nix::{
     sys::stat,
     unistd::{getpgrp, getpid},
 };
-use std::sync::LazyLock;
 use std::{
     ffi::CStr,
     io::Read as _,
@@ -71,17 +70,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-
-/// The singleton shared exec thread pool.
-/// This is used to write the output of internal processes (e.g. builtins)
-/// to their target fds.
-/// TODO: this IO could be multiplexed using FdMonitor.
-fn exec_thread_pool() -> &'static Arc<ThreadPool> {
-    // Use an unbounded queue because otherwise we risk deadlock.
-    static EXEC_THREAD_POOL: LazyLock<Arc<ThreadPool>> =
-        LazyLock::new(|| ThreadPool::new(1, usize::MAX));
-    &EXEC_THREAD_POOL
-}
 
 /// Evaluate a command.
 ///
@@ -353,153 +341,31 @@ pub(crate) fn internal_exec(vars: &EnvStack, is_repainting: bool, j: &Job, block
     }
 }
 
-/// Construct an internal process for the process p. In the background, write the data `outdata` to
-/// stdout and `errdata` to stderr, respecting the io chain `ios`. For example if target_fd is 1
-/// (stdout), and there is a dup2 3->1, then we need to write to fd 3. Then exit the internal
-/// process.
-fn run_internal_process(p: &Process, outdata: Vec<u8>, errdata: Vec<u8>, ios: &IoChain) {
-    p.check_generations_before_launch();
-
-    // We want both the dup2s and the io_chain_ts to be kept alive by the background thread, because
-    // they may own an fd that we want to write to. Move them all to a shared_ptr. The strings as
-    // well (they may be long).
-    // Construct a little helper struct to make it simpler to move into our closure without copying.
-    struct WriteFields {
-        src_outfd: RawFd,
-        outdata: Vec<u8>,
-
-        src_errfd: RawFd,
-        errdata: Vec<u8>,
-
-        ios: IoChain,
-        dup2s: Dup2List,
-        internal_proc: Arc<InternalProc>,
-
-        success_status: ProcStatus,
-    }
-    impl WriteFields {
-        fn skip_out(&self) -> bool {
-            self.outdata.is_empty() || self.src_outfd < 0
-        }
-        fn skip_err(&self) -> bool {
-            self.errdata.is_empty() || self.src_errfd < 0
-        }
-    }
-
-    // Construct and assign the internal process to the real process.
-    let internal_proc = Arc::new(InternalProc::new());
-    let old = p.internal_proc.replace(Some(internal_proc.clone()));
-    assert!(
-        old.is_none(),
-        "Replaced p.internal_proc, but it already had a value!"
-    );
-    let mut f = Box::new(WriteFields {
-        src_outfd: -1,
-        outdata,
-
-        src_errfd: -1,
-        errdata,
-
-        ios: IoChain::default(),
-        dup2s: Dup2List::new(),
-        internal_proc: internal_proc.clone(),
-
-        success_status: ProcStatus::default(),
-    });
-
-    flogf!(
-        proc_internal_proc,
-        "Created internal proc %u to write output for proc '%s'",
-        internal_proc.get_id(),
-        p.argv0().unwrap()
-    );
-
-    // Resolve the IO chain.
-    // Note it's important we do this even if we have no out or err data, because we may have been
-    // asked to truncate a file (e.g. `echo -n '' > /tmp/truncateme.txt'). The open() in the dup2
-    // list resolution will ensure this happens.
-    f.dup2s = dup2_list_resolve_chain(ios);
-
-    // Figure out which source fds to write to. If they are closed (unlikely) we just exit
-    // successfully.
-    f.src_outfd = f.dup2s.fd_for_target_fd(STDOUT_FILENO);
-    f.src_errfd = f.dup2s.fd_for_target_fd(STDERR_FILENO);
-
-    // If we have nothing to write we can elide the thread.
-    // TODO: support eliding output to /dev/null.
-    if f.skip_out() && f.skip_err() {
-        internal_proc.mark_exited(p.status());
+/// Record that a stage the shell evaluated itself completed.
+///
+/// Such a stage has no child to reap: its status is the one its evaluation recorded, and a last
+/// stage's status becomes the job's.
+pub(crate) fn complete_evaluated_process(parser: &mut Parser, j: &Job, p: &Process) {
+    p.completed.store(true);
+    if !p.is_last_in_job {
         return;
     }
-
-    // Ensure that ios stays alive, it may own fds.
-    f.ios = ios.clone();
-
-    // If our process is a builtin, it will have already set its status value. Make sure we
-    // propagate that if our I/O succeeds and don't read it on a background thread. TODO: have
-    // builtin_run provide this directly, rather than setting it in the process.
-    f.success_status = p.status();
-
-    exec_thread_pool().perform(move || {
-        let mut status = f.success_status;
-        if !f.skip_out() {
-            if let Err(err) = write_loop(&f.src_outfd, &f.outdata) {
-                if err != Errno::EPIPE {
-                    perror_nix("write", err);
-                }
-                if status.is_success() {
-                    status = ProcStatus::from_exit_code(1);
-                }
-            }
-        }
-        if !f.skip_err() {
-            if let Err(err) = write_loop(&f.src_errfd, &f.errdata) {
-                if err != Errno::EPIPE {
-                    perror_nix("write", err);
-                }
-                if status.is_success() {
-                    status = ProcStatus::from_exit_code(1);
-                }
-            }
-        }
-        f.internal_proc.mark_exited(status);
-    });
-}
-
-/// If `outdata` or `errdata` are both empty, then mark the process as completed immediately.
-/// Otherwise, run an internal process.
-pub(crate) fn run_internal_process_or_short_circuit(
-    parser: &mut Parser,
-    j: &Job,
-    p: &Process,
-    outdata: Vec<u8>,
-    errdata: Vec<u8>,
-    ios: &IoChain,
-) {
-    if outdata.is_empty() && errdata.is_empty() {
-        p.completed.store(true);
-        if p.is_last_in_job {
-            flogf!(
-                exec_job_status,
-                "Set status of job %d (%s) to %d using short circuit",
-                j.job_id(),
-                j.preview(),
-                p.status().status_value()
-            );
-            if let Some(statuses) = j.statuses() {
-                parser.set_last_statuses(statuses);
-                parser.libdata_mut().status_count += 1;
-            } else if j.flags().negate {
-                // Special handling for `not set var (substitution)`.
-                // If there is no status, but negation was requested,
-                // take the last status and negate it.
-                let mut last_statuses = parser.last_statuses();
-                last_statuses.status = if last_statuses.status == 0 { 1 } else { 0 };
-                parser.set_last_statuses(last_statuses);
-            }
-        }
-    } else {
-        run_internal_process(p, outdata, errdata, ios);
+    flogf!(
+        exec_job_status,
+        "Set status of job %d (%s) to %d",
+        j.job_id(),
+        j.preview(),
+        p.status().status_value()
+    );
+    if let Some(statuses) = j.statuses() {
+        parser.set_last_statuses(statuses);
+        parser.libdata_mut().status_count += 1;
+    } else if j.flags().negate {
+        // Special handling for `not set var (substitution)`.
+        // If there is no status, but negation was requested, take the last status and negate it.
+        let mut last_statuses = parser.last_statuses();
+        last_statuses.status = if last_statuses.status == 0 { 1 } else { 0 };
+        parser.set_last_statuses(last_statuses);
     }
 }
 
@@ -1155,7 +1021,7 @@ pub(crate) fn delivered_value_transfers(
     }
 }
 
-/// The buffered output a builtin stage writes after its operation returns.
+/// The output a builtin stage writes after its operation returns.
 #[derive(Clone)]
 pub(crate) struct TaskWriteOperation {
     /// The transfers in the order the builtin produced them.
@@ -1279,7 +1145,6 @@ pub(crate) struct PendingStage {
     pub(crate) evaluation_io: IoChain,
     /// The pipe whose reader is the stage after this one, when the job has one.
     pub(crate) output_pipe: Option<Arc<OwnedFd>>,
-    pub piped_output_needs_buffering: bool,
     pub variable_assignments: Vec<crate::proc::ConcreteAssignment>,
 }
 
@@ -1335,7 +1200,6 @@ pub(crate) fn launch_stage(
     block_io: IoChain,
     pipes: PartialPipes,
     deferred_pipes: &PartialPipes,
-    is_deferred_run: bool,
 ) -> Result<Option<PendingStage>, ()> {
     trace_if_enabled_with_args(parser, L!(""), p.argv());
     let output_pipe = if p.is_last_in_job {
@@ -1371,8 +1235,6 @@ pub(crate) fn launch_stage(
 
     p.check_generations_before_launch();
 
-    let piped_output_needs_buffering =
-        !p.is_last_in_job && !is_deferred_run && (!p.evaluates_builtin() || p.is_eval_builtin());
     let assignments = p.variable_assignments.clone();
     let process_index = j
         .processes()
@@ -1407,7 +1269,6 @@ pub(crate) fn launch_stage(
             chain,
             evaluation_io,
             output_pipe,
-            piped_output_needs_buffering,
             variable_assignments: assignments,
         })),
         ProcessType::Function { props } => {
@@ -1419,7 +1280,6 @@ pub(crate) fn launch_stage(
                 chain,
                 evaluation_io,
                 output_pipe,
-                piped_output_needs_buffering,
                 variable_assignments: assignments,
             }))
         }
@@ -1428,7 +1288,6 @@ pub(crate) fn launch_stage(
             chain,
             evaluation_io,
             output_pipe,
-            piped_output_needs_buffering,
             variable_assignments: assignments,
         })),
     }

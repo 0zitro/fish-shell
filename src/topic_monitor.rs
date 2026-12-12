@@ -39,7 +39,6 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 pub enum Topic {
     SigHupIntTerm = 0, // Corresponds to both SIGHUP and SIGINT signals.
     SigChld = 1,       // Corresponds to SIGCHLD signal.
-    InternalExit = 2,  // Corresponds to an internal process exit.
 }
 
 pub type Generation = u64;
@@ -48,7 +47,6 @@ pub type Generation = u64;
 pub struct GenerationsList {
     pub sighupintterm: Generation,
     pub sigchld: Generation,
-    pub internal_exit: Generation,
 }
 
 impl FloggableDebug for Topic {}
@@ -66,7 +64,6 @@ impl GenerationsList {
         GenerationsList {
             sighupintterm: INVALID_GENERATION,
             sigchld: INVALID_GENERATION,
-            internal_exit: INVALID_GENERATION,
         }
     }
 
@@ -91,7 +88,6 @@ impl GenerationsList {
         match topic {
             Topic::SigHupIntTerm => self.sighupintterm = value,
             Topic::SigChld => self.sigchld = value,
-            Topic::InternalExit => self.internal_exit = value,
         }
     }
 
@@ -100,13 +96,12 @@ impl GenerationsList {
         match topic {
             Topic::SigHupIntTerm => self.sighupintterm,
             Topic::SigChld => self.sigchld,
-            Topic::InternalExit => self.internal_exit,
         }
     }
 
     /// Return ourselves as an array.
-    pub fn as_array(&self) -> [Generation; 3] {
-        [self.sighupintterm, self.sigchld, self.internal_exit]
+    pub fn as_array(&self) -> [Generation; 2] {
+        [self.sighupintterm, self.sigchld]
     }
 }
 
@@ -418,16 +413,6 @@ impl TopicMonitor {
                 data.current.sigchld
             );
         }
-        if changed_topic_bits & topic_to_bit(Topic::InternalExit) != 0 {
-            data.current.internal_exit += 1;
-            flog!(
-                topic_monitor,
-                "Updating topic",
-                Topic::InternalExit,
-                "to",
-                data.current.internal_exit
-            );
-        }
         // Report our change.
         self.data_notifier_.notify_all();
         data.current
@@ -558,10 +543,7 @@ impl TopicMonitor {
     /// Return true if some topic changed, false if none did.
     /// On a true return, this updates the generation list `gens`.
     pub fn check(&self, gens: &mut GenerationsList, wait: bool) -> bool {
-        if gens.sighupintterm == INVALID_GENERATION
-            && gens.sigchld == INVALID_GENERATION
-            && gens.internal_exit == INVALID_GENERATION
-        {
+        if gens.sighupintterm == INVALID_GENERATION && gens.sigchld == INVALID_GENERATION {
             return false;
         }
 
@@ -571,7 +553,6 @@ impl TopicMonitor {
             // Load the topic list and see if anything has changed.
             changed |= bump_gen(&mut gens.sighupintterm, current.sighupintterm);
             changed |= bump_gen(&mut gens.sigchld, current.sigchld);
-            changed |= bump_gen(&mut gens.internal_exit, current.internal_exit);
 
             // If we're not waiting, or something changed, then we're done.
             if !wait || changed {

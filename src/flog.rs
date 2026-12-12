@@ -103,10 +103,6 @@ pub mod categories {
 
         (proc_termowner, "proc-termowner", "Terminal ownership events");
 
-        (proc_internal_proc, "proc-internal-proc", "Internal (non-forked) process events");
-
-        (proc_reap_internal, "proc-reap-internal", "Reaping internal (non-forked) processes");
-
         (proc_reap_external, "proc-reap-external", "Reaping external (forked) processes");
         (proc_pgroup, "proc-pgroup", "Process groups");
 

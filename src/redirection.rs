@@ -112,29 +112,6 @@ impl Dup2List {
         &self.actions
     }
 
-    /// Return the fd ultimately dup'd to a target fd, or -1 if the target is closed.
-    /// For example, if target fd is 1, and we have a dup2 chain 5->3 and 3->1, then we will
-    /// return 5. If the target is not referenced in the chain, returns target.
-    pub fn fd_for_target_fd(&self, target: RawFd) -> RawFd {
-        // Paranoia.
-        if target < 0 {
-            return target;
-        }
-        // Note we can simply walk our action list backwards, looking for src -> target dups.
-        let mut cursor = target;
-        for action in self.actions.iter().rev() {
-            if action.target == cursor {
-                // cursor is replaced by action.src
-                cursor = action.src;
-            } else if action.src == cursor && action.target < 0 {
-                // cursor is closed.
-                cursor = -1;
-                break;
-            }
-        }
-        cursor
-    }
-
     /// Append a dup2 action.
     pub fn add_dup2(&mut self, src: RawFd, target: RawFd) {
         assert!(src >= 0 && target >= 0, "Invalid fd in add_dup2");
@@ -174,28 +151,5 @@ mod tests {
         let act2 = list.get_actions()[1];
         assert_eq!(act2.src, 19);
         assert_eq!(act2.target, 3);
-    }
-
-    #[test]
-    fn test_dup2s_fd_for_target_fd() {
-        let mut chain = IoChain::new();
-        // note io_fd_t params are backwards from dup2.
-        chain.push(Arc::new(IoClose::new(10)));
-        chain.push(Arc::new(IoFd::new(9, 10)));
-        chain.push(Arc::new(IoFd::new(5, 8)));
-        chain.push(Arc::new(IoFd::new(1, 4)));
-        chain.push(Arc::new(IoFd::new(3, 5)));
-        let list = dup2_list_resolve_chain(&chain);
-
-        assert_eq!(list.fd_for_target_fd(3), 8);
-        assert_eq!(list.fd_for_target_fd(5), 8);
-        assert_eq!(list.fd_for_target_fd(8), 8);
-        assert_eq!(list.fd_for_target_fd(1), 4);
-        assert_eq!(list.fd_for_target_fd(4), 4);
-        assert_eq!(list.fd_for_target_fd(100), 100);
-        assert_eq!(list.fd_for_target_fd(0), 0);
-        assert_eq!(list.fd_for_target_fd(-1), -1);
-        assert_eq!(list.fd_for_target_fd(9), -1);
-        assert_eq!(list.fd_for_target_fd(10), -1);
     }
 }

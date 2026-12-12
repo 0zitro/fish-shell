@@ -8,7 +8,7 @@ use crate::{
     common::{WSL, is_windows_subsystem_for_linux},
     env::Statuses,
     event::{self, Event},
-    flog::{flog, flogf},
+    flog::flogf,
     function::FunctionProperties,
     global_safety::RelaxedAtomicBool,
     io::IoChain,
@@ -236,55 +236,6 @@ impl ProcStatus {
     }
 }
 
-/// A structure representing a "process" internal to fish. This is backed by a pthread instead of a
-/// separate process.
-pub struct InternalProc {
-    /// An identifier for internal processes.
-    /// This is used for logging purposes only.
-    internal_proc_id: u64,
-
-    /// If the process has exited, its status code.
-    /// Note the presence of a ProcStatus (even if empty) indicates that this process
-    /// has exited.
-    status: OnceLock<ProcStatus>,
-}
-
-impl InternalProc {
-    pub fn new() -> Self {
-        static NEXT_PROC_ID: AtomicU64 = AtomicU64::new(0);
-        Self {
-            internal_proc_id: NEXT_PROC_ID.fetch_add(1, Ordering::SeqCst),
-            status: OnceLock::new(),
-        }
-    }
-
-    /// Return if this process has exited.
-    pub fn exited(&self) -> bool {
-        self.status.get().is_some()
-    }
-
-    /// Mark this process as having exited with the given `status`.
-    pub fn mark_exited(&self, status: ProcStatus) {
-        self.status.set(status).expect("Status already set");
-        topic_monitor::principal().post(Topic::InternalExit);
-        flog!(
-            proc_internal_proc,
-            "Internal proc",
-            self.internal_proc_id,
-            "exited with status",
-            status.status_value()
-        );
-    }
-
-    pub fn get_status(&self) -> ProcStatus {
-        *self.status.get().expect("Process has not exited")
-    }
-
-    pub fn get_id(&self) -> u64 {
-        self.internal_proc_id
-    }
-}
-
 /// A type-safe equivalent to [`libc::pid_t`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialOrd, PartialEq, Hash)]
 pub struct Pid(NonZeroU32);
@@ -388,9 +339,6 @@ pub struct Process {
 
     /// The task this stage evaluates, when it is a task stage.
     pub(crate) task_id: OnceLock<TaskId>,
-
-    /// If we are an "internal process," that process.
-    pub internal_proc: RefCell<Option<Arc<InternalProc>>>,
 
     /// File descriptor that pipe output should bind to.
     pub pipe_write_fd: RawFd,
@@ -549,10 +497,6 @@ impl Process {
     /// Return whether this process evaluates a builtin command, directly or as a task stage.
     pub fn evaluates_builtin(&self) -> bool {
         matches!(self.typ, ProcessType::Builtin)
-    }
-    /// Return whether this process evaluates the `eval` builtin.
-    pub(crate) fn is_eval_builtin(&self) -> bool {
-        self.evaluates_builtin() && self.argv0().is_some_and(|name| name == L!("eval"))
     }
     pub fn is_external(&self) -> bool {
         matches!(self.typ, ProcessType::External)
@@ -1955,11 +1899,6 @@ pub(crate) fn process_mark_finished_children(
                 reapgens.sigchld = reapgens.sigchld.min(procgens.sigchld);
                 reapgens.sighupintterm = reapgens.sighupintterm.min(procgens.sighupintterm);
             }
-            if proc.internal_proc.borrow().is_some() {
-                // Reaps with an internal process.
-                reapgens.internal_exit = reapgens.internal_exit.min(procgens.internal_exit);
-                reapgens.sighupintterm = reapgens.sighupintterm.min(procgens.sighupintterm);
-            }
         }
     }
 
@@ -2055,50 +1994,6 @@ pub(crate) fn process_mark_finished_children(
                     }
                 );
             }
-        }
-    }
-
-    // We are done reaping pids.
-    // Reap internal processes.
-    for j in parser.jobs() {
-        for proc in j.processes() {
-            // Does this proc have an internal process that is reapable?
-            if proc.internal_proc.borrow().is_none() || !j.can_reap(proc) {
-                continue;
-            }
-            // Always update the signal hup/int gen.
-            let mut procgens = proc.gens.get();
-            procgens.sighupintterm = reapgens.sighupintterm;
-            let got_new_internal_exit = procgens.internal_exit != reapgens.internal_exit;
-            if got_new_internal_exit {
-                procgens.internal_exit = reapgens.internal_exit;
-            }
-            proc.gens.set(procgens);
-
-            // Nothing to do if we did not get a new internal exit.
-            if !got_new_internal_exit {
-                continue;
-            }
-
-            // Keep the borrow so we don't keep borrowing again and again and unwrapping again and
-            // again below.
-            let borrow = proc.internal_proc.borrow();
-            let internal_proc = borrow.as_ref().unwrap();
-            // Has the process exited?
-            if !internal_proc.exited() {
-                continue;
-            }
-
-            // The process gets the status from its internal proc.
-            let status = internal_proc.get_status();
-            handle_child_status(j, proc, status);
-            flogf!(
-                proc_reap_internal,
-                "Reaped internal process '%s' (id %u, status %d)",
-                proc.argv0().unwrap(),
-                internal_proc.get_id(),
-                proc.status().status_value(),
-            );
         }
     }
 }

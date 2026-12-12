@@ -12,7 +12,7 @@ use crate::event::{Event, EventHandler};
 use crate::exec::{PartialPipes, PendingStage, TaskWriteOperation};
 use crate::expand::Expansion;
 use crate::function::{FunctionProperties, FunctionStore, PendingAutoload};
-use crate::io::{IoBufferfill, IoChain};
+use crate::io::IoChain;
 use crate::parse_execution::{ArgumentExpansion, AssignmentExpansion, EndExecutionReason};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{BlockId, BlockType, ScopedData};
@@ -390,9 +390,6 @@ pub(crate) struct StageFrame {
 
     /// The job group nested jobs reuse before the stage started.
     pub(crate) job_group_before: Option<Option<crate::proc::JobGroupRef>>,
-
-    /// The capture a block or function stage writes into before its consumers run.
-    pub(crate) output_bufferfill: Option<Arc<IoBufferfill>>,
 
     /// The parsed source the stage was built from.
     pub(crate) parsed_source: ParsedSourceRef,
