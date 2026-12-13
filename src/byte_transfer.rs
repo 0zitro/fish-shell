@@ -349,9 +349,53 @@ mod tests {
         if let Some(capacity) = capacity {
             // SAFETY: the descriptor is an open pipe; F_SETPIPE_SZ only sets its capacity.
             let result = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETPIPE_SZ, capacity) };
-            assert!(result >= 0, "the pipe capacity is set");
+            assert!(
+                result >= 0,
+                "the pipe capacity {capacity} is set: {}",
+                std::io::Error::last_os_error()
+            );
         }
         (read, write)
+    }
+
+    /// A run fed into a transfer's source pipe as the transfer drains it.
+    ///
+    /// A pipe holds only its capacity, so a run longer than the capacity cannot be placed in it at
+    /// once; the feeder writes the next part whenever the transfer waits for the source, and closes
+    /// the write end once the whole run is fed.
+    struct SourceFeed {
+        write: Option<OwnedFd>,
+        data: Vec<u8>,
+        fed: usize,
+    }
+
+    impl SourceFeed {
+        fn new(data: Vec<u8>, write: OwnedFd) -> SourceFeed {
+            SourceFeed {
+                write: Some(write),
+                data,
+                fed: 0,
+            }
+        }
+
+        /// Write the next part of the run, or close the write end once the run is fed.
+        fn feed(&mut self) {
+            let Some(write) = self.write.as_ref() else {
+                panic!("the transfer waits for a source whose run is fed");
+            };
+            if self.fed == self.data.len() {
+                self.write = None;
+                return;
+            }
+            let end = (self.fed + TRANSFER_CHUNK).min(self.data.len());
+            let count = nix::unistd::write(write, &self.data[self.fed..end])
+                .expect("the source pipe takes the next part");
+            assert!(count > 0, "the source pipe takes the next part");
+            self.fed += count;
+            if self.fed == self.data.len() {
+                self.write = None;
+            }
+        }
     }
 
     /// Read the bytes the pipe holds now, without waiting.
@@ -412,15 +456,17 @@ mod tests {
     /// Move every byte of `transfer` into the pipe whose read end is `read`, draining on `seed`'s
     /// schedule, and return the byte sequence the sink received.
     ///
-    /// `expected` is the source's sequence: after every drain the sink's bytes are a prefix of it, so
-    /// a byte that arrives early, late or twice fails at the step that produced it, not only at the
-    /// end.
+    /// `feed` supplies a source whose pipe cannot hold the whole run; it writes the next part when
+    /// the transfer waits for the source. `expected` is the source's sequence: after every drain the
+    /// sink's bytes are a prefix of it, so a byte that arrives early, late or twice fails at the
+    /// step that produced it, not only at the end.
     fn move_all(
         mut transfer: ByteTransfer,
         read: &OwnedFd,
         capacity: usize,
         seed: u64,
         expected: &[u8],
+        mut feed: Option<&mut SourceFeed>,
     ) -> Vec<u8> {
         let mut schedule = DrainSchedule::new(seed);
         let mut moved = Vec::new();
@@ -438,19 +484,20 @@ mod tests {
                     );
                     return moved;
                 }
-                TransferStep::Wait(wait) => {
-                    assert_eq!(
-                        wait.readiness,
-                        Readiness::Writable,
-                        "a full sink is the wait"
-                    );
-                    let limit = schedule.next(capacity);
-                    moved.extend(drain_at_most(read, limit));
-                    assert!(
-                        expected.starts_with(&moved),
-                        "the sink receives the source's sequence in order and once"
-                    );
-                }
+                TransferStep::Wait(wait) => match wait.readiness {
+                    Readiness::Writable => {
+                        let limit = schedule.next(capacity);
+                        moved.extend(drain_at_most(read, limit));
+                        assert!(
+                            expected.starts_with(&moved),
+                            "the sink receives the source's sequence in order and once"
+                        );
+                    }
+                    Readiness::Readable => {
+                        let feed = feed.as_mut().expect("only a fed source waits for its source");
+                        feed.feed();
+                    }
+                },
                 TransferStep::Failed(failure) => panic!("the transfer failed: {failure:?}"),
             }
         }
@@ -459,6 +506,23 @@ mod tests {
     /// A run of bytes with a non-repeating content pattern.
     fn bytes(len: usize) -> Vec<u8> {
         (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    /// Assert the sink delivered `expected`, reporting the first difference rather than the bytes.
+    fn assert_delivered(delivered: &[u8], expected: &[u8], message: &str) {
+        if delivered == expected {
+            return;
+        }
+        let first = delivered
+            .iter()
+            .zip(expected)
+            .position(|(delivered, expected)| delivered != expected)
+            .unwrap_or_else(|| delivered.len().min(expected.len()));
+        panic!(
+            "{message}: delivered {} bytes, expected {}; the first difference is at {first}",
+            delivered.len(),
+            expected.len(),
+        );
     }
 
     #[test]
@@ -493,15 +557,14 @@ mod tests {
                         capacity,
                         seed,
                         &data,
+                        None,
                     );
-                    assert_eq!(moved, data, "a memory source keeps every byte in order");
+                    assert_delivered(&moved, &data, "a memory source keeps every byte in order");
 
+                    // The source pipe is fed as the transfer drains it, so the run may be longer
+                    // than the pipe's capacity and the varied capacity is the sink's.
                     let (source_read, source_write) = pipe_with(None);
-                    if length > 0 {
-                        nix::unistd::write(source_write.as_fd(), &data)
-                            .expect("the source pipe takes the data");
-                    }
-                    drop(source_write);
+                    let mut feed = SourceFeed::new(data.clone(), source_write);
                     let (read, write) = pipe_with(Some(capacity_fd));
                     let moved = move_all(
                         ByteTransfer::descriptor(
@@ -512,8 +575,13 @@ mod tests {
                         capacity,
                         seed,
                         &data,
+                        Some(&mut feed),
                     );
-                    assert_eq!(moved, data, "a descriptor source keeps every byte in order");
+                    assert_delivered(
+                        &moved,
+                        &data,
+                        "a descriptor source keeps every byte in order",
+                    );
                 }
             }
         }
@@ -539,8 +607,9 @@ mod tests {
                 TRANSFER_CHUNK,
                 7,
                 &long[..cut],
+                None,
             );
-            assert_eq!(moved, long[..cut], "the transfer's prefix at cut {cut}");
+            assert_delivered(&moved, &long[..cut], "the transfer's prefix at the cut");
         }
     }
 
@@ -570,22 +639,26 @@ mod tests {
     #[test]
     fn test_descriptor_transfer_discards_every_byte() {
         let data = bytes(10_000);
+        let expected = data.len();
         let (read, write) = pipe_with(None);
-        nix::unistd::write(write.as_fd(), &data).expect("the pipe takes the data");
-        drop(write);
+        let mut feed = SourceFeed::new(data, write);
         let mut transfer = ByteTransfer::descriptor(read.as_raw_fd(), TransferSink::Discard);
         let mut completed = false;
-        for _ in 0..64 {
+        for _ in 0..1000 {
             match transfer.step() {
                 TransferStep::Complete => {
                     completed = true;
                     break;
                 }
-                TransferStep::Wait(_) => continue,
+                TransferStep::Wait(wait) => match wait.readiness {
+                    Readiness::Readable => feed.feed(),
+                    Readiness::Writable => panic!("a discard sink is always writable"),
+                },
                 other => panic!("a discard transfer failed: {other:?}"),
             }
         }
         assert!(completed, "the transfer reaches the source's end of file");
+        assert_eq!(feed.fed, expected, "the transfer consumes the whole run");
         assert!(drain(&read).is_empty(), "the transfer drains the source");
     }
 
