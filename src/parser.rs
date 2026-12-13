@@ -2137,6 +2137,26 @@ impl Parser {
             })
     }
 
+    /// Return the job and process index of the stage the current task evaluates.
+    pub(crate) fn current_stage_process(&self) -> Option<(Rc<Job>, usize)> {
+        let job_id = self.current_stage_job()?;
+        let job = self.job_with_internal_id(job_id)?;
+        let task = self.current_task();
+        let process_index = if task.stage().is_some() {
+            job.processes()
+                .iter()
+                .position(|process| process.task_id.get() == Some(&self.current_task_id()))?
+        } else {
+            task.frames().iter().rev().find_map(|frame| match frame {
+                Frame::Stage(stage) if stage.job.internal_job_id == job_id => {
+                    Some(stage.stage.process_index)
+                }
+                _ => None,
+            })?
+        };
+        Some((job, process_index))
+    }
+
     /// Return the job of the stage the enclosing task evaluates in place, while its builtin runs.
     pub(crate) fn pending_stage_job(&self) -> Option<InternalJobId> {
         self.pending_stage_job

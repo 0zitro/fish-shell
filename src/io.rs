@@ -8,10 +8,11 @@ use crate::{
     prelude::*,
     proc::JobGroupRef,
     redirection::{RedirectionMode, RedirectionSpecList},
+    signal::SigChecker,
     wutil::{perror_io, perror_nix, unescape_bytes_and_write_to_fd, wdirname, wstat},
 };
 use fish_util::perror;
-use fish_widestring::{bytes2wcstring, wcs2bytes};
+use fish_widestring::{bytes2wcstring, str2bytes_callback, wcs2bytes};
 use libc::STDOUT_FILENO;
 use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
 use std::{
@@ -754,6 +755,21 @@ pub enum OutputStream {
     Fd(FdOutputStream),
     String(StringOutputStream),
     Buffered(BufferedOutputStream),
+    /// A descriptor a foreground stage writes through as the builtin produces the bytes.
+    Direct(DirectOutputStream),
+    /// The bytes a builtin produced for a descriptor the stage's write operation writes later.
+    Deferred(DeferredOutputStream),
+}
+
+/// How the writes of an output stream ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WriteOutcome {
+    /// Every byte was written.
+    Complete,
+    /// A write found the consumer gone.
+    TransportEnded,
+    /// A write failed for a reason that belongs to the command.
+    Failed,
 }
 
 impl OutputStream {
@@ -761,7 +777,23 @@ impl OutputStream {
     pub fn fd(&self) -> Option<RawFd> {
         match self {
             OutputStream::Fd(stream) => Some(stream.fd()),
-            OutputStream::Null | OutputStream::String(_) | OutputStream::Buffered(_) => None,
+            OutputStream::Null
+            | OutputStream::String(_)
+            | OutputStream::Buffered(_)
+            | OutputStream::Direct(_)
+            | OutputStream::Deferred(_) => None,
+        }
+    }
+
+    /// Return how the stream's writes ended.
+    pub(crate) fn write_outcome(&self) -> WriteOutcome {
+        match self {
+            OutputStream::Direct(stream) => stream.write_outcome(),
+            OutputStream::Fd(stream) => stream.write_outcome(),
+            OutputStream::Null
+            | OutputStream::String(_)
+            | OutputStream::Buffered(_)
+            | OutputStream::Deferred(_) => WriteOutcome::Complete,
         }
     }
 
@@ -771,7 +803,11 @@ impl OutputStream {
     pub fn contents(&self) -> &wstr {
         match self {
             OutputStream::String(stream) => stream.contents(),
-            OutputStream::Null | OutputStream::Fd(_) | OutputStream::Buffered(_) => L!(""),
+            OutputStream::Null
+            | OutputStream::Fd(_)
+            | OutputStream::Buffered(_)
+            | OutputStream::Direct(_)
+            | OutputStream::Deferred(_) => L!(""),
         }
     }
 
@@ -780,9 +816,11 @@ impl OutputStream {
     pub fn take(self) -> WString {
         match self {
             OutputStream::String(stream) => stream.take(),
-            OutputStream::Null | OutputStream::Fd(_) | OutputStream::Buffered(_) => {
-                WString::default()
-            }
+            OutputStream::Null
+            | OutputStream::Fd(_)
+            | OutputStream::Buffered(_)
+            | OutputStream::Direct(_)
+            | OutputStream::Deferred(_) => WString::default(),
         }
     }
 
@@ -792,7 +830,10 @@ impl OutputStream {
         match self {
             OutputStream::Fd(stream) => stream.flush_and_check_error(),
             OutputStream::Buffered(stream) => stream.flush_and_check_error(),
-            OutputStream::Null | OutputStream::String(_) => STATUS_CMD_OK,
+            OutputStream::Direct(stream) => stream.flush_and_check_error(),
+            OutputStream::Null | OutputStream::String(_) | OutputStream::Deferred(_) => {
+                STATUS_CMD_OK
+            }
         }
     }
 
@@ -803,6 +844,8 @@ impl OutputStream {
             OutputStream::Fd(stream) => stream.append(s),
             OutputStream::String(stream) => stream.append(s),
             OutputStream::Buffered(stream) => stream.append(s),
+            OutputStream::Direct(stream) => stream.append(s),
+            OutputStream::Deferred(stream) => stream.append(s),
         }
     }
 
@@ -823,7 +866,11 @@ impl OutputStream {
     ) -> bool {
         match self {
             OutputStream::Buffered(stream) => stream.append_with_separation(s, typ, want_newline),
-            OutputStream::Fd(_) | OutputStream::Null | OutputStream::String(_) => {
+            OutputStream::Fd(_)
+            | OutputStream::Null
+            | OutputStream::String(_)
+            | OutputStream::Direct(_)
+            | OutputStream::Deferred(_) => {
                 if typ == SeparationType::Explicitly && want_newline {
                     self.appendln(s)
                 } else {
@@ -887,6 +934,14 @@ impl FdOutputStream {
             STATUS_CMD_OK
         }
     }
+
+    fn write_outcome(&self) -> WriteOutcome {
+        if self.errored {
+            WriteOutcome::Failed
+        } else {
+            WriteOutcome::Complete
+        }
+    }
 }
 
 /// A simple output stream which buffers into a wcstring.
@@ -940,6 +995,147 @@ impl BufferedOutputStream {
             return STATUS_READ_TOO_MUCH;
         }
         0
+    }
+}
+
+/// An output stream that writes to a descriptor as the builtin produces the bytes.
+///
+/// The descriptor has no reader in this shell that can wait for the writer to yield, so a blocking
+/// write blocks only the writing task and the descriptor's own buffer is the only buffer. A write
+/// that finds the consumer gone is the stage's transport end and not the command's failure; any
+/// other write error is the command's own and is diagnosed here.
+pub struct DirectOutputStream {
+    fd: RawFd,
+    /// Whether the descriptor is a pipe, whose reader may go away while the builtin writes.
+    pipe: bool,
+    outcome: WriteOutcome,
+}
+
+impl DirectOutputStream {
+    /// Write through `fd`, whose kind decides whether the reader is polled for before each write.
+    pub fn new(fd: RawFd, pipe: bool) -> Self {
+        assert!(fd >= 0, "Invalid fd");
+        DirectOutputStream {
+            fd,
+            pipe,
+            outcome: WriteOutcome::Complete,
+        }
+    }
+
+    fn write_outcome(&self) -> WriteOutcome {
+        self.outcome
+    }
+
+    /// Return whether the pipe has no reader left.
+    fn reader_is_gone(&self) -> bool {
+        let mut descriptor = libc::pollfd {
+            fd: self.fd,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: `poll(2)` reads the descriptor array and writes only its `revents` fields.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        ready > 0 && (descriptor.revents & (libc::POLLERR | libc::POLLHUP)) != 0
+    }
+
+    /// Write `bytes`, classifying a failure.
+    fn write_bytes(&mut self, sigcheck: &mut SigChecker, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            // SAFETY: the descriptor is the stage's destination and stays open for the write.
+            match nix::unistd::write(unsafe { BorrowedFd::borrow_raw(self.fd) }, bytes) {
+                Ok(amount) => bytes = &bytes[amount..],
+                Err(err) => {
+                    match err {
+                        Errno::EINTR => {
+                            // An interrupt the user asked for aborts the write silently, as it does
+                            // for a builtin whose output a pager stopped reading.
+                            if !sigcheck.check() {
+                                continue;
+                            }
+                            self.outcome = WriteOutcome::Failed;
+                        }
+                        Errno::EPIPE => self.outcome = WriteOutcome::TransportEnded,
+                        other => {
+                            perror_nix("write", other);
+                            self.outcome = WriteOutcome::Failed;
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn append(&mut self, s: impl IntoCharIter) -> bool {
+        if self.outcome != WriteOutcome::Complete {
+            return false;
+        }
+        if self.pipe && self.reader_is_gone() {
+            self.outcome = WriteOutcome::TransportEnded;
+            return false;
+        }
+        let mut accum = [0_u8; 512];
+        let mut accum_len = 0;
+        let mut sigcheck = SigChecker::new_sighupintterm();
+        let written = str2bytes_callback(s, |bytes: &[u8]| {
+            if accum_len + bytes.len() > accum.len() {
+                if !self.write_bytes(&mut sigcheck, &accum[..accum_len]) {
+                    return false;
+                }
+                accum_len = 0;
+            }
+            if accum_len + bytes.len() <= accum.len() {
+                accum[accum_len..accum_len + bytes.len()].copy_from_slice(bytes);
+                accum_len += bytes.len();
+                true
+            } else {
+                self.write_bytes(&mut sigcheck, bytes)
+            }
+        });
+        if !written {
+            return false;
+        }
+        if accum_len > 0 {
+            self.write_bytes(&mut sigcheck, &accum[..accum_len])
+        } else {
+            true
+        }
+    }
+
+    fn flush_and_check_error(&mut self) -> libc::c_int {
+        match self.outcome {
+            WriteOutcome::Complete => STATUS_CMD_OK,
+            WriteOutcome::TransportEnded | WriteOutcome::Failed => STATUS_CMD_ERROR,
+        }
+    }
+}
+
+/// The bytes a builtin wrote for a descriptor that the stage's write operation writes afterwards.
+///
+/// The bytes are kept narrow: the wide characters are encoded once, and the write operation takes
+/// them without a second conversion.
+#[derive(Default)]
+pub struct DeferredOutputStream {
+    bytes: Vec<u8>,
+}
+
+impl DeferredOutputStream {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    /// Return the bytes to write.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    fn append(&mut self, s: impl IntoCharIter) -> bool {
+        str2bytes_callback(s, |bytes: &[u8]| {
+            self.bytes.extend_from_slice(bytes);
+            true
+        });
+        true
     }
 }
 
@@ -1026,4 +1222,50 @@ static FD_MONITOR: LazyLock<FdMonitor> = LazyLock::new(FdMonitor::new);
 
 pub fn fd_monitor() -> &'static FdMonitor {
     &FD_MONITOR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::prelude::test_init;
+    use nix::unistd::pipe;
+
+    /// Return the bytes a pipe holds now.
+    fn drain(read: &OwnedFd) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 64];
+        let count = nix::unistd::read(read, &mut bytes).expect("a pipe read");
+        bytes.truncate(count);
+        bytes
+    }
+
+    /// A direct stream writes its bytes through the descriptor as they are produced.
+    #[test]
+    fn direct_stream_writes_through_its_descriptor() {
+        test_init();
+        let (read, write) = pipe().expect("a pipe");
+        let mut stream = DirectOutputStream::new(write.as_raw_fd(), true);
+        assert!(stream.append(L!("hello")));
+        assert_eq!(stream.write_outcome(), WriteOutcome::Complete);
+        assert_eq!(drain(&read), wcs2bytes(L!("hello")));
+    }
+
+    /// A write that finds the consumer gone is the stage's transport end, not a write failure.
+    #[test]
+    fn direct_stream_reports_a_gone_consumer_as_transport() {
+        let (read, write) = pipe().expect("a pipe");
+        drop(read);
+        let mut stream = DirectOutputStream::new(write.as_raw_fd(), true);
+        assert!(!stream.append(L!("hello")));
+        assert_eq!(stream.write_outcome(), WriteOutcome::TransportEnded);
+        assert_eq!(stream.flush_and_check_error(), STATUS_CMD_ERROR);
+    }
+
+    /// The bytes a builtin produced for its stage's write operation are the bytes it wrote.
+    #[test]
+    fn deferred_stream_keeps_the_produced_bytes() {
+        let mut stream = DeferredOutputStream::new();
+        stream.append(L!("hello"));
+        stream.append(L!(" world"));
+        assert_eq!(stream.into_bytes(), wcs2bytes(L!("hello world")));
+    }
 }

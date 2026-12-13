@@ -27,8 +27,8 @@ use crate::fork_exec::{
 use crate::function::FunctionProperties;
 use crate::io::IoBuffer;
 use crate::io::{
-    BufferedOutputStream, IoBufferfill, IoChain, IoClose, IoDataRef, IoFd, IoMode, IoPipe,
-    IoStreams, OutputStream, SeparatedBuffer, SeparationType, StringOutputStream,
+    BufferedOutputStream, DeferredOutputStream, DirectOutputStream, IoBufferfill, IoChain, IoClose,
+    IoDataRef, IoFd, IoMode, IoPipe, IoStreams, OutputStream, SeparatedBuffer, SeparationType,
 };
 use crate::nix::isatty;
 use crate::null_terminated_array::OwningNullTerminatedArray;
@@ -849,6 +849,142 @@ pub(crate) fn captured_destinations(io_chain: &IoChain) -> [CaptureDestination; 
     ]
 }
 
+/// How a builtin stage writes one of its descriptors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WritePolicy {
+    /// The builtin writes each chunk through the descriptor as it produces it.
+    Direct,
+    /// The stage's write operation writes the bytes after the builtin returns.
+    Deferred,
+}
+
+/// How a builtin stage writes its standard output and standard error.
+#[derive(Clone, Copy)]
+pub(crate) struct StageOutputPolicy {
+    /// The policy of the stage's standard output.
+    pub(crate) out: WritePolicy,
+    /// The policy of the stage's standard error.
+    pub(crate) err: WritePolicy,
+}
+
+impl StageOutputPolicy {
+    /// The policy of a stage whose output its write operation writes.
+    pub(crate) fn deferred() -> Self {
+        StageOutputPolicy {
+            out: WritePolicy::Deferred,
+            err: WritePolicy::Deferred,
+        }
+    }
+}
+
+/// The kind of destination a descriptor names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescriptorKind {
+    /// A regular file or a device, which has no reader that can wait for the writer.
+    File,
+    /// A pipe, whose reader may be a task of this shell or another process.
+    Pipe,
+    /// A destination this shell does not write through: a socket, a directory, or none.
+    Other,
+}
+
+/// Return the kind of destination `fd` names.
+fn descriptor_kind(fd: RawFd) -> DescriptorKind {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat(2)` reads only the descriptor number and writes the structure it is given.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return DescriptorKind::Other;
+    }
+    // SAFETY: `fstat` succeeded, so it initialised the structure.
+    let stat = unsafe { stat.assume_init() };
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFREG | libc::S_IFCHR | libc::S_IFBLK => DescriptorKind::File,
+        libc::S_IFIFO => DescriptorKind::Pipe,
+        _ => DescriptorKind::Other,
+    }
+}
+
+/// Decide how a builtin stage's descriptors are written.
+///
+/// A write through a descriptor whose consumer does not wait for the writing task to yield blocks
+/// only that task, so the descriptor's own buffer is the only buffer and the stage's output is not
+/// materialised. A pipe whose reader the shell evaluates would deadlock a blocking write, and a
+/// background job's pipe must not block the shell, so those are written by the stage's write
+/// operation instead.
+pub(crate) fn stage_output_policy(
+    job: &Job,
+    process: &Process,
+    io_chain: &IoChain,
+) -> StageOutputPolicy {
+    let [_, out, err] = captured_destinations(io_chain);
+    StageOutputPolicy {
+        out: write_policy(job, process, io_chain, &out),
+        err: write_policy(job, process, io_chain, &err),
+    }
+}
+
+/// Decide how the stage writes `destination`.
+fn write_policy(
+    job: &Job,
+    process: &Process,
+    io_chain: &IoChain,
+    destination: &CaptureDestination,
+) -> WritePolicy {
+    let CaptureDestination::Descriptor(fd) = destination else {
+        return WritePolicy::Deferred;
+    };
+    match descriptor_kind(*fd) {
+        DescriptorKind::File => WritePolicy::Direct,
+        DescriptorKind::Pipe
+            if job.is_foreground() && pipe_reader_is_process(job, process, io_chain, *fd) =>
+        {
+            WritePolicy::Direct
+        }
+        DescriptorKind::Pipe | DescriptorKind::Other => WritePolicy::Deferred,
+    }
+}
+
+/// Return whether the pipe `fd` reads into a process the stage feeds, rather than into a task.
+fn pipe_reader_is_process(job: &Job, process: &Process, io_chain: &IoChain, fd: RawFd) -> bool {
+    if process.is_last_in_job {
+        // The reader is outside this job; the stage's write operation writes the bytes with the
+        // scheduler stepping it, so an unknown reader never blocks the shell.
+        return false;
+    }
+    let Some(output) = io_chain.io_for_fd(process.pipe_write_fd) else {
+        return false;
+    };
+    if output.io_mode() != IoMode::Pipe || output.source_fd() != fd {
+        return false;
+    }
+    let Some(index) = job
+        .processes()
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, process))
+    else {
+        return false;
+    };
+    // A shell-evaluated reader is advanced by the task the writer would block, so only an external
+    // process reads the pipe without waiting for the writer to yield.
+    job.processes()
+        .get(index + 1)
+        .is_some_and(|next| matches!(next.typ, ProcessType::External))
+}
+
+/// Decide how the stage the current task evaluates writes its descriptors.
+pub(crate) fn current_stage_output_policy(
+    parser: &Parser,
+    io_chain: &IoChain,
+) -> StageOutputPolicy {
+    let Some((job, process_index)) = parser.current_stage_process() else {
+        return StageOutputPolicy::deferred();
+    };
+    let Some(process) = job.processes().get(process_index) else {
+        return StageOutputPolicy::deferred();
+    };
+    stage_output_policy(&job, process, io_chain)
+}
+
 /// One in-process buffer a resumed segment writes through.
 ///
 /// The shell end of a pipe the segment writes, whose bytes the resuming command appends to the
@@ -897,7 +1033,7 @@ pub(crate) fn handoff_chain(io_chain: &IoChain) -> Option<(IoChain, Vec<HandoffR
     Some((IoChain(entries), relays))
 }
 
-/// The captured output of a builtin stage of a task, with the write segments it produces.
+/// The output of a builtin stage of a task, with the write segments it produces.
 pub(crate) struct TaskBuiltinOutput {
     out: OutputStream,
     err: OutputStream,
@@ -906,25 +1042,29 @@ pub(crate) struct TaskBuiltinOutput {
 }
 
 impl TaskBuiltinOutput {
-    /// Capture the output of a builtin stage whose descriptors are `io_chain`.
-    pub(crate) fn new(io_chain: &IoChain) -> TaskBuiltinOutput {
-        fn capture_stream(destination: &CaptureDestination) -> OutputStream {
+    /// Capture the output of a builtin stage whose descriptors are `io_chain`, written as `policy`
+    /// decides.
+    pub(crate) fn new(io_chain: &IoChain, policy: StageOutputPolicy) -> TaskBuiltinOutput {
+        fn output_stream(destination: &CaptureDestination, policy: WritePolicy) -> OutputStream {
             match destination {
-                CaptureDestination::Descriptor(_) | CaptureDestination::Discard => {
-                    OutputStream::String(StringOutputStream::new())
-                }
+                CaptureDestination::Discard => OutputStream::Null,
                 CaptureDestination::Capture(buffer) => {
                     OutputStream::Buffered(BufferedOutputStream::new(buffer.clone()))
                 }
+                CaptureDestination::Descriptor(fd) => match policy {
+                    WritePolicy::Direct => OutputStream::Direct(DirectOutputStream::new(
+                        *fd,
+                        descriptor_kind(*fd) == DescriptorKind::Pipe,
+                    )),
+                    WritePolicy::Deferred => OutputStream::Deferred(DeferredOutputStream::new()),
+                },
             }
         }
 
         let [_, out_destination, err_destination] = captured_destinations(io_chain);
-        let out = capture_stream(&out_destination);
-        let err = capture_stream(&err_destination);
         TaskBuiltinOutput {
-            out,
-            err,
+            out: output_stream(&out_destination, policy.out),
+            err: output_stream(&err_destination, policy.err),
             out_destination,
             err_destination,
         }
@@ -937,30 +1077,21 @@ impl TaskBuiltinOutput {
 
     /// Return the transfers a write operation must complete.
     pub(crate) fn into_transfers(self) -> Vec<ByteTransfer> {
-        let out_fd = match &self.out_destination {
-            CaptureDestination::Descriptor(fd) => Some(*fd),
-            _ => None,
-        };
-        let err_fd = match &self.err_destination {
-            CaptureDestination::Descriptor(fd) => Some(*fd),
-            _ => None,
-        };
         let mut transfers = Vec::new();
-        if let Some(fd) = out_fd {
-            let bytes = wcs2bytes(self.out.contents());
+        for (destination, stream) in [
+            (self.out_destination, self.out),
+            (self.err_destination, self.err),
+        ] {
+            let (CaptureDestination::Descriptor(fd), OutputStream::Deferred(capture)) =
+                (&destination, stream)
+            else {
+                continue;
+            };
+            let bytes = capture.into_bytes();
             if !bytes.is_empty() {
                 transfers.push(ByteTransfer::memory(
                     Arc::new(bytes),
-                    TransferSink::Descriptor(fd),
-                ));
-            }
-        }
-        if let Some(fd) = err_fd {
-            let bytes = wcs2bytes(self.err.contents());
-            if !bytes.is_empty() {
-                transfers.push(ByteTransfer::memory(
-                    Arc::new(bytes),
-                    TransferSink::Descriptor(fd),
+                    TransferSink::Descriptor(*fd),
                 ));
             }
         }
@@ -968,15 +1099,16 @@ impl TaskBuiltinOutput {
     }
 }
 
-/// Run a builtin stage of a task with captured output, returning the status and the transfers a
-/// later write operation must complete.
+/// Run a builtin stage of a task, returning the status and the transfers a later write operation
+/// must complete.
 pub(crate) fn exec_builtin_process_for_task(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
     io_chain: &IoChain,
 ) -> (ProcStatus, Vec<ByteTransfer>) {
-    let mut output = TaskBuiltinOutput::new(io_chain);
+    let policy = stage_output_policy(j, p, io_chain);
+    let mut output = TaskBuiltinOutput::new(io_chain, policy);
     let performer = get_performer_for_builtin(p, j, io_chain);
     let (out_stream, err_stream) = output.streams();
     let status = performer(parser, Some(out_stream), Some(err_stream));
@@ -1009,7 +1141,7 @@ pub(crate) fn delivered_value_transfers(
             )]
         }
         PipelineResultDestination::Enclosing(enclosing_chain) => {
-            let mut output = TaskBuiltinOutput::new(enclosing_chain);
+            let mut output = TaskBuiltinOutput::new(enclosing_chain, StageOutputPolicy::deferred());
             {
                 let (out_stream, _) = output.streams();
                 for value in values {

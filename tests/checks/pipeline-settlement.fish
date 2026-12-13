@@ -32,3 +32,27 @@ for i in (seq 40)
 end
 echo producer_flaps=$producer_flaps
 # CHECK: producer_flaps=0
+
+# The same status holds for a builtin stage that writes through its descriptor: the consumer's early
+# exit is the stage's transport, not the command's result.
+set -l direct_flaps 0
+for i in (seq 40)
+    string repeat -n 200000 x | command true
+    test $pipestatus[1] = 0
+    or set direct_flaps (math $direct_flaps + 1)
+end
+echo direct_flaps=$direct_flaps
+# CHECK: direct_flaps=0
+
+# And for a stage whose bytes its write operation writes, when the shell evaluates the consumer and
+# it leaves early.
+set -l deferred_flaps 0
+for i in (seq 40)
+    string repeat -n 200000 x | begin
+        command head -c 1 >/dev/null
+    end
+    test $pipestatus[1] = 0
+    or set deferred_flaps (math $deferred_flaps + 1)
+end
+echo deferred_flaps=$deferred_flaps
+# CHECK: deferred_flaps=0

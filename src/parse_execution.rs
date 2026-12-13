@@ -4312,7 +4312,8 @@ fn step_read_operation(parser: &mut Parser, read: &mut TaskReadOperation) -> Ope
             .abort(parser, crate::builtins::read::record_status(status));
         return OperationStep::Done(Some(result.builtin_status_code()));
     }
-    let mut output = TaskBuiltinOutput::new(&read.io_chain);
+    let policy = crate::exec::current_stage_output_policy(parser, &read.io_chain);
+    let mut output = TaskBuiltinOutput::new(&read.io_chain, policy);
     let step = {
         let (out_stream, err_stream) = output.streams();
         let mut streams = IoStreams::new(out_stream, err_stream, &read.io_chain);
@@ -4358,7 +4359,8 @@ fn step_terminal_read_operation(
     if let Some(job) = background_job {
         return OperationStep::Blocked(WaitReason::terminal_read(job.internal_job_id));
     }
-    let mut output = TaskBuiltinOutput::new(&terminal.io_chain);
+    let policy = crate::exec::current_stage_output_policy(parser, &terminal.io_chain);
+    let mut output = TaskBuiltinOutput::new(&terminal.io_chain, policy);
     let status = {
         let (out_stream, err_stream) = output.streams();
         let mut streams = IoStreams::new(out_stream, err_stream, &terminal.io_chain);

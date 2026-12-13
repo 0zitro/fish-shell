@@ -2,7 +2,7 @@ use crate::{
     builtins::{prelude::*, *},
     err_fmt,
     fds::BorrowedFdFile,
-    io::OutputStream,
+    io::{OutputStream, WriteOutcome},
     parse_constants::UNKNOWN_BUILTIN_ERR_MSG,
     parse_util::argument_is_help,
     parser::{BlockType, LoopStatus},
@@ -453,6 +453,15 @@ pub fn builtin_run(parser: &mut Parser, argv: &mut [&wstr], streams: &mut IoStre
     }
     if code == 0 {
         code = err_ret;
+    }
+
+    // A write that found the consumer gone is the stage's transport, not the command's failure: the
+    // status the command recorded stands, so a producer's status does not depend on when its
+    // consumer leaves. A write error of any other kind is the command's own and stays.
+    let outcomes = [streams.out.write_outcome(), streams.err.write_outcome()];
+    if outcomes.contains(&WriteOutcome::TransportEnded) && !outcomes.contains(&WriteOutcome::Failed)
+    {
+        code = 0;
     }
 
     // The exit code is cast to an 8-bit unsigned integer, so saturate to 255. Otherwise,
