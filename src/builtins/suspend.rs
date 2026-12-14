@@ -2,7 +2,7 @@
 
 use super::prelude::*;
 use crate::fds::{heightenize_fd, make_autoclose_pipes, wopen_cloexec};
-use crate::io::{IoChain, IoFile, IoPipe};
+use crate::io::{IoBufferfill, IoChain, IoFile, IoPipe};
 use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_tree::parse_source;
 use crate::proc::{
@@ -460,32 +460,28 @@ fn suspend_command_pipeline(
         perror_nix("pipe", nix::Error::last());
         return Err(STATUS_CMD_ERROR);
     };
-    let Ok(stdout_pipe) = make_autoclose_pipes() else {
+    let Ok(stdout_capture) = IoBufferfill::create_opts(0, STDOUT_FILENO) else {
         perror_nix("pipe", nix::Error::last());
         return Err(STATUS_CMD_ERROR);
     };
-    let Ok(stderr_pipe) = make_autoclose_pipes() else {
+    let Ok(stderr_capture) = IoBufferfill::create_opts(0, STDERR_FILENO) else {
         perror_nix("pipe", nix::Error::last());
         return Err(STATUS_CMD_ERROR);
     };
 
     let mut io_chain = IoChain::new();
     io_chain.push(Arc::new(IoPipe::new(STDIN_FILENO, true, stdin_pipe.read)));
-    io_chain.push(Arc::new(IoPipe::new(
-        STDOUT_FILENO,
-        false,
-        stdout_pipe.write,
-    )));
-    io_chain.push(Arc::new(IoPipe::new(
-        STDERR_FILENO,
-        false,
-        stderr_pipe.write,
-    )));
+    io_chain.push(stdout_capture.clone());
+    io_chain.push(stderr_capture.clone());
 
+    // The source writes through the shell's streams when it is shell code, so its standard output
+    // and standard error are recorded as captured elements, which keep the separation of each
+    // element. An external process in the source writes through the capture's descriptor and its
+    // bytes are inferred elements, exactly as in a command substitution.
     let suspension = Arc::new(SuspensionRecord::new(SuspensionForm::Command));
     suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::In, stdin_pipe.write);
-    suspension.record_descriptor(STDOUT_FILENO, SuspensionDirection::Out, stdout_pipe.read);
-    suspension.record_descriptor(STDERR_FILENO, SuspensionDirection::Out, stderr_pipe.read);
+    suspension.record_capture(STDOUT_FILENO, SuspensionDirection::Out, stdout_capture);
+    suspension.record_capture(STDERR_FILENO, SuspensionDirection::Out, stderr_capture);
 
     for binding in bindings {
         match &binding.backend {

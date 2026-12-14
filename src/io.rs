@@ -135,6 +135,12 @@ impl SeparatedBuffer {
         self.discard = false;
     }
 
+    /// Take the elements appended so far, leaving the buffer empty.
+    pub fn take_elements(&mut self) -> Vec<BufferElement> {
+        self.contents_size = 0;
+        std::mem::take(&mut self.elements)
+    }
+
     /// Return true if our last element has an inferred separation type.
     fn last_inferred(&self) -> bool {
         !self.elements.is_empty() && !self.elements.last().unwrap().is_explicitly_separated()
@@ -347,6 +353,17 @@ impl Drop for IoBufferfill {
 }
 
 impl IoBufferfill {
+    /// Read the bytes the writer has already put into this capture's pipe.
+    ///
+    /// A capture is normally filled by the fd monitor; a caller that must order the captured
+    /// elements against another channel reads them itself.
+    pub fn drain_available(&self) {
+        let _ = self.monitor.with_fd(self.item_id, |fd| {
+            let mut locked = self.buffer.0.lock().unwrap();
+            while IoBuffer::read_once(fd, &mut locked).is_ok_and(|amount| amount != 0) {}
+        });
+    }
+
     /// Create an IoBufferfill which, when written from, fills a buffer with the contents.
     /// Returns an error on failure, e.g. too many open fds.
     pub fn create() -> io::Result<Arc<Self>> {
@@ -447,6 +464,11 @@ impl IoBuffer {
     /// Return true if output was discarded due to exceeding the read limit.
     pub fn discarded(&self) -> bool {
         self.0.lock().unwrap().discarded()
+    }
+
+    /// Take the elements appended so far, leaving the buffer empty.
+    pub fn take_elements(&self) -> Vec<BufferElement> {
+        self.0.lock().unwrap().take_elements()
     }
 
     /// Read some, filling the buffer. The buffer is passed in to enforce that the append lock is

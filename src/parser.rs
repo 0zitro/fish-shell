@@ -1397,8 +1397,11 @@ impl Parser {
     ) -> Option<(TaskId, Option<InternalJobId>)> {
         let task_id = continuation;
         let job_id = {
-            let same_job = self.task(task_id).and_then(Task::stage).map(|stage| stage.job)
-                == self.current_stage_job();
+            let same_job = self
+                .task(task_id)
+                .and_then(Task::stage)
+                .map(|stage| stage.job)
+                == self.current_job();
             let task = self.task_mut(task_id)?;
             let mut segment = IoChain::new();
             for io in &segment_chain.0 {
@@ -1887,12 +1890,32 @@ impl Parser {
         (task.block_io().clone(), task.job_group().cloned())
     }
 
+    /// Return the block descriptors the current task evaluates under.
+    pub(crate) fn current_task_block_io(&self) -> IoChain {
+        self.current_task().block_io().clone()
+    }
+
     /// Record the block descriptors and job group the current task's evaluation writes through.
+    ///
+    /// A resumption's destinations stay present for the segment's duration, composed at the task's
+    /// inherited context: a frame that restores the context it replaced gets them composed again, so
+    /// the segment keeps writing through the destinations the resuming command lent while captures it
+    /// builds stay over them.
     pub(crate) fn set_current_task_evaluation_context(
         &mut self,
-        block_io: IoChain,
+        mut block_io: IoChain,
         job_group: Option<JobGroupRef>,
     ) {
+        let lent = self.current_task().segment_destinations();
+        if !lent.is_empty() {
+            let inherited = self.current_task().inherited_context_len();
+            let index = inherited.min(block_io.0.len());
+            for io in lent.into_iter().rev() {
+                if !block_io.0.iter().any(|present| Arc::ptr_eq(present, &io)) {
+                    block_io.0.insert(index, io);
+                }
+            }
+        }
         self.current_task_mut()
             .set_evaluation_context(block_io, job_group);
     }
@@ -1956,9 +1979,11 @@ impl Parser {
 
     /// Create a task that evaluates a job stage's `frames`.
     ///
-    /// The task inherits the descriptors the stage was launched with; the stage's own redirections
-    /// are the evaluation context the body runs under. A job launched from the task composes the
-    /// two, so the task's descriptors stay the base a resume replaces.
+    /// The task inherits the descriptors the stage was launched with, and the stage's own redirections
+    /// are the evaluation context the body runs under. The context also carries the inherited
+    /// destinations themselves, because a destination that the shell holds in memory is not a
+    /// descriptor and cannot be recorded in the task's table; a job launched from the task composes
+    /// both, so the task's descriptors stay the base a resume replaces.
     pub(crate) fn create_stage_task(&mut self, frames: FrameStack, stage: StageTask) -> TaskId {
         let job = stage.job;
         let mut task = if stage.shares_variables {
@@ -1972,10 +1997,13 @@ impl Parser {
         // A stage task evaluates at one block level below the task that launched it.
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
-        let block_io = stage.evaluation_io.clone();
+        let mut block_io = stage.base_io.clone();
+        block_io.append(&stage.evaluation_io);
+        let inherited_len = block_io.0.len();
         let job_group = stage.job_group.clone();
         task.set_stage(stage);
         task.set_evaluation_context(block_io, job_group);
+        task.set_inherited_context_len(inherited_len);
         let task_id = self.tasks.insert(task);
         let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
         record.record_identity_task(task_id);
@@ -2139,6 +2167,19 @@ impl Parser {
                         None
                     }
                 })
+            })
+    }
+
+    /// Return the job whose frames the current task evaluates, when it evaluates one.
+    pub(crate) fn current_job(&self) -> Option<InternalJobId> {
+        self.current_task()
+            .frames()
+            .iter()
+            .rev()
+            .find_map(|frame| match frame {
+                Frame::Job(job) => Some(job.job.internal_job_id),
+                Frame::Stage(stage) => Some(stage.job.internal_job_id),
+                _ => None,
             })
     }
 

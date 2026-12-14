@@ -12,7 +12,7 @@ use crate::event::{Event, EventHandler};
 use crate::exec::{PartialPipes, PendingStage, TaskWriteOperation};
 use crate::expand::Expansion;
 use crate::function::{FunctionProperties, FunctionStore, PendingAutoload};
-use crate::io::IoChain;
+use crate::io::{IoChain, IoDataRef};
 use crate::parse_execution::{ArgumentExpansion, AssignmentExpansion, EndExecutionReason};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{BlockId, BlockType, ScopedData};
@@ -97,6 +97,39 @@ pub(crate) enum Frame {
 }
 
 impl Frame {
+    /// Remove the destinations a resumption lent from the contexts this frame retains.
+    pub(crate) fn forget_segment_destinations(&mut self, lent: &[IoDataRef]) {
+        let scrub = |chain: &mut IoChain| {
+            chain
+                .0
+                .retain(|io| !lent.iter().any(|lent| Arc::ptr_eq(lent, io)));
+        };
+        match self {
+            Frame::Populate(frame) => scrub(&mut frame.block_io),
+            Frame::Job(frame) => scrub(&mut frame.block_io),
+            Frame::Stage(frame) => {
+                if let Some(chain) = &mut frame.block_io_before {
+                    scrub(chain);
+                }
+                scrub(&mut frame.stage.chain);
+                scrub(&mut frame.stage.evaluation_io);
+                if let crate::task::PipelineResultDestination::Enclosing(chain) =
+                    &mut frame.stage.pipeline_result_destination
+                {
+                    scrub(chain);
+                }
+            }
+            Frame::Eval(frame) => {
+                if let EvalKind::NotFound { io_before, .. } = &mut frame.kind
+                    && let Some(chain) = io_before
+                {
+                    scrub(chain);
+                }
+            }
+            _ => (),
+        }
+    }
+
     /// Return the parsed source this frame evaluates.
     pub(crate) fn parsed_source(&self) -> ParsedSourceRef {
         match self {

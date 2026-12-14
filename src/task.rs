@@ -12,7 +12,7 @@ use crate::event::EventHandler;
 use crate::exec::StageOperation;
 use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
-use crate::io::{IoChain, IoClose, IoFd, IoMode};
+use crate::io::{IoChain, IoClose, IoDataRef, IoFd, IoMode};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{Block, BlockId, ScopedData};
 use crate::prelude::*;
@@ -406,13 +406,19 @@ pub(crate) struct Task {
     /// itself applies. A job launch composes the two, so a resume that replaces the table reaches
     /// every later statement while the evaluation's own redirections stay.
     block_io: IoChain,
-    /// The task's own context, while it runs a resumption segment.
+    /// The destinations a resumption lent the task's evaluation context.
     ///
     /// The resuming command supplies the destinations its segment writes through, and those belong to
-    /// that command. The task keeps the context it had and returns to it when the segment ends, at the
-    /// task's next suspension or its finish. The context carries each destination's kind, so an
-    /// in-memory destination and the element separation its writer stated survive the resumption.
-    segment_context: Option<IoChain>,
+    /// that command. They are appended to the evaluation context for the segment's duration and
+    /// removed when the segment ends, so captures and redirections the segment builds are composed
+    /// over them and a destination's kind — including an in-memory destination's element separation —
+    /// is preserved.
+    segment_context: Option<Vec<IoDataRef>>,
+    /// The number of context entries the task inherited when it was created.
+    ///
+    /// A resumption's destinations are composed at that position, so the captures a segment builds
+    /// over its inherited context override them while inherited destinations stay beneath them.
+    inherited_context_len: usize,
     /// The job group nested jobs reuse.
     job_group: Option<JobGroupRef>,
     /// The scoped evaluation data of this task's evaluation.
@@ -452,6 +458,7 @@ impl Task {
             identity: None,
             block_io: IoChain::new(),
             segment_context: None,
+            inherited_context_len: 0,
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
             current_node: ScopedRefCell::new(None),
@@ -482,6 +489,7 @@ impl Task {
             identity: None,
             block_io: IoChain::new(),
             segment_context: None,
+            inherited_context_len: 0,
             job_group: None,
             scoped_data: ScopedCell::new(source.scoped_data.get()),
             current_node: ScopedRefCell::new(None),
@@ -509,6 +517,7 @@ impl Task {
             identity: None,
             block_io: self.block_io.clone(),
             segment_context: None,
+            inherited_context_len: 0,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -544,6 +553,7 @@ impl Task {
             identity: None,
             block_io: self.block_io.clone(),
             segment_context: None,
+            inherited_context_len: 0,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -671,30 +681,60 @@ impl Task {
         self.job_group = job_group;
     }
 
-    /// Record the in-memory destinations the segment `chain` lends: the resuming command's context
-    /// over the task's own.
+    /// Record the destinations the segment `chain` lends: the resuming command's context over the
+    /// task's own.
     ///
-    /// The descriptors a resumption supplies are lent through the task's descriptor table; an
-    /// in-memory destination is not a descriptor, so it is lent through the evaluation context
-    /// instead. Keeping it in the context also keeps the destination's kind, so the element
-    /// separation its writer states survives the resumption.
+    /// Record the number of context entries the task inherits at creation.
+    pub fn set_inherited_context_len(&mut self, len: usize) {
+        self.inherited_context_len = len;
+    }
+
+    /// Return the number of context entries the task inherited at creation.
+    pub fn inherited_context_len(&self) -> usize {
+        self.inherited_context_len
+    }
+
+    /// Record the destinations the segment `chain` lends: the resuming command's context over the
+    /// task's own.
+    ///
+    /// The whole chain is lent, so an in-memory destination, which is not a descriptor, is present in
+    /// the evaluation context and keeps the element separation its writer states. It is composed at
+    /// the inherited context, so captures the segment builds stay over it.
     pub fn lend_segment_context(&mut self, chain: &IoChain) {
         assert!(
             self.segment_context.is_none(),
             "a task drives one lent segment at a time"
         );
-        self.segment_context = Some(self.block_io.clone());
-        for io in &chain.0 {
-            if io.io_mode() == IoMode::BufferFill {
-                self.block_io.push(Arc::clone(io));
-            }
+        if chain.0.is_empty() {
+            return;
         }
+        let index = self.inherited_context_len.min(self.block_io.0.len());
+        let mut lent = Vec::with_capacity(chain.0.len());
+        for io in chain.0.iter().rev() {
+            self.block_io.0.insert(index, Arc::clone(io));
+            lent.push(Arc::clone(io));
+        }
+        self.segment_context = Some(lent);
     }
 
-    /// Return to the task's own context: the segment ends when the task parks or finishes.
+    /// Return the destinations a resumption lent the task's evaluation, while the segment runs.
+    pub fn segment_destinations(&self) -> Vec<IoDataRef> {
+        self.segment_context.clone().unwrap_or_default()
+    }
+
+    /// Remove the destinations the segment lent, including from the frames that retained them.
     pub fn end_segment_context(&mut self) {
-        if let Some(context) = self.segment_context.take() {
-            self.block_io = context;
+        let Some(lent) = self.segment_context.take() else {
+            return;
+        };
+        let scrub = |chain: &mut IoChain| {
+            chain
+                .0
+                .retain(|io| !lent.iter().any(|lent| Arc::ptr_eq(lent, io)));
+        };
+        scrub(&mut self.block_io);
+        for frame in self.frames.iter_mut() {
+            frame.forget_segment_destinations(&lent);
         }
     }
 
@@ -734,6 +774,7 @@ impl Task {
             identity: None,
             block_io: self.block_io.clone(),
             segment_context: None,
+            inherited_context_len: 0,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),

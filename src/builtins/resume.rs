@@ -5,22 +5,23 @@ use crate::byte_transfer::{
     ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
 };
 use crate::exec::{
-    CaptureDestination, ResumeDestination, ResumeEndpoint, ResumeOperation, StageOperation,
-    StdinFeed, captured_destinations, destination_context,
+    CaptureDestination, CaptureForward, ResumeDestination, ResumeEndpoint, ResumeOperation,
+    StageOperation, StdinFeed, captured_destinations, destination_context,
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
-use crate::io::IoMode;
+use crate::io::{IoBuffer, IoMode};
 use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_execution::OperationStep;
 use crate::parse_tree::parse_source;
 use crate::proc::{
-    ConcreteAssignment, InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle,
-    SuspensionRecord, SuspensionResolution,
+    ConcreteAssignment, InternalJobId, RecordedChannel, SuspensionDirection, SuspensionForm,
+    SuspensionHandle, SuspensionRecord, SuspensionResolution,
 };
-use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
+use crate::task::{DescriptorWait, Task, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::task_frame::{EvalFrame, EvalKind, Frame};
 use fish_wcstringutil::join_strings;
+use fish_widestring::bytes2wcstring;
 use libc::{SHUT_WR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use nix::unistd::{read, write};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
@@ -365,6 +366,10 @@ fn resume_task(
         return Err(STATUS_CMD_ERROR);
     }
     let segment_chain = destination_context(streams.io_chain);
+    let inherited = parser
+        .task(continuation)
+        .map(inherited_captures)
+        .unwrap_or_default();
     let Some((task_id, job_id)) = parser.start_resumed_task(continuation, &segment_chain) else {
         streams
             .err
@@ -377,6 +382,7 @@ fn resume_task(
     let use_site_assignments = resume_process_assignments(parser);
     let replacements = install_use_site_bindings(parser, task_id, &use_site_assignments);
     drive_resumed_task(parser, task_id);
+    forward_inherited_captures(&inherited, streams);
     remove_use_site_bindings(parser, task_id, &replacements);
     let status = match parser.task_point_status(task_id) {
         Some(status) => status,
@@ -440,6 +446,42 @@ fn drive_resumed_task(parser: &mut Parser, task_id: TaskId) {
                 }
             }
             Some(TaskLifecycle::Runnable) | Some(TaskLifecycle::Running) => (),
+        }
+    }
+}
+
+/// Return the captured channels the task inherited when it was created.
+///
+/// A command-form source's standard output and standard error are captured channels of the job that
+/// evaluates it; a later resumption writes them into those channels, so what it appends there is the
+/// resuming command's output.
+fn inherited_captures(task: &Task) -> Vec<(RawFd, IoBuffer)> {
+    task.block_io()
+        .0
+        .iter()
+        .take(task.inherited_context_len())
+        .filter(|io| io.io_mode() == IoMode::BufferFill)
+        .filter_map(|io| {
+            io.as_bufferfill()
+                .map(|capture| (io.fd(), capture.buffer().clone()))
+        })
+        .collect()
+}
+
+/// Append the elements the resumed segment wrote into its inherited captured channels.
+fn forward_inherited_captures(channels: &[(RawFd, IoBuffer)], streams: &mut IoStreams) {
+    for (fd, buffer) in channels {
+        let target = if *fd == STDERR_FILENO {
+            &mut *streams.err
+        } else {
+            &mut *streams.out
+        };
+        for element in buffer.take_elements() {
+            target.append_with_separation(
+                &bytes2wcstring(&element.contents),
+                element.separation,
+                false,
+            );
         }
     }
 }
@@ -553,13 +595,25 @@ fn descriptor_operation(
         .as_ref()
         .map(|stdin| stdin.as_fd().as_raw_fd());
     let mut entries = Vec::with_capacity(descriptors.len());
-    for (fd, (direction, shell_end)) in descriptors {
+    let mut captures = Vec::new();
+    for (fd, (direction, channel)) in descriptors {
         let destination = match direction {
             SuspensionDirection::Out => resume_destination(streams, &destinations, fd),
             SuspensionDirection::In => ResumeDestination::Discard,
             // A duplex endpoint takes the command's standard input and writes to its standard
             // output; the recorded descriptor carries both directions of the suspended stream.
             SuspensionDirection::InOut => stream_destination(&destinations, false),
+        };
+        let shell_end = match channel {
+            RecordedChannel::Capture(buffer) => {
+                captures.push(CaptureForward {
+                    buffer,
+                    destination,
+                    pending: None,
+                });
+                continue;
+            }
+            RecordedChannel::Descriptor(shell_end) => shell_end,
         };
         // The command's standard input feeds the recorded standard input and every duplex
         // endpoint; a recorded input above 2 is fed from the command's same descriptor.
@@ -668,6 +722,7 @@ fn descriptor_operation(
     };
     ResumeOperation {
         endpoints,
+        captures,
         stdin,
         job: suspension.job(),
         failed: false,
@@ -738,6 +793,14 @@ pub(crate) fn step_resume_operation(
             progressed |= moved;
             waits.extend(wait);
         }
+        // Captured channels move their elements before the descriptor relays: a source writes its
+        // recorded channels in order, and an element buffered before a later channel's bytes goes
+        // out first.
+        for forward in &mut operation.captures {
+            let (moved, wait) = forward.step();
+            progressed |= moved;
+            waits.extend(wait);
+        }
         for endpoint in &mut operation.endpoints {
             let (moved, refused, wait) = step_endpoint(endpoint);
             progressed |= moved;
@@ -756,7 +819,10 @@ pub(crate) fn step_resume_operation(
                     .input
                     .as_ref()
                     .is_some_and(ByteTransfer::has_pending_bytes)
-        });
+        }) || operation
+            .captures
+            .iter()
+            .any(CaptureForward::has_pending_bytes);
         let outputs_closed = !operation
             .endpoints
             .iter()
