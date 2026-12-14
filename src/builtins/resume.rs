@@ -314,7 +314,13 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
             {
                 parser.resume_job_tasks(&job);
             }
-            let handoff = pipeline_handoff(parser, streams);
+            // A hand-off gives the next stage the producer's own end, which works while this command
+            // drives the producer to its finish. A command record's source may instead park at the
+            // end of the delivery, and its end then outlives this command; its bytes are relayed
+            // through this command's descriptors so the stage reads the end of the delivery.
+            let handoff = (suspension.form() == SuspensionForm::Stream)
+                .then(|| pipeline_handoff(parser, streams))
+                .flatten();
             let operation = descriptor_operation(parser, streams, &suspension, handoff);
             if std::env::var_os("FISH_TASK_DEBUG").is_some() {
                 eprintln!(

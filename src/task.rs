@@ -270,9 +270,33 @@ pub(crate) struct TaskDescriptors {
     cwd_fd: Option<Arc<OwnedFd>>,
     /// The descriptors the task records by number.
     descriptor_table: DescriptorTable,
+    /// The table the task records while it runs a resumption segment.
+    ///
+    /// A task's descriptor table is durable and survives every stop. A resumption supplies the
+    /// descriptors its segment writes through; those belong to the resuming command, so the task keeps
+    /// the table it had and returns to it when the segment ends, at the task's next suspension or its
+    /// finish. Entries the segment records over the durable table thus end with the segment.
+    segment_table: Option<DescriptorTable>,
 }
 
 impl TaskDescriptors {
+    /// Record the descriptors `chain` lends the task for the segment it is about to run.
+    pub(crate) fn lend_segment(&mut self, chain: &IoChain) {
+        assert!(
+            self.segment_table.is_none(),
+            "a task drives one lent segment at a time"
+        );
+        self.segment_table = Some(self.descriptor_table.clone());
+        self.descriptor_table.record_from_chain(chain);
+    }
+
+    /// Return to the task's own descriptors: the segment ends when the task parks or finishes.
+    pub(crate) fn end_segment(&mut self) {
+        if let Some(table) = self.segment_table.take() {
+            self.descriptor_table = table;
+        }
+    }
+
     /// Return the descriptor of the task's current directory.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn cwd_fd(&self) -> Option<&Arc<OwnedFd>> {
@@ -301,6 +325,7 @@ impl TaskDescriptors {
         TaskDescriptors {
             cwd_fd: self.cwd_fd.clone(),
             descriptor_table: self.descriptor_table.clone(),
+            segment_table: None,
         }
     }
 }
@@ -403,6 +428,7 @@ impl Task {
             descriptors: TaskDescriptors {
                 cwd_fd,
                 descriptor_table: DescriptorTable::default(),
+                segment_table: None,
             },
             frames: FrameStack::new(),
             lifecycle: TaskLifecycle::Runnable,
@@ -786,6 +812,12 @@ impl Task {
             return false;
         }
         self.lifecycle = next;
+        if matches!(next, TaskLifecycle::Suspended | TaskLifecycle::Finished) {
+            // A task that parks or finishes returns the descriptors a resumption lent it: they belong
+            // to the command that started the segment, not to this task's retained state, so a
+            // consumer of that command's pipe sees its end when the command returns.
+            self.descriptors.end_segment();
+        }
         true
     }
 }

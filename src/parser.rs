@@ -1403,9 +1403,7 @@ impl Parser {
                     segment.push(Arc::clone(io));
                 }
             }
-            task.descriptors_mut()
-                .descriptor_table_mut()
-                .record_from_chain(&segment);
+            task.descriptors_mut().lend_segment(&segment);
             let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
             task.stage().map(|stage| stage.job)
         };

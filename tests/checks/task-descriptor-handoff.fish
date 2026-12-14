@@ -50,3 +50,23 @@ set -l a (resume $first 3>&1 | begin; read -l line; echo $line; end | string joi
 set -l b (resume $second 3>&1 | begin; read -l line; echo $line; end | string join ,)
 echo pair=a$a,b$b
 # CHECK: pair=aone,btwo
+
+# A consumer reads a delivery to its end: the resuming command owns the end of what it delivers, so a
+# producer that suspends when the delivery ends does not hold the consumer open. The delivery carries
+# the producer's next handle as its last line, on the descriptor path and on the task path alike.
+set -l delivery (resume (suspend 'begin; echo v1; suspend; echo v2; suspend; echo v3; end') | string collect)
+set -l delivery_lines (string split \n -- $delivery)
+echo delivery_line_count=(count $delivery_lines)
+string match -qr '^v1\n\^[0-9]+$' -- $delivery
+echo delivery_shape=$status
+set -l second (resume $delivery_lines[2] | string collect)
+set -l second_lines (string split \n -- $second)
+echo second_line_count=(count $second_lines)
+string match -qr '^v2\n\^[0-9]+$' -- $second
+echo second_shape=$status
+echo answer=(resume $second_lines[2] | string collect)
+# CHECK: delivery_line_count=2
+# CHECK: delivery_shape=0
+# CHECK: second_line_count=2
+# CHECK: second_shape=0
+# CHECK: answer=v3
