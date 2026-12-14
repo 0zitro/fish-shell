@@ -1384,11 +1384,12 @@ impl Parser {
         suspension.record_continuation(id);
     }
 
-    /// Make the task `continuation` names runnable and give it the segment's descriptors.
+    /// Make the task `continuation` names runnable and lend it the segment's destinations.
     ///
-    /// `segment_chain` supplies the descriptors the resumed segment writes through: they become
-    /// the task's descriptors, except standard input, which a resume does not replace. Return the
-    /// task's identity and the job whose stage it evaluates.
+    /// `segment_chain` supplies the destinations the resumed segment writes through: a descriptor is
+    /// lent through the task's descriptor table, an in-memory destination through the task's
+    /// evaluation context, so its element separation survives. Standard input is left out, which a
+    /// resume does not replace. Return the task's identity and the job whose stage it evaluates.
     pub(crate) fn start_resumed_task(
         &mut self,
         continuation: TaskId,
@@ -1396,6 +1397,8 @@ impl Parser {
     ) -> Option<(TaskId, Option<InternalJobId>)> {
         let task_id = continuation;
         let job_id = {
+            let same_job = self.task(task_id).and_then(Task::stage).map(|stage| stage.job)
+                == self.current_stage_job();
             let task = self.task_mut(task_id)?;
             let mut segment = IoChain::new();
             for io in &segment_chain.0 {
@@ -1404,6 +1407,9 @@ impl Parser {
                 }
             }
             task.descriptors_mut().lend_segment(&segment);
+            if !same_job {
+                task.lend_segment_context(&segment);
+            }
             let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
             task.stage().map(|stage| stage.job)
         };

@@ -11,9 +11,7 @@ use crate::byte_transfer::{ByteTransfer, TransferSink};
 use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _, READ_BYTE_LIMIT};
 #[cfg(have_posix_spawn)]
 use crate::env_dispatch::use_posix_spawn;
-use crate::fds::{
-    BorrowedFdFile, make_autoclose_pipes, make_fd_blocking, make_fd_nonblocking, open_cloexec,
-};
+use crate::fds::{BorrowedFdFile, make_fd_blocking, open_cloexec};
 use crate::flog::flogf;
 #[cfg(have_posix_spawn)]
 use crate::fork_exec::spawn::PosixSpawner;
@@ -985,52 +983,29 @@ pub(crate) fn current_stage_output_policy(
     stage_output_policy(&job, process, io_chain)
 }
 
-/// One in-process buffer a resumed segment writes through.
+/// Return the destinations the resuming command writes through, as a context for a resumed task.
 ///
-/// The shell end of a pipe the segment writes, whose bytes the resuming command appends to the
-/// output or error stream.
-pub(crate) struct HandoffRelay {
-    /// The descriptor number the segment writes: output or error.
-    pub(crate) fd: RawFd,
-    /// The read end the resuming command drains.
-    pub(crate) read: OwnedFd,
-}
-
-/// Return the descriptors a resumed segment writes through, taken from the resuming command's
-/// chain, and the relays for the destinations the shell holds in memory.
-///
-/// The last chain entry of each descriptor number is kept, so the segment resolves the descriptor
-/// exactly as the resuming command does. Descriptor 0 is left out: a resume does not replace a
-/// task's descriptor input. A destination the chain records as an in-process buffer becomes a pipe
-/// whose read end the resuming command drains into that buffer. Standard output and standard error
-/// are recorded as the descriptor itself when the chain does not redirect them.
-pub(crate) fn handoff_chain(io_chain: &IoChain) -> Option<(IoChain, Vec<HandoffRelay>)> {
+/// The last chain entry of each descriptor number is kept, so the segment resolves a destination
+/// exactly as the resuming command does. Descriptor 0 is left out: a resume does not replace a task's
+/// input. The entry itself is kept, so a destination the shell holds in memory stays an in-memory
+/// destination and keeps its element separation. Standard output and standard error are recorded as
+/// the descriptor itself when the chain does not redirect them.
+pub(crate) fn destination_context(io_chain: &IoChain) -> IoChain {
     let mut entries: Vec<IoDataRef> = Vec::new();
-    let mut relays: Vec<HandoffRelay> = Vec::new();
     for io in &io_chain.0 {
         let fd = io.fd();
         if fd == STDIN_FILENO {
             continue;
         }
         entries.retain(|entry| entry.fd() != fd);
-        if io.io_mode() == IoMode::BufferFill {
-            let pipes = make_autoclose_pipes().ok()?;
-            make_fd_nonblocking(pipes.read.as_raw_fd()).ok()?;
-            entries.push(Arc::new(IoPipe::new(fd, false, pipes.write)));
-            relays.push(HandoffRelay {
-                fd,
-                read: pipes.read,
-            });
-        } else {
-            entries.push(Arc::clone(io));
-        }
+        entries.push(Arc::clone(io));
     }
     for fd in [STDOUT_FILENO, STDERR_FILENO] {
         if !entries.iter().any(|entry| entry.fd() == fd) {
             entries.push(Arc::new(IoFd::new(fd, fd)));
         }
     }
-    Some((IoChain(entries), relays))
+    IoChain(entries)
 }
 
 /// The output of a builtin stage of a task, with the write segments it produces.

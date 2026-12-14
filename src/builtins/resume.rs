@@ -5,8 +5,8 @@ use crate::byte_transfer::{
     ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
 };
 use crate::exec::{
-    CaptureDestination, HandoffRelay, ResumeDestination, ResumeEndpoint, ResumeOperation,
-    StageOperation, StdinFeed, captured_destinations, handoff_chain,
+    CaptureDestination, ResumeDestination, ResumeEndpoint, ResumeOperation, StageOperation,
+    StdinFeed, captured_destinations, destination_context,
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
@@ -20,9 +20,7 @@ use crate::proc::{
 };
 use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::task_frame::{EvalFrame, EvalKind, Frame};
-use crate::wutil::perror_nix;
 use fish_wcstringutil::join_strings;
-use fish_widestring::bytes2wcstring;
 use libc::{SHUT_WR, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use nix::unistd::{read, write};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
@@ -252,7 +250,7 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
             if streams.out.flush_and_check_error() != STATUS_CMD_OK {
                 return Err(STATUS_CMD_ERROR);
             }
-            drive_resumed_task(parser, streams, task_id, &[]);
+            drive_resumed_task(parser, task_id);
             let status = parser.task_point_status(task_id).unwrap_or(0);
             finish_outputs(streams)?;
             return BuiltinResult::from_dynamic(status);
@@ -339,12 +337,12 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     }
 }
 
-/// Continue the task a suspension retains and hand it the descriptors of the resuming command.
+/// Continue the task a suspension retains and lend it the destinations of the resuming command.
 ///
-/// The resumed segment writes through the descriptors the `resume` command would write through, so
-/// its output reaches this command's output without a relay, except for a destination the shell
-/// holds in memory, whose bytes this command drains from a pipe. Return at the point at which the
-/// task next stops, with that point's status.
+/// The resumed segment writes through the destinations the `resume` command writes through, because
+/// the task's evaluation context carries them: a descriptor stays a descriptor, and a destination the
+/// shell holds in memory stays an in-memory destination, so its element separation survives. Return at
+/// the point at which the task next stops, with that point's status.
 fn resume_task(
     parser: &mut Parser,
     streams: &mut IoStreams,
@@ -366,10 +364,7 @@ fn resume_task(
     if streams.err.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
-    let Some((segment_chain, relays)) = handoff_chain(streams.io_chain) else {
-        perror_nix("pipe", nix::Error::last());
-        return Err(STATUS_CMD_ERROR);
-    };
+    let segment_chain = destination_context(streams.io_chain);
     let Some((task_id, job_id)) = parser.start_resumed_task(continuation, &segment_chain) else {
         streams
             .err
@@ -381,7 +376,7 @@ fn resume_task(
     parser.set_task_delivered_values(task_id, delivered_values);
     let use_site_assignments = resume_process_assignments(parser);
     let replacements = install_use_site_bindings(parser, task_id, &use_site_assignments);
-    drive_resumed_task(parser, streams, task_id, &relays);
+    drive_resumed_task(parser, task_id);
     remove_use_site_bindings(parser, task_id, &replacements);
     let status = match parser.task_point_status(task_id) {
         Some(status) => status,
@@ -433,16 +428,10 @@ fn remove_use_site_bindings(
     }
 }
 
-/// Run the resumed task `task_id` to its next suspension or completion, draining `relays`.
-fn drive_resumed_task(
-    parser: &mut Parser,
-    streams: &mut IoStreams,
-    task_id: TaskId,
-    relays: &[HandoffRelay],
-) {
+/// Run the resumed task `task_id` to its next suspension or completion.
+fn drive_resumed_task(parser: &mut Parser, task_id: TaskId) {
     loop {
         let _ = parser.run_scheduler(None);
-        drain_handoff_relays(streams, relays);
         match parser.task_lifecycle_of(task_id) {
             None | Some(TaskLifecycle::Suspended) | Some(TaskLifecycle::Finished) => return,
             Some(TaskLifecycle::Blocked) => {
@@ -451,30 +440,6 @@ fn drive_resumed_task(
                 }
             }
             Some(TaskLifecycle::Runnable) | Some(TaskLifecycle::Running) => (),
-        }
-    }
-}
-
-/// Append the bytes the resumed segment wrote into its in-memory destinations.
-fn drain_handoff_relays(streams: &mut IoStreams, relays: &[HandoffRelay]) {
-    let mut buffer = [0u8; 4096];
-    for relay in relays {
-        loop {
-            match read(relay.read.as_fd(), &mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let target = if relay.fd == STDERR_FILENO {
-                        &mut *streams.err
-                    } else {
-                        &mut *streams.out
-                    };
-                    if !target.append(&bytes2wcstring(&buffer[..count])) {
-                        break;
-                    }
-                }
-                Err(nix::Error::EINTR) => continue,
-                Err(_) => break,
-            }
         }
     }
 }

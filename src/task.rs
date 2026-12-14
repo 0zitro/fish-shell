@@ -406,6 +406,13 @@ pub(crate) struct Task {
     /// itself applies. A job launch composes the two, so a resume that replaces the table reaches
     /// every later statement while the evaluation's own redirections stay.
     block_io: IoChain,
+    /// The task's own context, while it runs a resumption segment.
+    ///
+    /// The resuming command supplies the destinations its segment writes through, and those belong to
+    /// that command. The task keeps the context it had and returns to it when the segment ends, at the
+    /// task's next suspension or its finish. The context carries each destination's kind, so an
+    /// in-memory destination and the element separation its writer stated survive the resumption.
+    segment_context: Option<IoChain>,
     /// The job group nested jobs reuse.
     job_group: Option<JobGroupRef>,
     /// The scoped evaluation data of this task's evaluation.
@@ -444,6 +451,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: IoChain::new(),
+            segment_context: None,
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
             current_node: ScopedRefCell::new(None),
@@ -473,6 +481,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: IoChain::new(),
+            segment_context: None,
             job_group: None,
             scoped_data: ScopedCell::new(source.scoped_data.get()),
             current_node: ScopedRefCell::new(None),
@@ -499,6 +508,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: self.block_io.clone(),
+            segment_context: None,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -533,6 +543,7 @@ impl Task {
             pending_stage_delivery: self.pending_stage_delivery.clone(),
             identity: None,
             block_io: self.block_io.clone(),
+            segment_context: None,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -660,6 +671,33 @@ impl Task {
         self.job_group = job_group;
     }
 
+    /// Record the in-memory destinations the segment `chain` lends: the resuming command's context
+    /// over the task's own.
+    ///
+    /// The descriptors a resumption supplies are lent through the task's descriptor table; an
+    /// in-memory destination is not a descriptor, so it is lent through the evaluation context
+    /// instead. Keeping it in the context also keeps the destination's kind, so the element
+    /// separation its writer states survives the resumption.
+    pub fn lend_segment_context(&mut self, chain: &IoChain) {
+        assert!(
+            self.segment_context.is_none(),
+            "a task drives one lent segment at a time"
+        );
+        self.segment_context = Some(self.block_io.clone());
+        for io in &chain.0 {
+            if io.io_mode() == IoMode::BufferFill {
+                self.block_io.push(Arc::clone(io));
+            }
+        }
+    }
+
+    /// Return to the task's own context: the segment ends when the task parks or finishes.
+    pub fn end_segment_context(&mut self) {
+        if let Some(context) = self.segment_context.take() {
+            self.block_io = context;
+        }
+    }
+
     /// Return the scoped evaluation data of this task's evaluation.
     pub fn scoped_data(&self) -> &ScopedCell<ScopedData> {
         &self.scoped_data
@@ -695,6 +733,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: self.block_io.clone(),
+            segment_context: None,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -813,10 +852,12 @@ impl Task {
         }
         self.lifecycle = next;
         if matches!(next, TaskLifecycle::Suspended | TaskLifecycle::Finished) {
-            // A task that parks or finishes returns the descriptors a resumption lent it: they belong
-            // to the command that started the segment, not to this task's retained state, so a
-            // consumer of that command's pipe sees its end when the command returns.
+            // A task that parks or finishes returns what a resumption lent it: the descriptors and the
+            // in-memory destinations belong to the command that started the segment, not to this
+            // task's retained state, so a consumer of that command's output sees its end when the
+            // command returns.
             self.descriptors.end_segment();
+            self.end_segment_context();
         }
         true
     }
