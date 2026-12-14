@@ -2,9 +2,9 @@
 //!
 //! A `wait` does not run its observations to completion inside the builtin: it records what to
 //! observe in the task's evaluation state and the evaluator steps the observation whenever the task
-//! runs. Each observation is one event of §8.1 — a job completing or reaching a suspension point, a
-//! child process completing, or a suspension's task reaching a suspension point — with the identity
-//! and status the event writes under `--emit`.
+//! runs. Each observation is one event: a job completing or reaching a suspension point, a child
+//! process completing, or a suspension's task reaching a suspension point, with the identity and
+//! status the event writes under `--emit`.
 
 use crate::builtins::{STATUS_CMD_ERROR, STATUS_CMD_OK};
 use crate::byte_transfer::{

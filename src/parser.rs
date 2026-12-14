@@ -1321,7 +1321,8 @@ impl Parser {
             .filter(|job| self.job_has_live_stage(job))
     }
 
-    /// Return whether a stage of `job` is live, in the sense of §4.5.
+    /// Return whether a stage of `job` is live: a task stage whose task has not finished, or a
+    /// process that has not completed.
     pub(crate) fn job_has_live_stage(&self, job: &Job) -> bool {
         job.processes()
             .iter()

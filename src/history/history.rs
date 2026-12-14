@@ -34,7 +34,7 @@ use crate::{
     parser::Parser,
     path::{ValidatedPath, path_get_data, path_is_valid},
     prelude::*,
-    threads::{ThreadPool, assert_is_background_thread},
+    threads::{ForkBoundary, ThreadPool, assert_is_background_thread},
     wildcard::wildcard_match,
     wutil::{FileId, file_id_for_file, wrealpath, wstat},
 };
@@ -788,7 +788,7 @@ impl HistoryImpl {
             boundary_timestamp: SystemTime::now(),
             countdown_to_vacuum: None,
             // Up to 8 threads, no soft min.
-            thread_pool: ThreadPool::new(0, 8),
+            thread_pool: ThreadPool::new(0, 8, ForkBoundary::Continue),
         }
     }
 
@@ -1239,6 +1239,19 @@ impl History {
         }
     }
 
+    /// Release the shell's history objects in a forked child that continues an evaluation.
+    ///
+    /// A history object's pool has no workers in the child, and the object's mutex may be held by a
+    /// worker the child did not inherit: destroying it is undefined and locking it would deadlock.
+    /// The child must not observe the shell's history either, so the objects are leaked and the
+    /// registry starts empty; `History::new` then builds the non-interactive default for the child.
+    pub(crate) fn forget_inherited_histories() {
+        let mut histories = HISTORIES.lock().unwrap();
+        for history in std::mem::take(&mut *histories).into_values() {
+            std::mem::forget(history);
+        }
+    }
+
     /// Returns whether this is using the default name.
     pub fn is_default(&self) -> bool {
         self.imp().is_default()
@@ -1583,6 +1596,18 @@ impl HistorySearch {
 
     /// Finds the next search result. Returns `true` if one was found.
     pub fn go_to_next_match(&mut self, direction: SearchDirection) -> bool {
+        self.go_to_next_match_unless(direction, &mut || false)
+    }
+
+    /// Finds the next search result, abandoned when `cancel` reports so; returns `false` then.
+    ///
+    /// The scan is one loop over history items, so a caller that must not hold a worker for a whole
+    /// scan passes a cancellation check here rather than between calls.
+    pub fn go_to_next_match_unless(
+        &mut self,
+        direction: SearchDirection,
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> bool {
         let invalid_index = match direction {
             SearchDirection::Backward => usize::MAX,
             SearchDirection::Forward => 0,
@@ -1594,6 +1619,10 @@ impl HistorySearch {
 
         let mut index = self.current_index;
         loop {
+            if cancel() {
+                return false;
+            }
+
             // Backwards means increasing our index.
             match direction {
                 SearchDirection::Backward => index += 1,
@@ -1632,8 +1661,10 @@ impl HistorySearch {
     }
 
     /// Move current index so there is `value` matches in between new and old indexes
-    pub fn search_forward(&mut self, value: usize) {
-        while self.go_to_next_match(SearchDirection::Forward) && self.deduper.len() <= value {}
+    pub fn search_forward_unless(&mut self, value: usize, cancel: &mut dyn FnMut() -> bool) {
+        while self.go_to_next_match_unless(SearchDirection::Forward, cancel)
+            && self.deduper.len() <= value
+        {}
         self.deduper.clear();
     }
 

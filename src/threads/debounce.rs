@@ -182,6 +182,7 @@ mod tests {
     use super::{Debounce, ThreadPool};
     use crate::fd_monitor::FdEventSignaller;
     use crate::global_safety::RelaxedAtomicBool;
+    use crate::threads::ForkBoundary;
 
     use std::sync::{
         Arc, Condvar, Mutex,
@@ -192,7 +193,7 @@ mod tests {
     #[test]
     #[allow(clippy::needless_range_loop)]
     fn test_debounce() {
-        let pool = ThreadPool::new(1, 16);
+        let pool = ThreadPool::new(1, 16, ForkBoundary::Stop);
         let event_signaller = Arc::new(FdEventSignaller::new());
         // Run 8 functions using a condition variable.
         // Only the first and last should run.
@@ -257,7 +258,7 @@ mod tests {
     #[test]
     fn test_debounce_timeout() {
         // Verify that debounce doesn't wait forever.
-        let pool = ThreadPool::new(1, 16);
+        let pool = ThreadPool::new(1, 16, ForkBoundary::Stop);
         let event_signaller = Arc::new(FdEventSignaller::new());
         let timeout = Duration::from_millis(500);
         let db = Debounce::new(&pool, &event_signaller, timeout);

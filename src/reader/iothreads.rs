@@ -3,7 +3,7 @@
 
 use super::{Reader, reader};
 use crate::fd_monitor::FdEventSignaller;
-use crate::threads::{Debounce, ThreadPool};
+use crate::threads::{Debounce, ForkBoundary, ThreadPool};
 use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,7 @@ pub(super) struct Debouncers {
 
 impl Debouncers {
     pub fn new() -> Self {
-        let pool = ThreadPool::new(1, IO_MAX_THREADS);
+        let pool = ThreadPool::new(1, IO_MAX_THREADS, ForkBoundary::Stop);
         // These timeouts control how long until a thread is considered abandoned and
         // any queued work is assigned to a new thread.
         let event_signaller = Arc::new(FdEventSignaller::new());

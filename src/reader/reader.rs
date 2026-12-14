@@ -1353,6 +1353,31 @@ pub fn read_generation_count() -> u32 {
     GENERATION.load(Ordering::Relaxed)
 }
 
+/// Invalidate the background work that belongs to the current command line.
+///
+/// The background performers cancel when the generation count changes (see [`get_bg_context`]), so
+/// advancing it abandons every unfinished computation: a fork boundary stops its pool at the
+/// performers' next checkpoint instead of waiting for the whole computation, and the stale results
+/// are dropped by the reader because they no longer match the line.
+pub(crate) fn abandon_background_work() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Release the shell's reading contexts in a forked child that continues an evaluation.
+///
+/// The child cannot drop them: their state may hold a mutex a vanished thread held, and destroying
+/// such a mutex is undefined. It must not observe them either, so they are leaked and the stack
+/// starts empty. The child's command line state is therefore empty, and any history it uses is the
+/// non-interactive default that `History::new` builds for it.
+pub(crate) fn forget_inherited_state() {
+    for reader in reader_data_stack().drain(..) {
+        std::mem::forget(reader);
+    }
+    // The command line state is a process-global snapshot the reader updates as it reads. With no
+    // reading context left, it is this process's own empty state.
+    *commandline_state_snapshot() = CommandlineState::new();
+}
+
 /// We try to ensure that syntax highlighting completes appropriately before executing what the user
 /// typed. But we do not want it to block forever - e.g. it may hang on determining if an arbitrary
 /// argument is a path. This is how long we'll wait (in milliseconds) before giving up and
@@ -5883,13 +5908,19 @@ pub(super) enum HistoryPagerInvocation {
     Refresh,
 }
 
+/// Search the history for the pager's next page.
+///
+/// `generation` is the reader generation the search was started for. The scan is a loop over every
+/// item, so it is abandoned when the generation changes (see [`abandon_background_work`]) rather
+/// than held to the end; `None` says the answer belongs to a line that is gone.
 fn history_pager_search(
     history: &Arc<History>,
     direction: SearchDirection,
     motion: Option<SelectionMotion>,
     history_index: usize,
     search_string: &wstr,
-) -> HistoryPagerResult {
+    generation: u32,
+) -> Option<HistoryPagerResult> {
     // Limit the number of elements to half the screen like we do for completions
     // Note that this is imperfect because we could have a multi-column layout.
     //
@@ -5897,6 +5928,7 @@ fn history_pager_search(
     // but that can't really be helped.
     // (subtract 2 for the search line and the prompt)
     let page_size = cmp::max(termsize_last().height() / 2 - 2, 12);
+    let mut cancelled = || generation != read_generation_count();
     let mut completions = Vec::with_capacity(page_size);
     let new_search = |search_type| {
         HistorySearch::new_with(
@@ -5908,21 +5940,33 @@ fn history_pager_search(
         )
     };
     let mut search = new_search(SearchType::ContainsGlob);
-    if !search.go_to_next_match(direction) && !contains_wildcards(search_string) {
+    if !search.go_to_next_match_unless(direction, &mut cancelled)
+        && !contains_wildcards(search_string)
+    {
         // If there were no matches, and the user is not intending for
         // wildcard search, try again with subsequence search.
         search = new_search(SearchType::ContainsSubsequence);
-        search.go_to_next_match(direction);
+        search.go_to_next_match_unless(direction, &mut cancelled);
+    }
+    if cancelled() {
+        return None;
     }
     // When searching, first we need to find the element before first shown.
-    search.search_forward(match direction {
-        SearchDirection::Forward => page_size,
-        SearchDirection::Backward => 0,
-    });
+    search.search_forward_unless(
+        match direction {
+            SearchDirection::Forward => page_size,
+            SearchDirection::Backward => 0,
+        },
+        &mut cancelled,
+    );
     let first_index = search.current_index();
-    let mut next_match_found = search.go_to_next_match(SearchDirection::Backward);
+    let mut next_match_found =
+        search.go_to_next_match_unless(SearchDirection::Backward, &mut cancelled);
     let first_shown = search.current_index();
     while completions.len() < page_size && next_match_found {
+        if cancelled() {
+            return None;
+        }
         let item = search.current_item();
         completions.push(Completion::new(
             item.str().to_owned(),
@@ -5935,7 +5979,11 @@ fn history_pager_search(
                 ..Default::default()
             },
         ));
-        next_match_found = search.go_to_next_match(SearchDirection::Backward);
+        next_match_found =
+            search.go_to_next_match_unless(SearchDirection::Backward, &mut cancelled);
+    }
+    if cancelled() {
+        return None;
     }
     let last_index = search.current_index();
     let range = first_index..last_index;
@@ -5946,14 +5994,15 @@ fn history_pager_search(
             Some(SelectionMotion::Prev),
             history.size() + 1,
             search_string,
+            generation,
         )
     } else {
-        HistoryPagerResult {
+        Some(HistoryPagerResult {
             matched_commands: completions,
             range,
             first_shown,
             motion,
-        }
+        })
     }
 }
 
@@ -5990,11 +6039,23 @@ impl ReaderData {
         // The answer belongs to the generation it is started for; a deletion's synchronous refresh
         // advances the generation, so a background answer computed before it cannot overwrite it.
         let generation = self.history_pager_generation;
+        // The search itself is abandoned when the reader generation changes, so a fork boundary does
+        // not wait for a whole-history scan.
+        let reader_generation = read_generation_count();
         let history = self.history.clone();
         let performer = move || -> iothreads::Callback {
-            let result = history_pager_search(&history, direction, motion, index, &search_term);
+            let result = history_pager_search(
+                &history,
+                direction,
+                motion,
+                index,
+                &search_term,
+                reader_generation,
+            );
             Box::new(move |r: &mut Reader| {
-                if r.history_pager_generation == generation {
+                if r.history_pager_generation == generation
+                    && let Some(result) = result
+                {
                     r.fill_history_pager_complete(result, why, old_pager_index);
                 }
             })
@@ -6023,7 +6084,9 @@ impl<'a> Reader<'a> {
             None,
             index,
             &search_term,
-        );
+            read_generation_count(),
+        )
+        .expect("a synchronous pager search is never abandoned");
         self.fill_history_pager_complete(result, HistoryPagerInvocation::Refresh, old_pager_index);
     }
 
@@ -7303,9 +7366,12 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{combine_command_and_autosuggestion, completion_apply_to_command_line};
+    use super::{
+        abandon_background_work, combine_command_and_autosuggestion,
+        completion_apply_to_command_line, read_generation_count,
+    };
     use crate::complete::{CompleteFlags, ReplacementScope};
-    use crate::operation_context::{OperationContext, no_cancel};
+    use crate::operation_context::{OperationContext, get_bg_context, no_cancel};
     use crate::prelude::*;
     use crate::tests::prelude::*;
 
@@ -7664,5 +7730,19 @@ mod tests {
             Edit::new(6..6, L!("n").to_owned()),
             None,
         );
+    }
+
+    /// Advancing the generation abandons work started for the previous one.
+    #[test]
+    fn abandon_background_work_cancels_a_previous_generation() {
+        test_init();
+        let vars = crate::env::EnvStack::globals().snapshot();
+        let context = get_bg_context(&vars, read_generation_count());
+        assert!(
+            !context.check_cancel(),
+            "a current generation does not cancel"
+        );
+        abandon_background_work();
+        assert!(context.check_cancel(), "the abandoned generation cancels");
     }
 }

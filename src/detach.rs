@@ -7,12 +7,16 @@
 //! anything.
 //!
 //! The fork's child is a shell, not a program that only execs, so it must be able to run arbitrary
-//! evaluator code. That requires a quiescent parent: the forking thread holds no fish lock and no
-//! other fish thread exists, because a `std::sync::Mutex` held by a thread the child does not inherit
-//! stays held forever, and a lock inside the continuation's own state (a capture's buffer, say)
-//! cannot be named to a `pthread_atfork` handler. The parent's background workers are stopped for
-//! the fork and restarted after it; a worker that cannot stop within the bound makes the boundary
-//! unavailable, and the continuation then continues in the shell as a runnable or blocked one does.
+//! evaluator code. That requires a parent whose threads hold no lock the child reaches: a
+//! `std::sync::Mutex` held by a thread the child does not inherit stays held forever, and a lock
+//! inside the continuation's own state (a capture's buffer, say) cannot be named to a
+//! `pthread_atfork` handler. The fork boundary therefore stops the fd monitor and the reader pool,
+//! whose workers hold the capture, completion, abbreviation and term-size locks a detached
+//! evaluation can take; the history pool needs no stop because the child owns fresh history state
+//! and never touches the shell's history object. Reader work is abandoned first by advancing the
+//! reader generation the performers cancel on. A worker that cannot stop within the bound makes the
+//! boundary unavailable, and the continuation then continues in the shell as a runnable or blocked
+//! one does.
 //!
 //! The child bootstraps the runtime it cannot inherit (the topic monitor, the universal notifier,
 //! the thread pools), keeps only the evaluation closure it carries, drops every record that names
@@ -69,8 +73,7 @@ pub(crate) enum Detachment {
 
 /// The evaluation a disowned entry owns: its tasks and the jobs their frames evaluate, recursively.
 ///
-/// This is decision 19's evaluation closure, used as the ownership boundary between the two
-/// processes the fork creates.
+/// The closure is the ownership boundary between the two processes the fork creates.
 struct EvaluationClosure {
     /// Every job the entry's evaluation reaches, the entry itself first.
     jobs: Vec<Rc<Job>>,
@@ -158,6 +161,8 @@ pub(crate) fn detach(parser: &mut Parser, job: &Rc<Job>) -> Detachment {
         resume_runtime();
         return continue_in_shell(parser, job);
     }
+    // The child allocates before it runs the evaluation, so the fork must run the C library's fork
+    // handlers: `try_execute_fork` calls `fork`, not `_Fork`, which skips them.
     let child = match try_execute_fork() {
         Ok(child) => child,
         Err(_) => {
@@ -200,20 +205,21 @@ fn continue_in_shell(parser: &mut Parser, job: &Job) -> Detachment {
     Detachment::Continued
 }
 
-/// Stop every background worker, leaving the caller the only live fish thread.
+/// Stop every worker a fork boundary covers.
 ///
 /// Return whether the bound was met. A worker inside a long operation can delay the stop, which is
 /// why the boundary has a bound and a stated failure.
 fn quiesce_for_fork() -> bool {
     threads::assert_is_main_thread();
+    // Background reader work must not hold its locks past a check: advance the reader generation the
+    // performers cancel on, so an unfinished highlight, autosuggestion or completion aborts at its
+    // next checkpoint and the pool exits promptly.
+    crate::reader::abandon_background_work();
     let deadline = Instant::now() + QUIESCE_BOUND;
     if !crate::io::fd_monitor().stop_and_wait(deadline) {
         return false;
     }
-    if !ThreadPool::stop_all(deadline) {
-        return false;
-    }
-    threads::wait_for_single_thread(deadline)
+    ThreadPool::stop_fork_boundary(deadline)
 }
 
 /// Let the background workers run again.
@@ -295,7 +301,13 @@ fn run_detached_process(
     // The inherited wake-up names the shell's signal, which this process duplicated at the fork: both
     // would consume each other's posts. The monitor keeps the retained captures and gets its own.
     crate::io::fd_monitor().replace_wakeup();
-    ThreadPool::restart_all();
+
+    // The pools this process inherited have no workers, and the history state a retiring worker of
+    // the shell held must not be reached or destroyed: the reader contexts and the histories are
+    // leaked rather than dropped, their registries are cleared, and the history this process uses is
+    // the non-interactive default it creates for itself.
+    crate::reader::forget_inherited_state();
+    crate::history::History::forget_inherited_histories();
 
     parser.reset_process_namespaces();
 

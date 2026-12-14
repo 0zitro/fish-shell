@@ -19,28 +19,6 @@ const THREAD_ASSERTS_CFG_FOR_TESTING: bool = cfg!(test);
 /// This allows us to notice when we've forked.
 static IS_FORKED_PROC: AtomicBool = AtomicBool::new(false);
 
-/// The number of live fish threads, including the main thread.
-///
-/// A fork's child inherits the address space but none of the other threads, so a child may run
-/// arbitrary evaluator code only when this count is one: every lock an absent thread held would
-/// otherwise stay held forever.
-static LIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
-
-/// Guards [`LIVE_THREADS`] changes, so a waiting thread observes every one of them.
-static LIVE_THREADS_LOCK: Mutex<()> = Mutex::new(());
-static LIVE_THREADS_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
-
-/// Decrements the live-thread count when a spawned thread ends.
-struct LiveThread;
-
-impl Drop for LiveThread {
-    fn drop(&mut self) {
-        let _guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
-        LIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
-        LIVE_THREADS_CHANGED.notify_all();
-    }
-}
-
 /// How long an idle [`ThreadPool`] thread will wait for work (against the condition variable)
 /// before exiting.
 const IO_WAIT_FOR_WORK_DURATION: Duration = Duration::from_millis(500);
@@ -54,7 +32,6 @@ pub fn init() {
         .set(thread_id())
         .map_err(|_| ())
         .expect("threads::init() must only be called once (at startup)!");
-    LIVE_THREADS.store(1, Ordering::Relaxed);
 
     extern "C" fn child_post_fork() {
         IS_FORKED_PROC.store(true, Ordering::Relaxed);
@@ -140,29 +117,11 @@ pub fn is_forked_child() -> bool {
 ///
 /// The `pthread_atfork` hook marks every forked process, and the assertions on that mark refuse
 /// operations a child that only execs must not perform. A child that stays a shell performs them.
+/// The pool registry is cleared as well: the pools it inherited have no workers in this process, so
+/// no fork boundary may wait for them; the child's own state creates the pools it uses.
 pub fn reset_after_fork() {
     IS_FORKED_PROC.store(false, Ordering::Relaxed);
-}
-
-/// Wait until the only live fish thread is the caller, bounded by `deadline`.
-///
-/// Ask every [`ThreadPool`] to stop first: a worker that exits on its own is not guaranteed to do so
-/// within the bound. Return whether the count reached one.
-pub fn wait_for_single_thread(deadline: Instant) -> bool {
-    let mut guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
-    loop {
-        if LIVE_THREADS.load(Ordering::Relaxed) <= 1 {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        let (next, _timeout) = LIVE_THREADS_CHANGED
-            .wait_timeout(guard, deadline - now)
-            .expect("Mutex poisoned!");
-        guard = next;
-    }
+    THREAD_POOLS.lock().expect("Mutex poisoned!").clear();
 }
 
 #[inline(always)]
@@ -208,12 +167,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
     // extant requests. So we can ignore failure with some confidence.
     // We don't have to port the PTHREAD_CREATE_DETACHED logic. Rust threads are detached
     // automatically if the returned join handle is dropped.
-    {
-        let _guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
-        LIVE_THREADS.fetch_add(1, Ordering::Relaxed);
-    }
     let result = match std::thread::Builder::new().spawn(move || {
-        let _live = LiveThread;
         callback();
     }) {
         Ok(handle) => {
@@ -225,9 +179,6 @@ pub fn spawn<F: FnOnce() + Send + 'static>(callback: F) -> bool {
         }
         Err(e) => {
             eprintf!("rust thread spawn failure: %s\n", e);
-            let _guard = LIVE_THREADS_LOCK.lock().expect("Mutex poisoned!");
-            LIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
-            LIVE_THREADS_CHANGED.notify_all();
             false
         }
     };
@@ -253,6 +204,21 @@ struct ThreadPoolProtected {
     pub terminate: bool,
 }
 
+/// Whether a fork boundary must stop a pool.
+///
+/// A forked child inherits the address space but no other thread, so every lock a vanished worker
+/// held stays held for ever in the child. A pool whose workers can hold a lock the child reaches
+/// must therefore be stopped before the fork; a pool whose locks the child cannot reach — because
+/// the child owns fresh state instead of the workers' objects — may keep running.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ForkBoundary {
+    /// The child can reach the locks this pool's workers hold: stop it before a fork.
+    Stop,
+    /// The child cannot reach the locks this pool's workers hold: a fork may be taken with it
+    /// running.
+    Continue,
+}
+
 pub struct ThreadPool {
     /// The mutex to access shared state between [`ThreadPool`] and [`WorkerThread`] instances. This
     /// is accessed both standalone and via [`cond_var`](Self::cond_var).
@@ -264,6 +230,8 @@ pub struct ThreadPool {
     /// The maximum number of threads that will be created to service outstanding work requests, by
     /// default. This may be bypassed.
     max_threads: usize,
+    /// Whether a fork boundary stops this pool.
+    fork_boundary: ForkBoundary,
 }
 
 /// Every live thread pool, so a fork can stop and restart them without naming their owners.
@@ -282,18 +250,25 @@ impl std::fmt::Debug for ThreadPool {
         f.debug_struct("ThreadPool")
             .field("min_threads", &self.soft_min_threads)
             .field("max_threads", &self.max_threads)
+            .field("fork_boundary", &self.fork_boundary)
             .finish()
     }
 }
 
 impl ThreadPool {
-    /// Construct a new `ThreadPool` instance with the specified min and max num of threads.
-    pub fn new(soft_min_threads: usize, max_threads: usize) -> Arc<Self> {
+    /// Construct a new `ThreadPool` instance with the specified min and max num of threads, and
+    /// whether a fork boundary stops it.
+    pub fn new(
+        soft_min_threads: usize,
+        max_threads: usize,
+        fork_boundary: ForkBoundary,
+    ) -> Arc<Self> {
         let pool = Arc::new(ThreadPool {
             shared: Default::default(),
             cond_var: Default::default(),
             soft_min_threads,
             max_threads,
+            fork_boundary,
         });
         THREAD_POOLS
             .lock()
@@ -302,10 +277,16 @@ impl ThreadPool {
         pool
     }
 
-    /// Ask every live pool to stop, bounded by `deadline`.
-    pub fn stop_all(deadline: Instant) -> bool {
-        live_thread_pools()
+    /// Stop every live pool a fork boundary covers, bounded by `deadline`.
+    pub fn stop_fork_boundary(deadline: Instant) -> bool {
+        Self::stop_fork_boundary_pools(&live_thread_pools(), deadline)
+    }
+
+    /// Stop the pools in `pools` that a fork boundary covers, bounded by `deadline`.
+    fn stop_fork_boundary_pools(pools: &[Arc<ThreadPool>], deadline: Instant) -> bool {
+        pools
             .iter()
+            .filter(|pool| pool.fork_boundary == ForkBoundary::Stop)
             .all(|pool| pool.stop_and_wait(deadline))
     }
 
@@ -530,13 +511,13 @@ impl ThreadPool {
 mod tests {
     use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 
-    use super::{spawn, thread_id};
+    use super::{ForkBoundary, ThreadPool, spawn, thread_id};
 
     use std::sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicI32, Ordering},
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn test_thread_ids() {
@@ -625,6 +606,67 @@ mod tests {
                 "Timeout waiting for condition variable to be notified! ",
                 "Does the platform support signalling a condvar without the mutex held?"
             )
+        );
+    }
+
+    /// A fork boundary stops only the pools it covers, and waits for their work.
+    #[test]
+    fn fork_boundary_stops_only_the_pools_it_covers() {
+        let stopping = ThreadPool::new(0, 1, ForkBoundary::Stop);
+        let continuing = ThreadPool::new(0, 1, ForkBoundary::Continue);
+        let (stopping_started_tx, stopping_started_rx) = std::sync::mpsc::channel();
+        let (stopping_done_tx, stopping_done_rx) = std::sync::mpsc::channel();
+        let (continuing_started_tx, continuing_started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+
+        stopping.perform(move || {
+            stopping_started_tx
+                .send(())
+                .expect("the test observes the worker");
+            std::thread::sleep(Duration::from_millis(50));
+            stopping_done_tx
+                .send(())
+                .expect("the test observes the item");
+        });
+        continuing.perform(move || {
+            continuing_started_tx
+                .send(())
+                .expect("the test observes the worker");
+            release_rx
+                .lock()
+                .unwrap()
+                .recv()
+                .expect("the test releases the worker");
+        });
+        stopping_started_rx
+            .recv()
+            .expect("the stopping worker started");
+        continuing_started_rx
+            .recv()
+            .expect("the continuing worker started");
+
+        assert!(
+            ThreadPool::stop_fork_boundary_pools(
+                &[Arc::clone(&stopping), Arc::clone(&continuing)],
+                Instant::now() + Duration::from_secs(2),
+            ),
+            "the boundary stops every pool it covers"
+        );
+        assert!(
+            stopping_done_rx.try_recv().is_ok(),
+            "the boundary waited for the covered pool's item"
+        );
+
+        // The continuing pool's worker still holds its item: the boundary did not wait for it.
+        release_tx.send(()).expect("the worker is released");
+        assert!(
+            continuing.stop_and_wait(Instant::now() + Duration::from_secs(2)),
+            "the continuing pool stops once its work is done"
+        );
+        assert!(
+            stopping.stop_and_wait(Instant::now() + Duration::from_secs(2)),
+            "the stopping pool is stopped"
         );
     }
 }

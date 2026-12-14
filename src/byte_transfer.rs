@@ -494,7 +494,9 @@ mod tests {
                         );
                     }
                     Readiness::Readable => {
-                        let feed = feed.as_mut().expect("only a fed source waits for its source");
+                        let feed = feed
+                            .as_mut()
+                            .expect("only a fed source waits for its source");
                         feed.feed();
                     }
                 },
