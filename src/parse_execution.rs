@@ -65,7 +65,7 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     redirection::{RedirectionMode, RedirectionSpec, RedirectionSpecList},
     signal::RawSignal,
-    task::{StageTask, Task, TaskId, TaskLifecycle, WaitReason},
+    task::{PipelineResultDestination, StageTask, Task, TaskId, TaskLifecycle, WaitReason},
     task_frame::{
         AndorJobListFrame, BeginFrame, ConjunctionFrame, EvalFrame, EvalKind, EventEvaluation,
         FileEvaluation, ForFrame, ForHeaderExpansion, ForHeaderPhase, Frame, FrameStack,
@@ -860,10 +860,10 @@ impl ExecutionContext {
 
     /// Record the block descriptors the execution writes through on the task that owns them.
     fn set_block_io(&mut self, ctx: &mut OperationContext<'_>, block_io: IoChain) {
+        self.block_io = block_io;
         let job_group = self.job_group.clone();
         ctx.parser()
-            .set_current_task_evaluation_context(block_io, job_group);
-        self.block_io = ctx.parser().current_task_block_io();
+            .set_current_task_evaluation_context(self.block_io.clone(), job_group);
     }
 
     /// Record the job group the execution reuses on the task that owns it.
@@ -947,11 +947,17 @@ impl ExecutionContext {
             // pipe when it feeds one, otherwise the enclosing evaluation's output. The stage's own
             // redirections select only its output, not its result.
             if let Some(values) = ctx.parser().take_delivered_values() {
-                // The result belongs to the destination the stage recorded when it was created. A
-                // resumption changes the destinations the segment writes through; it does not change
-                // where the suspended command's own result goes, and that result must reach the
-                // capture the command was evaluated in rather than the resuming command's output.
-                let pipeline_result_destination = frame.stage.pipeline_result_destination.clone();
+                // The stage restored its enclosing descriptors when its builtin returned, so the
+                // execution context's block IO is the enclosing output the result belongs to.
+                let pipeline_result_destination = match &frame.stage.output_pipe {
+                    Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
+                    None => {
+                        let context = self.block_io.clone();
+                        PipelineResultDestination::Enclosing(
+                            ctx.parser().evaluation_chain(&context),
+                        )
+                    }
+                };
                 let transfers =
                     crate::exec::delivered_value_transfers(&values, &pipeline_result_destination);
                 if !transfers.is_empty() {

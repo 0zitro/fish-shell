@@ -5,12 +5,12 @@ use crate::byte_transfer::{
     ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
 };
 use crate::exec::{
-    CaptureDestination, CaptureForward, ResumeDestination, ResumeEndpoint, ResumeOperation,
-    StageOperation, StdinFeed, captured_destinations, destination_context,
+    CaptureDestination, ResumeDestination, ResumeEndpoint, ResumeOperation, StageOperation,
+    StdinFeed, captured_destinations, resume_descriptors,
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
-use crate::io::{IoBuffer, IoMode};
+use crate::io::{IoChain, IoDataRef, IoMode};
 use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_execution::OperationStep;
 use crate::parse_tree::parse_source;
@@ -18,7 +18,7 @@ use crate::proc::{
     ConcreteAssignment, InternalJobId, RecordedChannel, SuspensionDirection, SuspensionForm,
     SuspensionHandle, SuspensionRecord, SuspensionResolution,
 };
-use crate::task::{DescriptorWait, Task, TaskId, TaskLifecycle, WaitCondition, WaitReason};
+use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::task_frame::{EvalFrame, EvalKind, Frame};
 use fish_wcstringutil::join_strings;
 use fish_widestring::bytes2wcstring;
@@ -101,8 +101,8 @@ fn parse_resume_operands<'a>(
 
 /// Consume a suspension and continue it with the command's descriptors.
 ///
-/// A task suspension hands the resumed segment the command's descriptors and runs the task to its
-/// next stop. A descriptor-only suspension moves the recorded bytes across the stage's blocking
+/// A task suspension hands the continued task the command's descriptors and runs it to its next
+/// stop. A descriptor-only suspension moves the recorded bytes across the stage's blocking
 /// operation, so the task blocks on the descriptors and the producing job while the scheduler runs
 /// whatever the stream feeds.
 pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> BuiltinResult {
@@ -338,9 +338,9 @@ pub fn resume(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) 
     }
 }
 
-/// Continue the task a suspension retains and lend it the destinations of the resuming command.
+/// Continue the task a suspension retains with the destinations of the resuming command.
 ///
-/// The resumed segment writes through the destinations the `resume` command writes through, because
+/// The continued task writes through the destinations the `resume` command writes through, because
 /// the task's evaluation context carries them: a descriptor stays a descriptor, and a destination the
 /// shell holds in memory stays an in-memory destination, so its element separation survives. Return at
 /// the point at which the task next stops, with that point's status.
@@ -365,12 +365,14 @@ fn resume_task(
     if streams.err.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
-    let segment_chain = destination_context(streams.io_chain);
     let inherited = parser
         .task(continuation)
-        .map(inherited_captures)
+        .and_then(|task| task.stage())
+        .map(|stage| captures_of(&stage.base_io))
         .unwrap_or_default();
-    let Some((task_id, job_id)) = parser.start_resumed_task(continuation, &segment_chain) else {
+    let resuming_descriptors = resume_descriptors(streams.io_chain);
+    let Some((task_id, job_id)) = parser.start_resumed_task(continuation, &resuming_descriptors)
+    else {
         streams
             .err
             .appendln(wgettext!("resume: the suspended task is gone"));
@@ -400,7 +402,7 @@ fn resume_process_assignments(parser: &Parser) -> Vec<ConcreteAssignment> {
 }
 
 /// Install each use-site assignment in the resumed task's store, in the scope the binding belongs
-/// to, and return the records that restore the bindings the segment replaced.
+/// to, and return the records that restore the bindings the continuation replaced.
 fn install_use_site_bindings(
     parser: &Parser,
     task_id: TaskId,
@@ -450,33 +452,33 @@ fn drive_resumed_task(parser: &mut Parser, task_id: TaskId) {
     }
 }
 
-/// Return the captured channels the task inherited when it was created.
-///
-/// A command-form source's standard output and standard error are captured channels of the job that
-/// evaluates it; a later resumption writes them into those channels, so what it appends there is the
-/// resuming command's output.
-fn inherited_captures(task: &Task) -> Vec<(RawFd, IoBuffer)> {
-    task.block_io()
+/// Return the captured channels a chain inherits.
+fn captures_of(chain: &IoChain) -> Vec<(RawFd, IoDataRef)> {
+    chain
         .0
         .iter()
-        .take(task.inherited_context_len())
-        .filter(|io| io.io_mode() == IoMode::BufferFill)
-        .filter_map(|io| {
-            io.as_bufferfill()
-                .map(|capture| (io.fd(), capture.buffer().clone()))
-        })
+        .filter(|io| io.as_bufferfill().is_some())
+        .map(|io| (io.fd(), Arc::clone(io)))
         .collect()
 }
 
-/// Append the elements the resumed segment wrote into its inherited captured channels.
-fn forward_inherited_captures(channels: &[(RawFd, IoBuffer)], streams: &mut IoStreams) {
-    for (fd, buffer) in channels {
+/// Append the elements the continued task wrote into the captured channels it inherited.
+///
+/// A command-form source writes its standard output and standard error into those channels, so what
+/// it appended while the resumption ran is the resuming command's output; forwarding the elements
+/// keeps the separation the writer stated.
+fn forward_inherited_captures(channels: &[(RawFd, IoDataRef)], streams: &mut IoStreams) {
+    for (fd, channel) in channels {
+        let Some(capture) = channel.as_bufferfill() else {
+            continue;
+        };
+        capture.drain_available();
         let target = if *fd == STDERR_FILENO {
             &mut *streams.err
         } else {
             &mut *streams.out
         };
-        for element in buffer.take_elements() {
+        for element in capture.buffer().take_elements() {
             target.append_with_separation(
                 &bytes2wcstring(&element.contents),
                 element.separation,
@@ -605,12 +607,8 @@ fn descriptor_operation(
             SuspensionDirection::InOut => stream_destination(&destinations, false),
         };
         let shell_end = match channel {
-            RecordedChannel::Capture(buffer) => {
-                captures.push(CaptureForward {
-                    buffer,
-                    destination,
-                    pending: None,
-                });
+            RecordedChannel::Capture(channel) => {
+                captures.push((destination, channel));
                 continue;
             }
             RecordedChannel::Descriptor(shell_end) => shell_end,
@@ -723,6 +721,7 @@ fn descriptor_operation(
     ResumeOperation {
         endpoints,
         captures,
+        transfers: Vec::new(),
         stdin,
         job: suspension.job(),
         failed: false,
@@ -793,14 +792,49 @@ pub(crate) fn step_resume_operation(
             progressed |= moved;
             waits.extend(wait);
         }
-        // Captured channels move their elements before the descriptor relays: a source writes its
-        // recorded channels in order, and an element buffered before a later channel's bytes goes
-        // out first.
-        for forward in &mut operation.captures {
-            let (moved, wait) = forward.step();
-            progressed |= moved;
-            waits.extend(wait);
+        // A recorded capture's elements reach their destination before the recorded descriptors
+        // move, and a capture's pipe is read here so the elements its producer already wrote are
+        // ordered before them.
+        for (destination, channel) in &operation.captures {
+            let Some(capture) = channel.as_bufferfill() else {
+                continue;
+            };
+            capture.drain_available();
+            let elements = capture.buffer().take_elements();
+            if elements.is_empty() {
+                continue;
+            }
+            progressed = true;
+            match destination {
+                ResumeDestination::Buffer(buffer) => {
+                    for element in elements {
+                        if !buffer.append(&element.contents, element.separation) {
+                            break;
+                        }
+                    }
+                }
+                ResumeDestination::Descriptor(fd) => {
+                    let mut bytes = Vec::new();
+                    for element in elements {
+                        bytes.extend_from_slice(&element.contents);
+                    }
+                    operation.transfers.push(ByteTransfer::memory(
+                        Arc::new(bytes),
+                        TransferSink::Descriptor(*fd),
+                    ));
+                }
+                ResumeDestination::Discard => (),
+            }
         }
+        operation
+            .transfers
+            .retain_mut(|transfer| match transfer.step() {
+                TransferStep::Complete | TransferStep::Failed(_) => false,
+                TransferStep::Wait(wait) => {
+                    waits.push(wait);
+                    true
+                }
+            });
         for endpoint in &mut operation.endpoints {
             let (moved, refused, wait) = step_endpoint(endpoint);
             progressed |= moved;
@@ -820,9 +854,9 @@ pub(crate) fn step_resume_operation(
                     .as_ref()
                     .is_some_and(ByteTransfer::has_pending_bytes)
         }) || operation
-            .captures
+            .transfers
             .iter()
-            .any(CaptureForward::has_pending_bytes);
+            .any(ByteTransfer::has_pending_bytes);
         let outputs_closed = !operation
             .endpoints
             .iter()

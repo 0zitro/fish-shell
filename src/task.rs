@@ -12,7 +12,7 @@ use crate::event::EventHandler;
 use crate::exec::StageOperation;
 use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
-use crate::io::{IoChain, IoClose, IoDataRef, IoFd, IoMode};
+use crate::io::{IoChain, IoClose, IoFd, IoMode};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{Block, BlockId, ScopedData};
 use crate::prelude::*;
@@ -270,29 +270,29 @@ pub(crate) struct TaskDescriptors {
     cwd_fd: Option<Arc<OwnedFd>>,
     /// The descriptors the task records by number.
     descriptor_table: DescriptorTable,
-    /// The table the task records while it runs a resumption segment.
+    /// The task's own descriptor table, kept while it runs the continuation.
     ///
     /// A task's descriptor table is durable and survives every stop. A resumption supplies the
-    /// descriptors its segment writes through; those belong to the resuming command, so the task keeps
-    /// the table it had and returns to it when the segment ends, at the task's next suspension or its
-    /// finish. Entries the segment records over the durable table thus end with the segment.
-    segment_table: Option<DescriptorTable>,
+    /// descriptors the continuation writes through; those belong to the resuming command, so the task
+    /// keeps the table it had and returns to it when the continuation stops, at the task's next
+    /// suspension or its finish.
+    own_descriptors: Option<DescriptorTable>,
 }
 
 impl TaskDescriptors {
-    /// Record the descriptors `chain` lends the task for the segment it is about to run.
-    pub(crate) fn lend_segment(&mut self, chain: &IoChain) {
+    /// Record the resuming command's descriptors on the task for the continuation about to run.
+    pub(crate) fn record_resumed_descriptors(&mut self, chain: &IoChain) {
         assert!(
-            self.segment_table.is_none(),
-            "a task drives one lent segment at a time"
+            self.own_descriptors.is_none(),
+            "a task runs one resumption at a time"
         );
-        self.segment_table = Some(self.descriptor_table.clone());
+        self.own_descriptors = Some(self.descriptor_table.clone());
         self.descriptor_table.record_from_chain(chain);
     }
 
-    /// Return to the task's own descriptors: the segment ends when the task parks or finishes.
-    pub(crate) fn end_segment(&mut self) {
-        if let Some(table) = self.segment_table.take() {
+    /// Restore the task's own descriptors when the continuation parks or finishes.
+    pub(crate) fn restore_task_descriptors(&mut self) {
+        if let Some(table) = self.own_descriptors.take() {
             self.descriptor_table = table;
         }
     }
@@ -325,7 +325,7 @@ impl TaskDescriptors {
         TaskDescriptors {
             cwd_fd: self.cwd_fd.clone(),
             descriptor_table: self.descriptor_table.clone(),
-            segment_table: None,
+            own_descriptors: None,
         }
     }
 }
@@ -406,19 +406,12 @@ pub(crate) struct Task {
     /// itself applies. A job launch composes the two, so a resume that replaces the table reaches
     /// every later statement while the evaluation's own redirections stay.
     block_io: IoChain,
-    /// The destinations a resumption lent the task's evaluation context.
+    /// The resuming command's destinations for the task's evaluation, while the continuation runs.
     ///
-    /// The resuming command supplies the destinations its segment writes through, and those belong to
-    /// that command. They are appended to the evaluation context for the segment's duration and
-    /// removed when the segment ends, so captures and redirections the segment builds are composed
-    /// over them and a destination's kind — including an in-memory destination's element separation —
-    /// is preserved.
-    segment_context: Option<Vec<IoDataRef>>,
-    /// The number of context entries the task inherited when it was created.
-    ///
-    /// A resumption's destinations are composed at that position, so the captures a segment builds
-    /// over its inherited context override them while inherited destinations stay beneath them.
-    inherited_context_len: usize,
+    /// They are composed beneath the evaluation context, so redirections and captures the continuation
+    /// builds stay over them; a descriptor stays a descriptor and an in-memory destination stays an
+    /// in-memory destination, so the element separation a writer states survives.
+    resumed_destinations: Option<IoChain>,
     /// The job group nested jobs reuse.
     job_group: Option<JobGroupRef>,
     /// The scoped evaluation data of this task's evaluation.
@@ -441,7 +434,7 @@ impl Task {
             descriptors: TaskDescriptors {
                 cwd_fd,
                 descriptor_table: DescriptorTable::default(),
-                segment_table: None,
+                own_descriptors: None,
             },
             frames: FrameStack::new(),
             lifecycle: TaskLifecycle::Runnable,
@@ -457,8 +450,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: IoChain::new(),
-            segment_context: None,
-            inherited_context_len: 0,
+            resumed_destinations: None,
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
             current_node: ScopedRefCell::new(None),
@@ -488,8 +480,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: IoChain::new(),
-            segment_context: None,
-            inherited_context_len: 0,
+            resumed_destinations: None,
             job_group: None,
             scoped_data: ScopedCell::new(source.scoped_data.get()),
             current_node: ScopedRefCell::new(None),
@@ -516,8 +507,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: self.block_io.clone(),
-            segment_context: None,
-            inherited_context_len: 0,
+            resumed_destinations: None,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -552,8 +542,7 @@ impl Task {
             pending_stage_delivery: self.pending_stage_delivery.clone(),
             identity: None,
             block_io: self.block_io.clone(),
-            segment_context: None,
-            inherited_context_len: 0,
+            resumed_destinations: None,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -681,61 +670,14 @@ impl Task {
         self.job_group = job_group;
     }
 
-    /// Record the destinations the segment `chain` lends: the resuming command's context over the
-    /// task's own.
-    ///
-    /// Record the number of context entries the task inherits at creation.
-    pub fn set_inherited_context_len(&mut self, len: usize) {
-        self.inherited_context_len = len;
+    /// Record the resuming command's destinations for the task's evaluation.
+    pub fn set_resumed_destinations(&mut self, chain: &IoChain) {
+        self.resumed_destinations = Some(chain.clone());
     }
 
-    /// Return the number of context entries the task inherited at creation.
-    pub fn inherited_context_len(&self) -> usize {
-        self.inherited_context_len
-    }
-
-    /// Record the destinations the segment `chain` lends: the resuming command's context over the
-    /// task's own.
-    ///
-    /// The whole chain is lent, so an in-memory destination, which is not a descriptor, is present in
-    /// the evaluation context and keeps the element separation its writer states. It is composed at
-    /// the inherited context, so captures the segment builds stay over it.
-    pub fn lend_segment_context(&mut self, chain: &IoChain) {
-        assert!(
-            self.segment_context.is_none(),
-            "a task drives one lent segment at a time"
-        );
-        if chain.0.is_empty() {
-            return;
-        }
-        let index = self.inherited_context_len.min(self.block_io.0.len());
-        let mut lent = Vec::with_capacity(chain.0.len());
-        for io in chain.0.iter().rev() {
-            self.block_io.0.insert(index, Arc::clone(io));
-            lent.push(Arc::clone(io));
-        }
-        self.segment_context = Some(lent);
-    }
-
-    /// Return the destinations a resumption lent the task's evaluation, while the segment runs.
-    pub fn segment_destinations(&self) -> Vec<IoDataRef> {
-        self.segment_context.clone().unwrap_or_default()
-    }
-
-    /// Remove the destinations the segment lent, including from the frames that retained them.
-    pub fn end_segment_context(&mut self) {
-        let Some(lent) = self.segment_context.take() else {
-            return;
-        };
-        let scrub = |chain: &mut IoChain| {
-            chain
-                .0
-                .retain(|io| !lent.iter().any(|lent| Arc::ptr_eq(lent, io)));
-        };
-        scrub(&mut self.block_io);
-        for frame in self.frames.iter_mut() {
-            frame.forget_segment_destinations(&lent);
-        }
+    /// Return the resuming command's destinations for the task's evaluation.
+    pub fn resumed_destinations(&self) -> Option<&IoChain> {
+        self.resumed_destinations.as_ref()
     }
 
     /// Return the scoped evaluation data of this task's evaluation.
@@ -773,8 +715,7 @@ impl Task {
             pending_stage_delivery: None,
             identity: None,
             block_io: self.block_io.clone(),
-            segment_context: None,
-            inherited_context_len: 0,
+            resumed_destinations: None,
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -893,12 +834,12 @@ impl Task {
         }
         self.lifecycle = next;
         if matches!(next, TaskLifecycle::Suspended | TaskLifecycle::Finished) {
-            // A task that parks or finishes returns what a resumption lent it: the descriptors and the
-            // in-memory destinations belong to the command that started the segment, not to this
-            // task's retained state, so a consumer of that command's output sees its end when the
-            // command returns.
-            self.descriptors.end_segment();
-            self.end_segment_context();
+            // A task that parks or finishes restores its own descriptor table and evaluation context:
+            // the descriptors and destinations the resuming command supplied belong to that command,
+            // not to this task's retained state, so a consumer of that command's output sees its end
+            // when the command returns.
+            self.descriptors.restore_task_descriptors();
+            self.resumed_destinations = None;
         }
         true
     }

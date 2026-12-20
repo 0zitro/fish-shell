@@ -7,7 +7,7 @@ use crate::builtins::{
     ErrorCode, STATUS_CMD_ERROR, STATUS_CMD_UNKNOWN, STATUS_NOT_EXECUTABLE, STATUS_READ_TOO_MUCH,
     builtin_run,
 };
-use crate::byte_transfer::{ByteTransfer, TransferSink, TransferStep, TransferWait};
+use crate::byte_transfer::{ByteTransfer, TransferSink};
 use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _, READ_BYTE_LIMIT};
 #[cfg(have_posix_spawn)]
 use crate::env_dispatch::use_posix_spawn;
@@ -983,14 +983,12 @@ pub(crate) fn current_stage_output_policy(
     stage_output_policy(&job, process, io_chain)
 }
 
-/// Return the destinations the resuming command writes through, as a context for a resumed task.
+/// Return the descriptors the resuming command writes through, for a resumed task.
 ///
-/// The last chain entry of each descriptor number is kept, so the segment resolves a destination
-/// exactly as the resuming command does. Descriptor 0 is left out: a resume does not replace a task's
-/// input. The entry itself is kept, so a destination the shell holds in memory stays an in-memory
-/// destination and keeps its element separation. Standard output and standard error are recorded as
-/// the descriptor itself when the chain does not redirect them.
-pub(crate) fn destination_context(io_chain: &IoChain) -> IoChain {
+/// The last chain entry of each descriptor number is kept, so the continued task resolves a
+/// descriptor exactly as the resuming command does. Descriptor 0 is left out: a resume does not
+/// replace a task's descriptor input.
+pub(crate) fn resume_descriptors(io_chain: &IoChain) -> IoChain {
     let mut entries: Vec<IoDataRef> = Vec::new();
     for io in &io_chain.0 {
         let fd = io.fd();
@@ -1174,7 +1172,7 @@ pub(crate) struct TerminalReadOperation {
     pub(crate) io_chain: IoChain,
 }
 
-/// Where a resumed segment's recorded output goes.
+/// Where the continued task's recorded output goes.
 #[derive(Clone)]
 pub(crate) enum ResumeDestination {
     /// A descriptor of the resuming command.
@@ -1216,80 +1214,14 @@ pub(crate) struct StdinFeed {
     pub(crate) open: bool,
 }
 
-/// The elements a resumed segment appends to a captured channel, and where they go.
-pub(crate) struct CaptureForward {
-    /// The captured elements, which the resuming destination takes as they are appended.
-    pub(crate) buffer: Arc<IoBufferfill>,
-    /// Where the elements go.
-    pub(crate) destination: ResumeDestination,
-    /// The bytes a descriptor destination has not taken yet.
-    pub(crate) pending: Option<ByteTransfer>,
-}
-
-impl CaptureForward {
-    /// Forward the elements appended since the last step, and the bytes still in flight.
-    ///
-    /// Return whether anything moved and the descriptor readiness the destination waits for.
-    pub(crate) fn step(&mut self) -> (bool, Option<TransferWait>) {
-        // The capture's pipe is normally read by the fd monitor. Read it here, so the elements a
-        // producer has already written are ordered before the descriptor channels moved afterwards.
-        self.buffer.drain_available();
-        let mut moved = false;
-        if let Some(transfer) = &mut self.pending {
-            match transfer.step() {
-                TransferStep::Wait(wait) => return (false, Some(wait)),
-                TransferStep::Complete | TransferStep::Failed(_) => {
-                    self.pending = None;
-                    moved = true;
-                }
-            }
-        }
-        let elements = self.buffer.buffer().take_elements();
-        if elements.is_empty() {
-            return (moved, None);
-        }
-        match &self.destination {
-            ResumeDestination::Buffer(buffer) => {
-                for element in elements {
-                    if !buffer.append(&element.contents, element.separation) {
-                        break;
-                    }
-                }
-                (true, None)
-            }
-            ResumeDestination::Descriptor(fd) => {
-                let mut bytes = Vec::new();
-                for element in elements {
-                    bytes.extend_from_slice(&element.contents);
-                }
-                let mut transfer =
-                    ByteTransfer::memory(Arc::new(bytes), TransferSink::Descriptor(*fd));
-                match transfer.step() {
-                    TransferStep::Wait(wait) => {
-                        self.pending = Some(transfer);
-                        (true, Some(wait))
-                    }
-                    TransferStep::Complete | TransferStep::Failed(_) => (true, None),
-                }
-            }
-            ResumeDestination::Discard => (true, None),
-        }
-    }
-
-    /// Return whether the destination still has bytes in flight.
-    pub(crate) fn has_pending_bytes(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(ByteTransfer::has_pending_bytes)
-    }
-}
-
 /// The descriptors a descriptor-only suspension moves while the scheduler runs.
 pub(crate) struct ResumeOperation {
     /// The recorded descriptors and their destinations.
     pub(crate) endpoints: Vec<ResumeEndpoint>,
-    /// The captured channels and their destinations.
-    pub(crate) captures: Vec<CaptureForward>,
+    /// The captured channels and where their elements go.
+    pub(crate) captures: Vec<(ResumeDestination, IoDataRef)>,
+    /// The bytes a recorded capture puts into a descriptor destination.
+    pub(crate) transfers: Vec<ByteTransfer>,
     /// The command's standard input when a recorded input takes it.
     pub(crate) stdin: Option<StdinFeed>,
     /// The job entry the suspension names, whose stop ends the move.
@@ -1315,8 +1247,8 @@ pub(crate) struct PendingStage {
     /// The descriptors the stage's body evaluates under: the enclosing evaluation's redirections
     /// over the stage's own.
     pub(crate) evaluation_io: IoChain,
-    /// Where the stage's result goes, recorded when the stage was launched.
-    pub(crate) pipeline_result_destination: PipelineResultDestination,
+    /// The pipe whose reader is the stage after this one, when the job has one.
+    pub(crate) output_pipe: Option<Arc<OwnedFd>>,
     pub variable_assignments: Vec<crate::proc::ConcreteAssignment>,
 }
 
@@ -1379,16 +1311,24 @@ pub(crate) fn launch_stage(
     } else {
         pipes.write.clone()
     };
-    // The descriptors the stage inherits are the task's recorded descriptors beneath the context
-    // it is launched in; the stage's own redirections are appended over both.
+    // The descriptors the stage inherits are the task's recorded descriptors beneath the resuming
+    // command's destinations and the context it is launched in; the stage's own redirections are
+    // appended over all of them.
     let table_io = parser.descriptor_table().to_io_chain();
     let table_len = table_io.0.len();
+    // The stage's result belongs to the enclosing evaluation, before the destinations the resumption
+    // supplies: a suspended command's result goes where its own evaluation put it.
+    let mut enclosing = IoChain(table_io.0[..table_len].to_vec());
+    enclosing.append(&block_io);
     let mut inherited = table_io;
+    if let Some(destinations) = parser.current_task_resumed_destinations() {
+        inherited.append(destinations);
+    }
     inherited.append(&block_io);
     let inherited_len = inherited.0.len();
     let pipeline_result_destination = match &output_pipe {
         Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
-        None => PipelineResultDestination::Enclosing(inherited.clone()),
+        None => PipelineResultDestination::Enclosing(enclosing),
     };
     let chain = process_io_chain(parser, p, inherited, pipes, deferred_pipes).ok_or(())?;
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {
@@ -1440,7 +1380,7 @@ pub(crate) fn launch_stage(
             process_index,
             chain,
             evaluation_io,
-            pipeline_result_destination,
+            output_pipe,
             variable_assignments: assignments,
         })),
         ProcessType::Function { props } => {
@@ -1451,7 +1391,7 @@ pub(crate) fn launch_stage(
                 process_index,
                 chain,
                 evaluation_io,
-                pipeline_result_destination,
+                output_pipe,
                 variable_assignments: assignments,
             }))
         }
@@ -1459,7 +1399,7 @@ pub(crate) fn launch_stage(
             process_index,
             chain,
             evaluation_io,
-            pipeline_result_destination,
+            output_pipe,
             variable_assignments: assignments,
         })),
     }

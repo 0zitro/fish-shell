@@ -11,7 +11,7 @@ use crate::{
     flog::flogf,
     function::FunctionProperties,
     global_safety::RelaxedAtomicBool,
-    io::{IoBufferfill, IoChain},
+    io::{IoChain, IoDataRef},
     job_group::{JobGroup, MaybeJobId},
     parse_tree::NodeRef,
     parse_tree::ParsedSourceRef,
@@ -694,7 +694,7 @@ pub enum RecordedChannel {
     /// The shell's end of a pipe.
     Descriptor(Arc<OwnedFd>),
     /// The elements the shell wrote, with the separation it stated for each.
-    Capture(Arc<IoBufferfill>),
+    Capture(IoDataRef),
 }
 
 struct SuspensionPayload {
@@ -775,7 +775,7 @@ impl SuspensionRecord {
         &self,
         descriptor_fd: RawFd,
         direction: SuspensionDirection,
-        capture: Arc<IoBufferfill>,
+        capture: IoDataRef,
     ) {
         self.payload
             .descriptors
