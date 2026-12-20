@@ -54,17 +54,19 @@ echo detached_status=$detached_status
 # CHECK: disown_status=0
 # CHECK: detached_status=0
 
-# A resumed source state writes through the resuming command's descriptors: the words reach the
-# suspended command's capture, and the statements after it write to the resumer's streams.
+# A resumed source state writes through the resuming command's descriptors: the inner suspension's
+# handle leaves through the resumer's explicit descriptor 4 and the pipeline consumer reads it; the
+# words reach the suspended command's capture, and the statements after it write to the resumer's
+# streams.
 set -g directory (mktemp -d)
 function source_state
-    set -l words (suspend >&2)
+    set -l words (suspend >&4)
     echo words=(string join , -- $words) >>$directory/state
     echo after_stdout
     echo after_stderr >&2
 end
-set -l outer (suspend 'source_state')
-set -l lines (resume $outer 2>&1)
+set -l outer (suspend --fd 4:out 'source_state')
+set -l lines (resume $outer 4>| command cat)
 set -l inner (string match -r '\^[0-9]+' -- $lines)[-1]
 resume $inner -- a b c >$directory/out 2>$directory/err
 echo state=(command cat $directory/state)

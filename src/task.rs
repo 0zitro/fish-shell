@@ -7,9 +7,7 @@
 //! in the same slot.
 
 use crate::ast;
-use crate::descriptor::{
-    BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource,
-};
+use crate::descriptor::DescriptorScope;
 use crate::env::EnvStack;
 use crate::event::EventHandler;
 use crate::exec::StageOperation;
@@ -22,7 +20,7 @@ use crate::proc::{InternalJobId, JobGroupRef, Pid, SuspensionHandle, SuspensionR
 use crate::task_frame::FrameStack;
 use fish_common::{ScopedCell, ScopedRefCell};
 use std::collections::{HashMap, VecDeque};
-use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::os::raw::c_int;
 use std::sync::Arc;
 
@@ -86,183 +84,45 @@ impl TaskStore {
     }
 }
 
-/// The descriptors a task records, keyed by file descriptor.
-///
-/// Descriptors 0, 1 and 2 occupy fixed slots; every other descriptor is recorded in a vector
-/// sorted by descriptor number. A table copy shares its entries until either side writes, and an
-/// entry is an `Arc<OwnedFd>`, so a copy never duplicates a kernel descriptor. A descriptor the
-/// table records as closed owns no descriptor; a stage launched from the table closes it.
-#[derive(Clone, Default)]
-pub(crate) struct DescriptorTable(Arc<DescriptorTableEntries>);
-
-#[derive(Clone, Default)]
-struct DescriptorTableEntries {
-    standard: [Option<Arc<OwnedFd>>; 3],
-    extra: Vec<(RawFd, Arc<OwnedFd>)>,
-    closed: Vec<RawFd>,
-}
-
-impl DescriptorTable {
-    /// Return the descriptor recorded for `fd`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn get(&self, fd: RawFd) -> Option<&Arc<OwnedFd>> {
-        if (0..3).contains(&fd) {
-            return self.0.standard[fd as usize].as_ref();
-        }
-        let index = self
-            .0
-            .extra
-            .binary_search_by_key(&fd, |(recorded_fd, _)| *recorded_fd)
-            .ok()?;
-        Some(&self.0.extra[index].1)
-    }
-
-    /// Record `descriptor` for `fd`, replacing the record already present.
-    pub fn insert(&mut self, fd: RawFd, descriptor: Arc<OwnedFd>) {
-        let entries = Arc::make_mut(&mut self.0);
-        entries.closed.retain(|recorded_fd| *recorded_fd != fd);
-        if (0..3).contains(&fd) {
-            entries.standard[fd as usize] = Some(descriptor);
-            return;
-        }
-        match entries
-            .extra
-            .binary_search_by_key(&fd, |(recorded_fd, _)| *recorded_fd)
-        {
-            Ok(index) => entries.extra[index] = (fd, descriptor),
-            Err(index) => entries.extra.insert(index, (fd, descriptor)),
-        }
-    }
-
-    /// Remove the record for `fd`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn remove(&mut self, fd: RawFd) {
-        let entries = Arc::make_mut(&mut self.0);
-        entries.closed.retain(|recorded_fd| *recorded_fd != fd);
-        if (0..3).contains(&fd) {
-            entries.standard[fd as usize] = None;
-            return;
-        }
-        if let Ok(index) = entries
-            .extra
-            .binary_search_by_key(&fd, |(recorded_fd, _)| *recorded_fd)
-        {
-            entries.extra.remove(index);
-        }
-    }
-
-    /// Record `fd` as closed, replacing the descriptor already present.
-    pub fn close(&mut self, fd: RawFd) {
-        self.remove(fd);
-        let entries = Arc::make_mut(&mut self.0);
-        match entries.closed.binary_search(&fd) {
-            Ok(_) => (),
-            Err(index) => entries.closed.insert(index, fd),
-        }
-    }
-
-    /// Append every (descriptor number, descriptor) pair this table records.
-    pub fn entries(&self) -> impl Iterator<Item = (RawFd, &Arc<OwnedFd>)> + '_ {
-        let standard = self
-            .0
-            .standard
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                entry
-                    .as_ref()
-                    .map(|descriptor| (index as RawFd, descriptor))
-            });
-        standard.chain(
-            self.0
-                .extra
-                .iter()
-                .map(|(fd, descriptor)| (*fd, descriptor)),
-        )
-    }
-
-    /// Record the descriptors `scope` binds.
-    ///
-    /// The scope is a descriptor context: the descriptors a task inherits from the job that
-    /// launched it, or the descriptors a resume supplies. A descriptor the scope owns is recorded
-    /// as that descriptor, shared with the scope; a descriptor the scope leaves at its own number
-    /// stops being recorded, so a stage launched from the table inherits the shell's; a descriptor
-    /// the scope aliases to another shell descriptor is duplicated; a descriptor the scope closes
-    /// is recorded as closed. A capture is an in-process destination, not a descriptor the task
-    /// records.
-    pub fn record_from_scope(&mut self, scope: &DescriptorScope) {
-        for (fd, binding) in scope.effective_bindings() {
-            match binding.referent {
-                None => self.close(fd),
-                Some(FdReferent::Shell(source)) if source == fd => self.remove(fd),
-                Some(FdReferent::Shell(source)) => {
-                    // SAFETY: `dup` only reads the descriptor table; a descriptor the scope names
-                    // but the shell has closed makes `dup` fail without dereferencing anything.
-                    let source = unsafe { BorrowedFd::borrow_raw(source) };
-                    match nix::unistd::dup(source) {
-                        Ok(descriptor) => self.insert(fd, Arc::new(descriptor)),
-                        Err(_) => self.remove(fd),
-                    }
-                }
-                Some(FdReferent::Resource(FdResource::Descriptor(descriptor))) => {
-                    self.insert(fd, descriptor);
-                }
-                Some(FdReferent::Resource(FdResource::CapturePipe(_))) => (),
-            }
-        }
-    }
-
-    /// Return the scope that redirects every recorded descriptor to its source descriptor, so a
-    /// process stage inherits the table without duplicating its descriptors.
-    pub fn to_descriptor_scope(&self) -> DescriptorScope {
-        let mut layer = BindingLayer::new();
-        for (fd, descriptor) in self.entries() {
-            let source_fd = descriptor.as_raw_fd();
-            if source_fd != fd {
-                layer.push(FdBinding::new(
-                    fd,
-                    Some(FdReferent::descriptor(Arc::clone(descriptor))),
-                    BindingOrigin::Redirection,
-                ));
-            }
-        }
-        for fd in &self.0.closed {
-            layer.push(FdBinding::closed(*fd, BindingOrigin::Redirection));
-        }
-        DescriptorScope::new().push(layer)
-    }
-}
-
-/// The descriptors recorded for a task: its current-directory descriptor and its descriptor table.
+/// The descriptors recorded for a task: its current-directory descriptor and its inherited scope.
 pub(crate) struct TaskDescriptors {
     /// The descriptor of the task's current directory.
     cwd_fd: Option<Arc<OwnedFd>>,
-    /// The descriptors the task records by number.
-    descriptor_table: DescriptorTable,
-    /// The task's own descriptor table, kept while it runs the continuation.
+    /// The descriptor scope the task inherited from its launcher.
     ///
-    /// A task's descriptor table is durable and survives every stop. A resumption supplies the
-    /// descriptors the continuation writes through; those belong to the resuming command, so the task
-    /// keeps the table it had and returns to it when the continuation stops, at the task's next
-    /// suspension or its finish.
-    own_descriptors: Option<DescriptorTable>,
+    /// This scope is durable across every stop. A resumption supplies destinations that belong to
+    /// the resuming command, so the task keeps the inherited scope it had and returns to it when
+    /// the continuation stops.
+    inherited: DescriptorScope,
+    /// The inherited scope kept while a resumption's lend runs.
+    parked_inherited: Option<DescriptorScope>,
 }
 
 impl TaskDescriptors {
-    /// Record the resuming command's descriptors on the task for the continuation about to run.
-    pub(crate) fn record_resumed_descriptors(&mut self, scope: &DescriptorScope) {
-        assert!(
-            self.own_descriptors.is_none(),
-            "a task runs one resumption at a time"
-        );
-        self.own_descriptors = Some(self.descriptor_table.clone());
-        self.descriptor_table.record_from_scope(scope);
+    /// Return the descriptor scope the task inherited from its launcher.
+    pub(crate) fn inherited(&self) -> &DescriptorScope {
+        &self.inherited
     }
 
-    /// Restore the task's own descriptors when the continuation parks or finishes.
-    pub(crate) fn restore_task_descriptors(&mut self) {
-        if let Some(table) = self.own_descriptors.take() {
-            self.descriptor_table = table;
+    /// Record the descriptor scope the task inherited.
+    pub(crate) fn set_inherited(&mut self, scope: DescriptorScope) {
+        self.inherited = scope;
+    }
+
+    /// Lend the resuming command's destinations to the task's continuation.
+    pub(crate) fn lend(&mut self, resuming_scope: &DescriptorScope) {
+        assert!(
+            self.parked_inherited.is_none(),
+            "a task runs one resumption at a time"
+        );
+        self.parked_inherited = Some(self.inherited.clone());
+        self.inherited = self.inherited.push(resuming_scope.lending_layer());
+    }
+
+    /// Restore the task's inherited descriptors when the continuation parks or finishes.
+    pub(crate) fn restore_inherited(&mut self) {
+        if let Some(base) = self.parked_inherited.take() {
+            self.inherited = base;
         }
     }
 
@@ -277,24 +137,12 @@ impl TaskDescriptors {
         self.cwd_fd = Some(cwd_fd);
     }
 
-    /// Return the task's descriptor table.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn descriptor_table(&self) -> &DescriptorTable {
-        &self.descriptor_table
-    }
-
-    /// Return the task's descriptor table for modification.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn descriptor_table_mut(&mut self) -> &mut DescriptorTable {
-        &mut self.descriptor_table
-    }
-
     /// Return a copy for a task started from this one; descriptors are shared until a write.
     fn copy_for_task(&self) -> TaskDescriptors {
         TaskDescriptors {
             cwd_fd: self.cwd_fd.clone(),
-            descriptor_table: self.descriptor_table.clone(),
-            own_descriptors: None,
+            inherited: self.inherited.clone(),
+            parked_inherited: None,
         }
     }
 }
@@ -315,10 +163,11 @@ pub(crate) enum PipelineResultDestination {
 #[derive(Clone)]
 pub(crate) struct StageTask {
     /// The descriptors the task inherits from the job that launched it.
-    pub(crate) base_io: DescriptorScope,
+    pub(crate) inherited: DescriptorScope,
 
-    /// The redirections the stage's own command applies over the inherited descriptors.
-    pub(crate) evaluation_io: DescriptorScope,
+    /// The evaluation overlay the stage starts under: its command's redirections, or a
+    /// command-form source's recorded standard captures.
+    pub(crate) overlay: DescriptorScope,
 
     /// The job whose stage this task is.
     pub(crate) job: InternalJobId,
@@ -369,18 +218,11 @@ pub(crate) struct Task {
     pending_stage_delivery: Option<PipelineResultDestination>,
     /// The handle that names this task's current state, and the record it denotes.
     identity: Option<(SuspensionHandle, Arc<SuspensionRecord>)>,
-    /// The block descriptors the task's evaluation writes through over its recorded descriptors.
+    /// The redirection layers the task's own evaluation pushes over its inherited scope.
     ///
-    /// The task's descriptors are its table; this chain holds only the redirections the evaluation
-    /// itself applies. A job launch composes the two, so a resume that replaces the table reaches
-    /// every later statement while the evaluation's own redirections stay.
-    block_io: DescriptorScope,
-    /// The resuming command's destinations for the task's evaluation, while the continuation runs.
-    ///
-    /// They are composed beneath the evaluation context, so redirections and captures the continuation
-    /// builds stay over them; a descriptor stays a descriptor and an in-memory destination stays an
-    /// in-memory destination, so the element separation a writer states survives.
-    resumed_destinations: Option<DescriptorScope>,
+    /// A job launch composes the two, so a resumption that lends destinations at the inherited scope
+    /// reaches every later statement while the evaluation's own redirections stay.
+    overlay: DescriptorScope,
     /// The job group nested jobs reuse.
     job_group: Option<JobGroupRef>,
     /// The scoped evaluation data of this task's evaluation.
@@ -402,8 +244,8 @@ impl Task {
             },
             descriptors: TaskDescriptors {
                 cwd_fd,
-                descriptor_table: DescriptorTable::default(),
-                own_descriptors: None,
+                inherited: DescriptorScope::root(),
+                parked_inherited: None,
             },
             frames: FrameStack::new(),
             lifecycle: TaskLifecycle::Runnable,
@@ -418,8 +260,7 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            block_io: DescriptorScope::new(),
-            resumed_destinations: None,
+            overlay: DescriptorScope::new(),
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
             current_node: ScopedRefCell::new(None),
@@ -448,8 +289,7 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            block_io: DescriptorScope::new(),
-            resumed_destinations: None,
+            overlay: DescriptorScope::new(),
             job_group: None,
             scoped_data: ScopedCell::new(source.scoped_data.get()),
             current_node: ScopedRefCell::new(None),
@@ -475,8 +315,7 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            block_io: self.block_io.clone(),
-            resumed_destinations: None,
+            overlay: self.overlay.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -510,8 +349,7 @@ impl Task {
             delivered_values: self.delivered_values.clone(),
             pending_stage_delivery: self.pending_stage_delivery.clone(),
             identity: None,
-            block_io: self.block_io.clone(),
-            resumed_destinations: None,
+            overlay: self.overlay.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -620,9 +458,9 @@ impl Task {
         &mut self.frames
     }
 
-    /// Return the block descriptors the task's evaluation writes through.
-    pub fn block_io(&self) -> &DescriptorScope {
-        &self.block_io
+    /// Return the evaluation overlay the task's evaluation writes through.
+    pub fn overlay(&self) -> &DescriptorScope {
+        &self.overlay
     }
 
     /// Return the job group nested jobs reuse.
@@ -630,27 +468,17 @@ impl Task {
         self.job_group.as_ref()
     }
 
-    /// Record the block descriptors and job group the task's evaluation writes through.
+    /// Record the evaluation overlay and job group the task's evaluation writes through.
     ///
     /// A frame that changes either records the previous value for completion restore and updates
     /// the task, so a suspension retains the context its continuation reads.
     pub fn set_evaluation_context(
         &mut self,
-        block_io: DescriptorScope,
+        overlay: DescriptorScope,
         job_group: Option<JobGroupRef>,
     ) {
-        self.block_io = block_io;
+        self.overlay = overlay;
         self.job_group = job_group;
-    }
-
-    /// Record the resuming command's destinations for the task's evaluation.
-    pub fn set_resumed_destinations(&mut self, chain: &DescriptorScope) {
-        self.resumed_destinations = Some(chain.clone());
-    }
-
-    /// Return the resuming command's destinations for the task's evaluation.
-    pub fn resumed_destinations(&self) -> Option<&DescriptorScope> {
-        self.resumed_destinations.as_ref()
     }
 
     /// Return the scoped evaluation data of this task's evaluation.
@@ -687,8 +515,7 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            block_io: self.block_io.clone(),
-            resumed_destinations: None,
+            overlay: self.overlay.clone(),
             job_group: self.job_group.clone(),
             scoped_data: ScopedCell::new(self.scoped_data.get()),
             current_node: ScopedRefCell::new(self.current_node.borrow().clone()),
@@ -807,12 +634,10 @@ impl Task {
         }
         self.lifecycle = next;
         if matches!(next, TaskLifecycle::Suspended | TaskLifecycle::Finished) {
-            // A task that parks or finishes restores its own descriptor table and evaluation context:
-            // the descriptors and destinations the resuming command supplied belong to that command,
-            // not to this task's retained state, so a consumer of that command's output sees its end
-            // when the command returns.
-            self.descriptors.restore_task_descriptors();
-            self.resumed_destinations = None;
+            // A task that parks or finishes returns the lend: the destinations the resuming command
+            // supplied belong to that command, not to this task's retained state, so a consumer of
+            // that command's output sees its end when the command returns.
+            self.descriptors.restore_inherited();
         }
         true
     }
@@ -1089,8 +914,8 @@ impl TaskTable {
 #[cfg(test)]
 mod tests {
     use super::{
-        DescriptorTable, DescriptorWait, Scheduler, Task, TaskId, TaskLifecycle, TaskTable,
-        WaitCondition, WaitReason,
+        DescriptorWait, Scheduler, Task, TaskId, TaskLifecycle, TaskTable, WaitCondition,
+        WaitReason,
     };
     use crate::descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent};
     use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _};
@@ -1099,7 +924,6 @@ mod tests {
     use crate::proc::InternalJobId;
     use crate::tests::prelude::*;
     use fish_widestring::L;
-    use std::os::fd::AsRawFd as _;
     use std::sync::Arc;
 
     /// Return a task identity that no table records.
@@ -1306,11 +1130,18 @@ mod tests {
                 .expect("the task current-directory descriptor"),
         ));
 
-        // The current task's descriptors are the base a started task inherits.
-        parser.descriptor_table_mut().insert(
-            3,
-            Arc::new(make_autoclose_pipes().expect("a descriptor pipe").write),
-        );
+        // The current task's inherited scope is the base a started task inherits.
+        let inherited = parser
+            .current_task_inherited_scope()
+            .clone()
+            .push_binding(FdBinding::new(
+                3,
+                Some(FdReferent::descriptor(Arc::new(
+                    make_autoclose_pipes().expect("a descriptor pipe").write,
+                ))),
+                BindingOrigin::JobPipe,
+            ));
+        parser.set_current_task_inherited_scope(inherited);
         let descriptor_task_id = parser.create_task();
         let descriptor_task = parser
             .task(descriptor_task_id)
@@ -1318,110 +1149,12 @@ mod tests {
         assert!(
             descriptor_task
                 .descriptors()
-                .descriptor_table()
-                .get(3)
+                .inherited()
+                .binding(3)
                 .is_some()
         );
 
         parser.functions_mut().remove(L!("task_probe_function"));
-    }
-
-    #[test]
-    fn test_descriptor_table_shares_entries_and_copies_on_write() {
-        let first = make_autoclose_pipes().expect("the first pipe");
-        let first_write_fd = first.write.as_raw_fd();
-        let second = make_autoclose_pipes().expect("the second pipe");
-        let second_write_fd = second.write.as_raw_fd();
-        let mut table = DescriptorTable::default();
-        table.insert(3, Arc::new(first.write));
-        table.insert(5, Arc::new(first.read));
-        table.insert(7, Arc::new(second.write));
-
-        let mut copy = table.clone();
-        assert_eq!(
-            copy.get(5).unwrap().as_raw_fd(),
-            table.get(5).unwrap().as_raw_fd()
-        );
-        copy.remove(5);
-        assert!(copy.get(5).is_none());
-        assert!(table.get(5).is_some());
-
-        copy.insert(
-            3,
-            Arc::new(make_autoclose_pipes().expect("the replacement pipe").write),
-        );
-        assert_ne!(copy.get(3).unwrap().as_raw_fd(), first_write_fd);
-        assert_eq!(table.get(3).unwrap().as_raw_fd(), first_write_fd);
-        assert_eq!(table.get(7).unwrap().as_raw_fd(), second_write_fd);
-    }
-
-    #[test]
-    fn test_descriptor_table_records_a_chain() {
-        let pipes = make_autoclose_pipes().expect("a pipe");
-        let write_fd = pipes.write.as_raw_fd();
-        let write = Arc::new(pipes.write);
-        let mut scope = DescriptorScope::new().push_binding(FdBinding::new(
-            1,
-            Some(FdReferent::descriptor(Arc::clone(&write))),
-            BindingOrigin::JobPipe,
-        ));
-        let referent = scope.referent(1);
-        scope = scope.push_binding(FdBinding::new(2, referent, BindingOrigin::Alias(1)));
-
-        let mut table = DescriptorTable::default();
-        table.record_from_scope(&scope);
-        assert_eq!(table.get(1).unwrap().as_raw_fd(), write_fd);
-        assert_eq!(table.get(2).unwrap().as_raw_fd(), write_fd);
-
-        let launch = table.to_descriptor_scope();
-        assert_eq!(launch.resolve_fd(1), Some(write_fd));
-        assert_eq!(launch.resolve_fd(2), Some(write_fd));
-        assert!(launch.binding(0).is_none());
-    }
-
-    #[test]
-    fn test_descriptor_table_rebinds_a_context_chain() {
-        // A context replaces the descriptor it owns and records the descriptors it aliases and
-        // closes; a descriptor it leaves at the shell's own number stops being recorded.
-        let pipes = make_autoclose_pipes().expect("a pipe");
-        let write_fd = pipes.write.as_raw_fd();
-        let write = Arc::new(pipes.write);
-        let mut scope = DescriptorScope::new().push_binding(FdBinding::new(
-            1,
-            Some(FdReferent::descriptor(Arc::clone(&write))),
-            BindingOrigin::JobPipe,
-        ));
-        let referent = scope.referent(1);
-        scope = scope.push_binding(FdBinding::new(2, referent, BindingOrigin::Alias(1)));
-        scope = scope.push_binding(FdBinding::new(
-            3,
-            Some(FdReferent::shell(3)),
-            BindingOrigin::Alias(3),
-        ));
-        scope = scope.push_binding(FdBinding::closed(9, BindingOrigin::Redirection));
-
-        let mut table = DescriptorTable::default();
-        table.insert(
-            1,
-            Arc::new(make_autoclose_pipes().expect("the replaced pipe").write),
-        );
-        table.insert(
-            3,
-            Arc::new(make_autoclose_pipes().expect("the reset pipe").write),
-        );
-        table.record_from_scope(&scope);
-
-        assert_eq!(table.get(1).unwrap().as_raw_fd(), write_fd);
-        assert_eq!(table.get(2).unwrap().as_raw_fd(), write_fd);
-        assert!(table.get(3).is_none());
-        assert!(table.get(9).is_none());
-
-        let launch = table.to_descriptor_scope();
-        assert!(
-            launch
-                .binding(9)
-                .is_some_and(|binding| binding.referent.is_none())
-        );
     }
 
     #[test]

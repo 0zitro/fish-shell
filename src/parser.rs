@@ -5,7 +5,7 @@ use crate::{
     builtins::STATUS_ILLEGAL_CMD,
     common::{CancelChecker, PROFILING_ACTIVE},
     complete::CompletionList,
-    descriptor::{BindingLayer, DescriptorScope},
+    descriptor::DescriptorScope,
     env::{
         EnvMode, EnvSetMode, EnvStack, EnvStackSetResult, Environment,
         FISH_TERMINAL_COLOR_THEME_VAR, Statuses,
@@ -32,8 +32,8 @@ use crate::{
     reader::fish_is_unwinding_for_exit,
     signal::{RawSignal, signal_check_cancel, signal_clear_cancel},
     task::{
-        DescriptorTable, Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle,
-        TaskTable, WaitCondition, WaitReason,
+        Scheduler, StageTask, Task, TaskDescriptors, TaskId, TaskLifecycle, TaskTable,
+        WaitCondition, WaitReason,
     },
     task_frame::{EvalFrame, Frame, FrameStack, JobListFrame, StatementFrame},
     topic_monitor,
@@ -854,14 +854,14 @@ impl Parser {
     pub fn eval_node<T: Node>(
         &mut self,
         node: &NodeRef<T>,
-        block_io: &DescriptorScope,
+        descriptors: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> EvalRes {
         // This native call holds the evaluation's frames; a task suspension cannot resume through
         // them, so `suspend` refuses a suspension of the task whose frames are held here.
         self.native_frame_holders.push(self.current_task_id());
-        let result = self.eval_node_inner(node, block_io, job_group, block_type);
+        let result = self.eval_node_inner(node, descriptors, job_group, block_type);
         self.native_frame_holders.pop();
         result
     }
@@ -874,7 +874,7 @@ impl Parser {
     fn eval_node_inner<T: Node>(
         &mut self,
         node: &NodeRef<T>,
-        block_io: &DescriptorScope,
+        descriptors: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> EvalRes {
@@ -919,7 +919,7 @@ impl Parser {
             return EvalRes::new(ProcStatus::from_signal(sig));
         }
 
-        job_reap(self, false, Some(block_io)); // not sure why we reap jobs here
+        job_reap(self, false, Some(descriptors)); // not sure why we reap jobs here
 
         // Start it up
         let scope_block = self.push_block(Block::scope_block(block_type));
@@ -951,15 +951,18 @@ impl Parser {
             }
         };
 
-        // Create a new execution context.
-        let mut execution_ctx = ExecutionContext::new(node.parsed_source_ref(), block_io.clone());
+        // Create a new execution context. `descriptors` is the full scope the evaluation starts
+        // with; the task's current inherited and overlay scopes are that evaluation's for its
+        // duration and its own again afterwards. The call holds the task's frames, so a suspension
+        // cannot be retained through it.
+        let mut execution_ctx =
+            ExecutionContext::new(node.parsed_source_ref(), DescriptorScope::new());
         execution_ctx.job_group = job_group.cloned();
 
-        // A nested evaluation writes through its own descriptors and job group. The task's active
-        // context is that evaluation's for its duration and its own again afterwards; the call holds
-        // the task's frames, so a suspension cannot be retained through it.
+        let saved_inherited_scope = self.current_task_inherited_scope().clone();
         let saved_task_context = self.current_task_evaluation_context();
-        self.set_current_task_evaluation_context(block_io.clone(), job_group.cloned());
+        self.set_current_task_inherited_scope(descriptors.clone());
+        self.set_current_task_evaluation_context(DescriptorScope::new(), job_group.cloned());
 
         // Check the exec count so we know if anything got executed.
         let (prev_exec_count, prev_status_count) = {
@@ -1048,12 +1051,13 @@ impl Parser {
             libdata.loop_status = LoopStatus::Normals;
         }
         self.restore_frame_stack(frames);
+        self.set_current_task_inherited_scope(saved_inherited_scope);
         self.set_current_task_evaluation_context(saved_task_context.0, saved_task_context.1);
 
         drop(restore_current_node);
         self.pop_block(scope_block);
 
-        job_reap(self, false, Some(block_io)); // reap again
+        job_reap(self, false, Some(descriptors)); // reap again
 
         let sig = signal_check_cancel();
         if sig != 0 {
@@ -1384,34 +1388,33 @@ impl Parser {
         suspension.record_continuation(id);
     }
 
-    /// Make the task `continuation` names runnable with the resuming command's descriptors.
+    /// Make the task `continuation` names runnable with the resuming command's destinations.
     ///
-    /// `resuming_descriptors` supplies the descriptors the continuation writes through: they become
-    /// the task's descriptors, except standard input, which a resume does not replace. Return the
-    /// task's identity and the job whose stage it evaluates.
+    /// `resuming_scope` supplies the destinations the continuation writes through: its standard
+    /// output and standard error and every explicit descriptor it binds. Standard input and every
+    /// descriptor it does not bind stay with the task. A continuation in the same job group as the
+    /// resuming command keeps its own pipeline edge and is not lent. Return the task's identity and
+    /// the job whose stage it evaluates.
     pub(crate) fn start_resumed_task(
         &mut self,
         continuation: TaskId,
-        resuming_descriptors: &DescriptorScope,
+        resuming_scope: &DescriptorScope,
     ) -> Option<(TaskId, Option<InternalJobId>)> {
         let task_id = continuation;
         let job_id = {
+            let continuation_group = self
+                .task(task_id)
+                .and_then(Task::stage)
+                .and_then(|stage| stage.job_group.as_ref());
+            let current_group = self.current_task().job_group();
+            let same_job = matches!(
+                (continuation_group, current_group),
+                (Some(continuation), Some(current))
+                    if Arc::ptr_eq(continuation, current)
+            );
             let task = self.task_mut(task_id)?;
-            let task_descriptors = DescriptorScope::new().push(BindingLayer::from_bindings(
-                resuming_descriptors
-                    .effective_bindings()
-                    .into_iter()
-                    .filter(|(fd, _)| *fd != libc::STDIN_FILENO)
-                    .map(|(_, binding)| binding)
-                    .collect(),
-            ));
-            task.descriptors_mut()
-                .record_resumed_descriptors(&task_descriptors);
-            let capture_bindings = task_descriptors.effective_capture_pipes();
-            if !capture_bindings.is_empty() {
-                let destinations =
-                    DescriptorScope::new().push(BindingLayer::from_bindings(capture_bindings));
-                task.set_resumed_destinations(&destinations);
+            if !same_job {
+                task.descriptors_mut().lend(resuming_scope);
             }
             let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
             task.stage().map(|stage| stage.job)
@@ -1884,23 +1887,23 @@ impl Parser {
             .expect("the session task is present")
     }
 
-    /// Return the block descriptors and job group of the current task's evaluation.
+    /// Return the evaluation overlay and job group of the current task's evaluation.
     pub(crate) fn current_task_evaluation_context(&self) -> (DescriptorScope, Option<JobGroupRef>) {
         let task = self.current_task();
-        (task.block_io().clone(), task.job_group().cloned())
+        (task.overlay().clone(), task.job_group().cloned())
     }
 
-    /// Record the block descriptors and job group the current task's evaluation writes through.
+    /// Record the evaluation overlay and job group the current task's evaluation writes through.
     ///
     /// A frame that changes either records the previous value for completion restore and updates
     /// the task, so a suspension retains the context its continuation reads.
     pub(crate) fn set_current_task_evaluation_context(
         &mut self,
-        block_io: DescriptorScope,
+        overlay: DescriptorScope,
         job_group: Option<JobGroupRef>,
     ) {
         self.current_task_mut()
-            .set_evaluation_context(block_io, job_group);
+            .set_evaluation_context(overlay, job_group);
     }
 
     /// Get the variables.
@@ -1929,34 +1932,27 @@ impl Parser {
         self.current_task_mut().descriptors_mut()
     }
 
-    /// Get the descriptor table of the current task.
-    pub(crate) fn descriptor_table(&self) -> &DescriptorTable {
-        self.current_task().descriptors().descriptor_table()
+    /// Return the descriptor scope a statement launched under `context` writes through: the current
+    /// task's inherited scope beneath the evaluation's own redirection layers.
+    pub(crate) fn evaluation_scope(&self, context: &DescriptorScope) -> DescriptorScope {
+        self.current_task().descriptors().inherited().over(context)
     }
 
-    /// Get the descriptor table of the current task for modification.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn descriptor_table_mut(&mut self) -> &mut DescriptorTable {
+    /// Return the descriptor scope the current task's evaluation writes through.
+    pub(crate) fn current_task_effective_scope(&self) -> DescriptorScope {
+        self.evaluation_scope(self.current_task().overlay())
+    }
+
+    /// Return the descriptor scope the current task inherited from its launcher.
+    pub(crate) fn current_task_inherited_scope(&self) -> &DescriptorScope {
+        self.current_task().descriptors().inherited()
+    }
+
+    /// Record the descriptor scope the current task inherited.
+    pub(crate) fn set_current_task_inherited_scope(&mut self, scope: DescriptorScope) {
         self.current_task_mut()
             .descriptors_mut()
-            .descriptor_table_mut()
-    }
-
-    /// Return the resuming command's destinations for the current task's evaluation.
-    pub(crate) fn current_task_resumed_destinations(&self) -> Option<&DescriptorScope> {
-        self.current_task().resumed_destinations()
-    }
-
-    /// Return the descriptors a statement launched under `context` writes through: the current
-    /// task's recorded descriptors beneath the resuming command's destinations and the evaluation's
-    /// own redirections, so redirections and captures the evaluation builds stay over the resumption's
-    /// destinations.
-    pub(crate) fn evaluation_scope(&self, context: &DescriptorScope) -> DescriptorScope {
-        let mut scope = self.descriptor_table().to_descriptor_scope();
-        if let Some(destinations) = self.current_task_resumed_destinations() {
-            scope = scope.over(destinations);
-        }
-        scope.over(context)
+            .set_inherited(scope);
     }
 
     /// Remove the current task's frame stack for evaluation.
@@ -1971,11 +1967,8 @@ impl Parser {
 
     /// Create a task that evaluates a job stage's `frames`.
     ///
-    /// The task inherits the descriptors the stage was launched with, and the stage's own redirections
-    /// are the evaluation context the body runs under. The context also carries the inherited
-    /// in-memory destinations, because those are not descriptors and cannot be recorded in the task's
-    /// table; a job launched from the task composes both, so the task's descriptors stay the base a
-    /// resume replaces.
+    /// The task inherits the scope the stage was launched with, and the stage's own redirections are
+    /// the evaluation context the body runs under.
     pub(crate) fn create_stage_task(&mut self, frames: FrameStack, stage: StageTask) -> TaskId {
         let job = stage.job;
         let mut task = if stage.shares_variables {
@@ -1984,20 +1977,14 @@ impl Parser {
             self.current_task().start_from()
         };
         task.descriptors_mut()
-            .descriptor_table_mut()
-            .record_from_scope(&stage.base_io);
+            .set_inherited(stage.inherited.clone());
         // A stage task evaluates at one block level below the task that launched it.
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
-        let capture_bindings = stage.base_io.effective_capture_pipes();
-        let mut block_io = DescriptorScope::new();
-        if !capture_bindings.is_empty() {
-            block_io = block_io.push(BindingLayer::from_bindings(capture_bindings));
-        }
-        block_io = block_io.over(&stage.evaluation_io);
+        let overlay = stage.overlay.clone();
         let job_group = stage.job_group.clone();
         task.set_stage(stage);
-        task.set_evaluation_context(block_io, job_group);
+        task.set_evaluation_context(overlay, job_group);
         let task_id = self.tasks.insert(task);
         let record = Arc::new(SuspensionRecord::new(SuspensionForm::Task));
         record.record_identity_task(task_id);

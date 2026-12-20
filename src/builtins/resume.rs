@@ -7,7 +7,7 @@ use crate::byte_transfer::{
 use crate::descriptor::{BindingOrigin, DescriptorScope, FdReferent, FdResource};
 use crate::exec::{
     CaptureDestination, ResumeDestination, ResumeEndpoint, ResumeOperation, StageOperation,
-    StdinFeed, captured_destinations, resume_descriptors,
+    StdinFeed, captured_destinations,
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
@@ -366,13 +366,12 @@ fn resume_task(
     if streams.err.flush_and_check_error() != STATUS_CMD_OK {
         return Err(STATUS_CMD_ERROR);
     }
-    let inherited = parser
+    let capture_pipes = parser
         .task(continuation)
         .and_then(|task| task.stage())
-        .map(|stage| capture_pipes_of(&stage.base_io))
+        .map(|stage| capture_pipes_of(&stage.overlay))
         .unwrap_or_default();
-    let resuming_descriptors = resume_descriptors(streams.descriptors);
-    let Some((task_id, job_id)) = parser.start_resumed_task(continuation, &resuming_descriptors)
+    let Some((task_id, job_id)) = parser.start_resumed_task(continuation, streams.descriptors)
     else {
         streams
             .err
@@ -385,7 +384,7 @@ fn resume_task(
     let use_site_assignments = resume_process_assignments(parser);
     let replacements = install_use_site_bindings(parser, task_id, &use_site_assignments);
     drive_resumed_task(parser, task_id);
-    forward_inherited_capture_pipes(&inherited, streams);
+    forward_stage_capture_pipes(&capture_pipes, streams);
     remove_use_site_bindings(parser, task_id, &replacements);
     let status = match parser.task_point_status(task_id) {
         Some(status) => status,
@@ -453,7 +452,7 @@ fn drive_resumed_task(parser: &mut Parser, task_id: TaskId) {
     }
 }
 
-/// Return the capture pipes a descriptor scope inherits.
+/// Return the capture pipes a descriptor scope owns.
 fn capture_pipes_of(descriptors: &DescriptorScope) -> Vec<(RawFd, Arc<CapturePipe>)> {
     descriptors
         .effective_capture_pipes()
@@ -467,12 +466,12 @@ fn capture_pipes_of(descriptors: &DescriptorScope) -> Vec<(RawFd, Arc<CapturePip
         .collect()
 }
 
-/// Append the elements the continued task wrote into the capture pipes it inherited.
+/// Append the elements the continued task wrote into the capture pipes its stage owns.
 ///
 /// A command-form source writes its standard output and standard error into those channels, so what
 /// it appended while the resumption ran is the resuming command's output; forwarding the elements
 /// keeps the separation the writer stated.
-fn forward_inherited_capture_pipes(
+fn forward_stage_capture_pipes(
     capture_pipes: &[(RawFd, Arc<CapturePipe>)],
     streams: &mut IoStreams,
 ) {

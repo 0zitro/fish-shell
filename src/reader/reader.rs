@@ -2747,7 +2747,11 @@ impl<'a> Reader<'a> {
         let mut scoped_tty = TtyHandoff::new(reader_save_screen_state);
         scoped_tty.disable_tty_protocols();
 
-        self.parser.eval(cmd, &DescriptorScope::new());
+        let descriptors = self
+            .parser
+            .current_task_effective_scope()
+            .with_shell_standard();
+        self.parser.eval(cmd, &descriptors);
         self.parser.set_last_statuses(last_statuses);
     }
 
@@ -6529,7 +6533,7 @@ fn reader_run_command(parser: &mut Parser, cmd: &wstr) -> EvalRes {
     term_donate(false);
 
     let time_before = Instant::now();
-    let eval_res = parser.eval(cmd, &DescriptorScope::new());
+    let eval_res = parser.eval(cmd, &DescriptorScope::root());
     job_reap(parser, true, None);
 
     // Update the execution duration iff a command is requested for execution

@@ -140,7 +140,13 @@ pub fn child_setup_process(
     // Note we are called in a forked child.
     for act in &dup2s.actions {
         let err = if act.target < 0 {
-            unsafe { libc::close(act.src) }
+            let result = unsafe { libc::close(act.src) };
+            // A close action on a descriptor the child does not hold is already satisfied.
+            if result < 0 && Errno::last() == Errno::EBADF {
+                0
+            } else {
+                result
+            }
         } else if act.target != act.src {
             // Normal redirection.
             unsafe { libc::dup2(act.src, act.target) }

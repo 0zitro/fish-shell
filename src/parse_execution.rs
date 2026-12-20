@@ -80,7 +80,7 @@ use crate::{
 };
 use fish_common::{escape, help_section, truncate_at_nul};
 use fish_widestring::WExt as _;
-use libc::{EXIT_SUCCESS, STDERR_FILENO, STDOUT_FILENO, c_int};
+use libc::{EXIT_SUCCESS, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, c_int};
 use nix::errno::Errno;
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
@@ -113,9 +113,9 @@ pub struct ExecutionContext {
     // unwinding.
     cancel_signal: Option<RawSignal>,
 
-    /// The block IO chain.
-    /// For example, in `begin; foo ; end < file.txt` this would have the 'file.txt' IO.
-    block_io: DescriptorScope,
+    /// The evaluation overlay.
+    /// For example, in `begin; foo ; end < file.txt` this holds the file's redirection layer.
+    overlay: DescriptorScope,
 
     /// The job group nested jobs reuse.
     pub(crate) job_group: Option<crate::proc::JobGroupRef>,
@@ -300,13 +300,13 @@ enum JobStep {
 }
 
 impl ExecutionContext {
-    /// Construct a context in preparation for evaluating a node in a tree, with the given block_io.
+    /// Construct a context in preparation for evaluating a node in a tree, with the given overlay.
     /// The execution context may access the parser and parent job group (if any) through ctx.
-    pub fn new(pstree: ParsedSourceRef, block_io: DescriptorScope) -> Self {
+    pub fn new(pstree: ParsedSourceRef, overlay: DescriptorScope) -> Self {
         Self {
             pstree,
             cancel_signal: None,
-            block_io,
+            overlay,
             job_group: None,
         }
     }
@@ -412,6 +412,7 @@ impl ExecutionContext {
                     functions_before: None,
                     scope_before: None,
                     statuses_before: None,
+                    descriptors_before: None,
                 }),
                 block_id: None,
             }));
@@ -512,7 +513,7 @@ impl ExecutionContext {
                             // A task's exec starts the command as a process stage and discards the
                             // task's evaluation.
                             let process = &frame.job.processes()[0];
-                            let scope = ctx.parser().evaluation_scope(&frame.block_io);
+                            let scope = ctx.parser().evaluation_scope(&frame.overlay);
                             if exec_external_command(ctx.parser(), &frame.job, process, &scope)
                                 .is_err()
                             {
@@ -560,8 +561,8 @@ impl ExecutionContext {
                         let deferred_pipes = &frame.deferred_pipes;
                         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
                             eprintln!(
-                                "DBG jobframe launch index={index} chain={:?} proc={:?}",
-                                frame.block_io,
+                                "DBG jobframe launch index={index} overlay={:?} proc={:?}",
+                                frame.overlay,
                                 process.argv0()
                             );
                         }
@@ -569,7 +570,7 @@ impl ExecutionContext {
                             ctx.parser(),
                             &frame.job,
                             process,
-                            frame.block_io.clone(),
+                            frame.overlay.clone(),
                             proc_pipes,
                             deferred_pipes,
                         ) {
@@ -625,7 +626,7 @@ impl ExecutionContext {
                                     ctx.parser(),
                                     &frame.job,
                                     &frame.job.processes()[dp],
-                                    frame.block_io.clone(),
+                                    frame.overlay.clone(),
                                     pipes,
                                     &PartialPipes::default(),
                                 ) {
@@ -701,10 +702,10 @@ impl ExecutionContext {
                             process_mark_finished_children(
                                 ctx.parser(),
                                 true,
-                                Some(&frame.block_io),
+                                Some(&frame.overlay),
                             );
                         }
-                        crate::proc::collect_finished_process_output(&frame.block_io);
+                        crate::proc::collect_finished_process_output(&frame.overlay);
                         if let Some(statuses) = frame.job.statuses() {
                             ctx.parser().set_last_statuses(statuses);
                             ctx.parser().libdata_mut().status_count += 1;
@@ -716,7 +717,7 @@ impl ExecutionContext {
                     }
 
                     if frame.job.is_completed() {
-                        crate::proc::collect_finished_process_output(&frame.block_io);
+                        crate::proc::collect_finished_process_output(&frame.overlay);
                         let last_process = frame
                             .job
                             .processes()
@@ -791,7 +792,7 @@ impl ExecutionContext {
             started: false,
             stage_completed: false,
             delivery_write: None,
-            block_io_before: None,
+            overlay_before: None,
             node_before: None,
             scoped_data_before: None,
             job_group_before: None,
@@ -817,7 +818,7 @@ impl ExecutionContext {
             }
             let parser = ctx.parser();
             let is_repainting = parser.is_repainting();
-            let scope = parser.evaluation_scope(&frame.block_io);
+            let scope = parser.evaluation_scope(&frame.overlay);
             internal_exec(parser.vars(), is_repainting, &frame.job, scope);
             let status = if frame.job.flags().negate { 0 } else { 1 };
             ctx.parser().set_last_statuses(Statuses::just(status));
@@ -836,7 +837,7 @@ impl ExecutionContext {
         ctx: &mut OperationContext<'_>,
         frame: &mut JobFrame,
     ) -> FrameAction {
-        let cancel_signal = finish_job_frame_record(ctx.parser(), frame, Some(&self.block_io));
+        let cancel_signal = finish_job_frame_record(ctx.parser(), frame, Some(&self.overlay));
         if self.cancel_signal.is_none() {
             self.cancel_signal = cancel_signal;
         }
@@ -851,18 +852,33 @@ impl ExecutionContext {
         frame: &mut StageFrame,
     ) {
         self.restore_stage_scope(ctx, frame);
-        if let Some(saved) = frame.block_io_before.take() {
-            self.set_block_io(ctx, saved);
+        if let Some(saved) = frame.overlay_before.take() {
+            self.set_overlay(ctx, saved);
         }
         pop_assignment_block(ctx.parser(), frame.assignment_block.take());
     }
 
-    /// Record the block descriptors the execution writes through on the task that owns them.
-    fn set_block_io(&mut self, ctx: &mut OperationContext<'_>, block_io: DescriptorScope) {
-        self.block_io = block_io;
+    /// Restore the enclosing context and release a completed stage's redirection scope before its
+    /// task keeps the frames for a suspension. A resolved redirection can own the pipe or file it
+    /// names, so a completed stage must not retain that scope while the task waits.
+    fn release_completed_stage(&mut self, ctx: &mut OperationContext<'_>, frame: &mut StageFrame) {
+        self.restore_stage_scope(ctx, frame);
+        if let Some(stage_scope_block) = frame.stage_scope_block.take() {
+            ctx.parser().pop_block(stage_scope_block);
+        }
+        pop_assignment_block(ctx.parser(), frame.assignment_block.take());
+        if let Some(saved) = frame.overlay_before.take() {
+            self.set_overlay(ctx, saved);
+        }
+        frame.stage.overlay = DescriptorScope::new();
+    }
+
+    /// Record the evaluation overlay the execution writes through on the task that owns them.
+    fn set_overlay(&mut self, ctx: &mut OperationContext<'_>, overlay: DescriptorScope) {
+        self.overlay = overlay;
         let job_group = self.job_group.clone();
         ctx.parser()
-            .set_current_task_evaluation_context(self.block_io.clone(), job_group);
+            .set_current_task_evaluation_context(self.overlay.clone(), job_group);
     }
 
     /// Record the job group the execution reuses on the task that owns it.
@@ -872,9 +888,9 @@ impl ExecutionContext {
         job_group: Option<crate::proc::JobGroupRef>,
     ) {
         self.job_group = job_group;
-        let block_io = self.block_io.clone();
+        let overlay = self.overlay.clone();
         ctx.parser()
-            .set_current_task_evaluation_context(block_io, self.job_group.clone());
+            .set_current_task_evaluation_context(overlay, self.job_group.clone());
     }
 
     /// Advance the blocking operation the stage's builtin left to complete.
@@ -889,6 +905,7 @@ impl ExecutionContext {
                 complete_stage_process(ctx.parser(), &frame.job, process_index, status);
                 if ctx.parser().current_task_requested_suspension() {
                     frame.stage_completed = true;
+                    self.release_completed_stage(ctx, frame);
                     return FrameAction::Suspend;
                 }
                 FrameAction::Done(EndExecutionReason::Ok)
@@ -913,6 +930,7 @@ impl ExecutionContext {
             complete_stage_process(ctx.parser(), &frame.job, process_index, status);
             if ctx.parser().current_task_requested_suspension() {
                 frame.stage_completed = true;
+                self.release_completed_stage(ctx, frame);
                 return FrameAction::Suspend;
             }
             return FrameAction::Done(EndExecutionReason::Ok);
@@ -938,8 +956,8 @@ impl ExecutionContext {
         if frame.stage_completed {
             if std::env::var_os("FISH_TASK_DEBUG").is_some() {
                 eprintln!(
-                    "DBG stage-completed block_io={:?} before={:?}",
-                    self.block_io, frame.block_io_before
+                    "DBG stage-completed overlay={:?} before={:?}",
+                    self.overlay, frame.overlay_before
                 );
             }
             // The words a resume delivers are the resumed command's result: the stage's downstream
@@ -947,11 +965,11 @@ impl ExecutionContext {
             // redirections select only its output, not its result.
             if let Some(values) = ctx.parser().take_delivered_values() {
                 // The stage restored its enclosing descriptors when its builtin returned, so the
-                // execution context's block IO is the enclosing output the result belongs to.
+                // execution context's overlay is the enclosing output the result belongs to.
                 let pipeline_result_destination = match &frame.stage.output_pipe {
                     Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
                     None => {
-                        let context = self.block_io.clone();
+                        let context = self.overlay.clone();
                         PipelineResultDestination::Enclosing(
                             ctx.parser().evaluation_scope(&context),
                         )
@@ -982,8 +1000,8 @@ impl ExecutionContext {
                 ctx.parser().pop_block(stage_scope_block);
             }
             pop_assignment_block(ctx.parser(), frame.assignment_block.take());
-            if let Some(saved) = frame.block_io_before.take() {
-                self.set_block_io(ctx, saved);
+            if let Some(saved) = frame.overlay_before.take() {
+                self.set_overlay(ctx, saved);
             }
             return FrameAction::Done(EndExecutionReason::Ok);
         }
@@ -1004,8 +1022,8 @@ impl ExecutionContext {
                 ctx.parser().pop_block(stage_scope_block);
             }
             pop_assignment_block(ctx.parser(), frame.assignment_block.take());
-            if let Some(saved) = frame.block_io_before.take() {
-                self.set_block_io(ctx, saved);
+            if let Some(saved) = frame.overlay_before.take() {
+                self.set_overlay(ctx, saved);
             }
 
             let status = ctx.parser().last_status();
@@ -1040,16 +1058,16 @@ impl ExecutionContext {
             frame.stage_scope_block =
                 Some(ctx.parser().push_block(Block::scope_block(BlockType::Top)));
         }
-        let evaluation_io = frame.stage.evaluation_io.clone();
-        frame.block_io_before = Some(std::mem::replace(&mut self.block_io, evaluation_io));
-        let block_io = self.block_io.clone();
+        let stage_overlay = frame.stage.overlay.clone();
+        frame.overlay_before = Some(std::mem::replace(&mut self.overlay, stage_overlay));
+        let overlay = self.overlay.clone();
         let job_group = self.job_group.clone();
         ctx.parser()
-            .set_current_task_evaluation_context(block_io, job_group);
+            .set_current_task_evaluation_context(overlay, job_group);
 
         match &process.typ {
             ProcessType::Builtin => {
-                let chain = frame.stage.chain.clone();
+                let scope = ctx.parser().evaluation_scope(&frame.stage.overlay);
                 let previous_pending_job = ctx.parser().current_stage_job();
                 let previous_assignments = ctx.parser().pending_stage_assignments().to_vec();
                 let operation_depth = ctx.parser().current_task_operation_count();
@@ -1058,7 +1076,7 @@ impl ExecutionContext {
                     frame.stage.variable_assignments.clone(),
                 );
                 let (status, segments) =
-                    exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &chain);
+                    exec_builtin_process_for_task(ctx.parser(), &frame.job, process, &scope);
                 ctx.parser()
                     .set_pending_stage(previous_pending_job, previous_assignments);
                 if let Some(eval) = ctx.parser().take_pending_eval() {
@@ -1149,11 +1167,7 @@ impl ExecutionContext {
                         ctx.parser().pop_block(block);
                     }
                     if let Some(io) = io_before.take() {
-                        self.block_io = io;
-                        let block_io = self.block_io.clone();
-                        let job_group = self.job_group.clone();
-                        ctx.parser()
-                            .set_current_task_evaluation_context(block_io, job_group);
+                        self.set_overlay(ctx, io);
                     }
                     ctx.parser().set_last_statuses(statuses.clone());
                     return FrameAction::Done(EndExecutionReason::Ok);
@@ -1171,12 +1185,16 @@ impl ExecutionContext {
                     if let Some(block) = block {
                         ctx.parser().pop_block(block);
                     }
+                    if let Some(descriptors) = event.descriptors_before.take() {
+                        self.set_overlay(ctx, descriptors);
+                    }
                     leave_event_evaluation(ctx.parser(), event);
                     return FrameAction::Done(EndExecutionReason::Ok);
                 }
                 EvalKind::Autoload {
                     functions_before,
                     file,
+                    descriptors_before,
                     ..
                 } => {
                     if let Some(block) = block {
@@ -1187,6 +1205,9 @@ impl ExecutionContext {
                     }
                     if let Some(file) = file.take() {
                         leave_file_evaluation(ctx.parser(), file);
+                    }
+                    if let Some(descriptors) = descriptors_before.take() {
+                        self.set_overlay(ctx, descriptors);
                     }
                     let kind = std::mem::replace(
                         &mut frame.kind,
@@ -1216,13 +1237,14 @@ impl ExecutionContext {
                 io_before,
                 statuses,
             } => {
-                let io = self.not_found_io(ctx.parser());
-                let previous = std::mem::replace(&mut self.block_io, io);
+                let previous = self.overlay.clone();
                 *io_before = Some(previous);
-                let block_io = self.block_io.clone();
-                let job_group = self.job_group.clone();
-                ctx.parser()
-                    .set_current_task_evaluation_context(block_io, job_group);
+                let io = self.overlay.with_standard([
+                    FdReferent::shell(STDIN_FILENO),
+                    FdReferent::shell(STDERR_FILENO),
+                    FdReferent::shell(STDERR_FILENO),
+                ]);
+                self.set_overlay(ctx, io);
                 let block = ctx.parser().push_block(Block::event_block(event.clone()));
                 frame.block_id = Some(block);
                 ctx.parser().set_last_statuses(statuses.clone());
@@ -1242,6 +1264,10 @@ impl ExecutionContext {
                 *file = Some(evaluation);
             }
             EvalKind::Event(event) => {
+                let previous = self.overlay.clone();
+                event.descriptors_before = Some(previous);
+                let io = self.overlay.with_shell_standard();
+                self.set_overlay(ctx, io);
                 let block = enter_event_evaluation(ctx.parser(), event);
                 frame.block_id = Some(block);
             }
@@ -1249,7 +1275,12 @@ impl ExecutionContext {
                 autoload,
                 functions_before,
                 file,
+                descriptors_before,
             } => {
+                let previous = self.overlay.clone();
+                *descriptors_before = Some(previous);
+                let io = self.overlay.with_shell_standard();
+                self.set_overlay(ctx, io);
                 let saved = std::mem::replace(
                     ctx.parser().functions_mut(),
                     function::FunctionStore::shell(),
@@ -2809,9 +2840,9 @@ impl ExecutionContext {
         // Create processes. Each one may fail.
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
-                "DBG populate '{}' block_io={:?}",
+                "DBG populate '{}' overlay={:?}",
                 self.node_source(job_node),
-                self.block_io
+                self.overlay
             );
         }
         let mut frame = PopulateFrame {
@@ -2843,7 +2874,7 @@ impl ExecutionContext {
             scope_before,
             node_before,
             background: job_is_background,
-            block_io: self.block_io.clone(),
+            overlay: self.overlay.clone(),
         };
         let assignments = self.level_assignments(&job_node.variables, ctx.expansion_limit);
         frame.levels.push(PopulateLevel {
@@ -3633,21 +3664,6 @@ impl ExecutionContext {
         frame.levels.clear();
     }
 
-    /// Return the descriptor scope the command-not-found handler runs over: its output goes to
-    /// stderr.
-    fn not_found_io(&self, parser: &Parser) -> DescriptorScope {
-        // Redirect to stderr
-        let mut list = RedirectionSpecList::new();
-        list.push(RedirectionSpec::new(
-            STDOUT_FILENO,
-            RedirectionMode::Fd,
-            L!("2").to_owned(),
-        ));
-        let base = parser.evaluation_scope(&DescriptorScope::new());
-        let (layer, _) = base.redirection_layer(&list, L!(""));
-        DescriptorScope::new().push(layer)
-    }
-
     /// Push the evaluation of the source an autoload names, or finish an autoload that cannot run.
     fn push_autoload_eval(
         &mut self,
@@ -3681,6 +3697,7 @@ impl ExecutionContext {
                 autoload,
                 functions_before: None,
                 file: None,
+                descriptors_before: None,
             },
             block_id: None,
         }))))
@@ -3888,22 +3905,17 @@ impl ExecutionContext {
         // Now that we're done mutating the Job, we can stick it in an Arc
         frame.job.set_owner_task(ctx.parser().current_task_id());
         let job = Rc::new(std::mem::take(&mut frame.job));
-        let job_block_io = if job_is_background {
-            crate::exec::background_job_io(&frame.block_io)
-        } else {
-            frame.block_io.clone()
-        };
+        let job_overlay = frame.overlay.clone();
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
-                "DBG launch job evaluation={:?} table={:?}",
-                job_block_io,
-                ctx.parser().descriptor_table().to_descriptor_scope(),
+                "DBG launch job evaluation={job_overlay:?} inherited={:?}",
+                ctx.parser().current_task_inherited_scope(),
             );
         }
         let job_frame = JobFrame {
             job: Rc::clone(&job),
             node: frame.node.clone(),
-            block_io: job_block_io,
+            overlay: job_overlay,
             parsed_source: frame.parsed_source.clone(),
             profile_item: frame.profile_item.take(),
             suspended_at: None,
@@ -4040,14 +4052,14 @@ fn finish_profile_item(parser: &mut Parser, profile_item: ProfileItemFinish) {
 fn finish_job_frame_record(
     parser: &mut Parser,
     frame: &mut JobFrame,
-    block_io: Option<&DescriptorScope>,
+    overlay: Option<&DescriptorScope>,
 ) -> Option<RawSignal> {
     if let Some(mut profile_item) = frame.profile_item.take() {
         profile_item.command = frame.job.command().to_owned();
         finish_profile_item(parser, profile_item);
     }
     parser.sync_uvars_and_fire(frame.job.has_external_proc());
-    job_reap(parser, false, block_io);
+    job_reap(parser, false, overlay);
     frame.job.group().get_cancel_signal()
 }
 
@@ -4225,7 +4237,7 @@ fn apply_stage_handoff(
     let Some(stdin) = parser.take_stage_handoff(job, stage_index) else {
         return;
     };
-    stage.chain = stage.chain.push_binding(FdBinding::new(
+    stage.overlay = stage.overlay.push_binding(FdBinding::new(
         libc::STDIN_FILENO,
         Some(FdReferent::descriptor(Arc::new(stdin))),
         BindingOrigin::JobPipe,
@@ -4468,18 +4480,19 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
             ctx.parser().set_scope(scoped_data_before);
             return SourceStart::Break(STATUS_CMD_ERROR);
         };
-        let block_io_before = self.execution_ctx.block_io.clone();
-        // The substitution replaces its standard output with the capture pipe and inherits the rest
-        // of the enclosing evaluation's descriptors.
-        let descriptors = block_io_before.push_binding(FdBinding::new(
-            STDOUT_FILENO,
-            Some(FdReferent::capture_pipe(Arc::clone(&capture_pipe))),
-            BindingOrigin::Redirection,
-        ));
+        let overlay_before = self.execution_ctx.overlay.clone();
+        // The substitution binds its own standard descriptors: standard input and standard error are
+        // the shell's, and standard output is the capture pipe. Explicit bindings of the enclosing
+        // execution remain visible through the stack.
+        let descriptors = overlay_before.with_standard([
+            FdReferent::shell(STDIN_FILENO),
+            FdReferent::capture_pipe(Arc::clone(&capture_pipe)),
+            FdReferent::shell(STDERR_FILENO),
+        ]);
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
-            eprintln!("DBG subst begin before={block_io_before:?} capture={descriptors:?}");
+            eprintln!("DBG subst begin before={overlay_before:?} descriptors={descriptors:?}");
         }
-        self.execution_ctx.set_block_io(ctx, descriptors);
+        self.execution_ctx.set_overlay(ctx, descriptors);
 
         // The source is parsed where the native path parses it: before its evaluation starts.
         let mut parse_errors = ParseErrorList::new();
@@ -4489,7 +4502,7 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
             Some(&mut parse_errors),
         );
         let Some(parsed) = parsed else {
-            self.execution_ctx.set_block_io(ctx, block_io_before);
+            self.execution_ctx.set_overlay(ctx, overlay_before);
             ctx.parser().set_scope(scoped_data_before);
             if !ctx.parser().test_only_suppress_stderr() {
                 eprintf!("%s\n", ctx.parser().get_backtrace(&source, &parse_errors));
@@ -4502,7 +4515,7 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
         SourceStart::Deferred {
             awaiting: Box::new(AwaitingSource {
                 capture: SubstitutionCapture::new(capture_pipe),
-                block_io_before,
+                overlay_before,
                 scoped_data_before,
                 split,
             }),
@@ -4524,17 +4537,17 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
     ) -> SourceFinish {
         let AwaitingSource {
             capture: capture_slot,
-            block_io_before,
+            overlay_before,
             scoped_data_before,
             split,
         } = awaiting;
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
                 "DBG subst finish current={:?} restore={:?}",
-                self.execution_ctx.block_io, block_io_before
+                self.execution_ctx.overlay, overlay_before
             );
         }
-        self.execution_ctx.set_block_io(ctx, block_io_before);
+        self.execution_ctx.set_overlay(ctx, overlay_before);
         ctx.parser().set_scope(scoped_data_before);
         let status = ctx.parser().last_status();
         let break_expand = reason == EndExecutionReason::Error;
@@ -4862,7 +4875,7 @@ impl ExecutionContext {
                 );
                 let mut outs = OutputStream::Fd(FdOutputStream::new(STDOUT_FILENO));
                 let mut errs = OutputStream::Fd(FdOutputStream::new(STDERR_FILENO));
-                let scope = ctx.parser().evaluation_scope(&self.block_io);
+                let scope = ctx.parser().evaluation_scope(&self.overlay);
                 let mut streams = IoStreams::new(&mut outs, &mut errs, &scope);
                 handle_env_return(set_result, get_program_name(), variable_name, &mut streams);
                 if set_result != EnvStackSetResult::Ok {
@@ -4893,13 +4906,13 @@ impl Parser {
     fn record_task_evaluation_context(&mut self, id: TaskId, execution_ctx: &ExecutionContext) {
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
-                "DBG record context task={id:?} block_io={:?}",
-                execution_ctx.block_io
+                "DBG record context task={id:?} overlay={:?}",
+                execution_ctx.overlay
             );
         }
         if let Some(task) = self.task_mut(id) {
             task.set_evaluation_context(
-                execution_ctx.block_io.clone(),
+                execution_ctx.overlay.clone(),
                 execution_ctx.job_group.clone(),
             );
         }
@@ -5076,24 +5089,24 @@ impl Parser {
             }
         }
 
-        let (task_block_io, task_job_group) = self
+        let (task_overlay, task_job_group) = self
             .task(task_id)
-            .map(|task| (task.block_io().clone(), task.job_group().cloned()))
+            .map(|task| (task.overlay().clone(), task.job_group().cloned()))
             .expect("the stepped task is recorded");
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
-                "DBG step task={task_id:?} block_io={task_block_io:?} frames={}",
+                "DBG step task={task_id:?} overlay={task_overlay:?} frames={}",
                 frames.iter().count()
             );
             for frame in frames.iter() {
                 match frame {
-                    Frame::Job(job) => eprintln!("DBG   job frame block_io={:?}", job.block_io),
+                    Frame::Job(job) => eprintln!("DBG   job frame overlay={:?}", job.overlay),
                     Frame::Populate(populate) => {
-                        eprintln!("DBG   populate frame block_io={:?}", populate.block_io);
+                        eprintln!("DBG   populate frame overlay={:?}", populate.overlay);
                     }
                     Frame::Stage(stage) => eprintln!(
-                        "DBG   stage frame block_io_before={:?} chain={:?}",
-                        stage.block_io_before, stage.stage.chain
+                        "DBG   stage frame overlay_before={:?} overlay={:?}",
+                        stage.overlay_before, stage.stage.overlay
                     ),
                     Frame::Eval(eval) => {
                         if let EvalKind::NotFound { io_before, .. } = &eval.kind {
@@ -5104,7 +5117,7 @@ impl Parser {
                 }
             }
         }
-        let mut execution_ctx = ExecutionContext::new(source, task_block_io);
+        let mut execution_ctx = ExecutionContext::new(source, task_overlay);
         execution_ctx.job_group = task_job_group;
         let outcome = {
             let mut op_ctx = self.context();
@@ -5274,8 +5287,8 @@ impl Parser {
     fn suspend_stage_task(&mut self, task_id: TaskId, previous_task: TaskId) -> bool {
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
             eprintln!(
-                "DBG suspend stage task={task_id:?} block_io={:?} frames={}",
-                self.task(task_id).map(|task| task.block_io()),
+                "DBG suspend stage task={task_id:?} overlay={:?} frames={}",
+                self.task(task_id).map(|task| task.overlay()),
                 self.task(task_id)
                     .map_or(0, |task| task.frames().iter().count())
             );

@@ -1,7 +1,6 @@
 //! The classes responsible for autoloading functions and completions.
 
 use crate::{
-    descriptor::DescriptorScope,
     env::Environment,
     flogf,
     function::FunctionStore,
@@ -94,14 +93,14 @@ impl AutoloadPath {
 
 /// Evaluate the source an autoload names into the shell-wide function store.
 pub(crate) fn run_source(source: &AutoloadSource, parser: &mut Parser) {
-    let io = DescriptorScope::new();
+    let descriptors = parser.current_task_effective_scope().with_shell_standard();
     parser.with_shell_functions(|parser| match source {
         AutoloadSource::Command(command) => {
-            parser.eval(command, &io);
+            parser.eval(command, &descriptors);
         }
         AutoloadSource::File { content, filename } => {
             if let Err(msg) =
-                parser.eval_file_wstr(content.clone(), Arc::clone(filename), &io, None)
+                parser.eval_file_wstr(content.clone(), Arc::clone(filename), &descriptors, None)
             {
                 eprintf!("%s", msg);
             }

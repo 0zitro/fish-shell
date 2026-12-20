@@ -244,7 +244,7 @@ pub fn fg(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) -> B
     handoff.to_job_group(job.group.as_ref().unwrap());
     let resumed = job.resume();
     if resumed {
-        job.continue_job(parser, /*block_io=*/ None);
+        job.continue_job(parser, /*descriptors=*/ None);
     }
     if job.is_stopped() {
         handoff.save_tty_modes();

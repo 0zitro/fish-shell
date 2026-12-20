@@ -470,18 +470,19 @@ fn suspend_command_pipeline(
         return Err(STATUS_CMD_ERROR);
     };
 
-    let mut scope = DescriptorScope::new();
-    scope = scope.push_binding(FdBinding::new(
+    let mut inherited = DescriptorScope::new();
+    let mut overlay = DescriptorScope::new();
+    inherited = inherited.push_binding(FdBinding::new(
         STDIN_FILENO,
         Some(FdReferent::descriptor(Arc::new(stdin_pipe.read))),
         BindingOrigin::Redirection,
     ));
-    scope = scope.push_binding(FdBinding::new(
+    overlay = overlay.push_binding(FdBinding::new(
         STDOUT_FILENO,
         Some(FdReferent::capture_pipe(Arc::clone(&stdout_capture_pipe))),
         BindingOrigin::Redirection,
     ));
-    scope = scope.push_binding(FdBinding::new(
+    overlay = overlay.push_binding(FdBinding::new(
         STDERR_FILENO,
         Some(FdReferent::capture_pipe(Arc::clone(&stderr_capture_pipe))),
         BindingOrigin::Redirection,
@@ -505,7 +506,7 @@ fn suspend_command_pipeline(
                 };
                 match binding.direction {
                     SuspensionDirection::Out => {
-                        scope = scope.push_binding(FdBinding::new(
+                        inherited = inherited.push_binding(FdBinding::new(
                             binding.fd,
                             Some(FdReferent::descriptor(Arc::new(pipes.write))),
                             BindingOrigin::Redirection,
@@ -517,7 +518,7 @@ fn suspend_command_pipeline(
                         );
                     }
                     SuspensionDirection::In => {
-                        scope = scope.push_binding(FdBinding::new(
+                        inherited = inherited.push_binding(FdBinding::new(
                             binding.fd,
                             Some(FdReferent::descriptor(Arc::new(pipes.read))),
                             BindingOrigin::Redirection,
@@ -543,7 +544,7 @@ fn suspend_command_pipeline(
                         .appendln(&wgettext_fmt!("suspend: %s: cannot open", &path));
                     return Err(STATUS_CMD_ERROR);
                 };
-                scope = scope.push_binding(FdBinding::new(
+                inherited = inherited.push_binding(FdBinding::new(
                     binding.fd,
                     Some(FdReferent::descriptor(Arc::new(OwnedFd::from(file)))),
                     BindingOrigin::Redirection,
@@ -560,7 +561,7 @@ fn suspend_command_pipeline(
                 let Ok(master) = heightenize_fd(pty.master, false) else {
                     return Err(STATUS_CMD_ERROR);
                 };
-                scope = scope.push_binding(FdBinding::new(
+                inherited = inherited.push_binding(FdBinding::new(
                     binding.fd,
                     Some(FdReferent::descriptor(Arc::new(slave))),
                     BindingOrigin::Redirection,
@@ -580,7 +581,7 @@ fn suspend_command_pipeline(
                 else {
                     return Err(STATUS_CMD_ERROR);
                 };
-                scope = scope.push_binding(FdBinding::new(
+                inherited = inherited.push_binding(FdBinding::new(
                     binding.fd,
                     Some(FdReferent::descriptor(Arc::new(source_endpoint))),
                     BindingOrigin::Redirection,
@@ -611,7 +612,7 @@ fn suspend_command_pipeline(
                 ) else {
                     return Err(STATUS_CMD_ERROR);
                 };
-                scope = scope.push_binding(FdBinding::new(
+                inherited = inherited.push_binding(FdBinding::new(
                     binding.fd,
                     Some(FdReferent::descriptor(Arc::new(source_endpoint))),
                     BindingOrigin::Redirection,
@@ -631,7 +632,8 @@ fn suspend_command_pipeline(
         parsed_source,
         source.clone(),
         vec![L!("eval").to_owned(), source],
-        scope,
+        inherited,
+        overlay,
     );
     suspension.record_job(job.internal_job_id);
     let handle = parser.add_suspension(Arc::clone(&suspension));

@@ -1086,8 +1086,8 @@ impl SubstitutionCapture {
 pub(crate) struct AwaitingSource {
     /// The capture slot the source's output writes into.
     pub(crate) capture: SubstitutionCapture,
-    /// The block descriptors before the capture was installed.
-    pub(crate) block_io_before: DescriptorScope,
+    /// The evaluation overlay before the capture was installed.
+    pub(crate) overlay_before: DescriptorScope,
     /// The scoped data before the substitution's scope was installed.
     pub(crate) scoped_data_before: ScopedData,
     /// Whether the sourced words split on the IFS.
@@ -1098,7 +1098,7 @@ impl Clone for AwaitingSource {
     fn clone(&self) -> Self {
         AwaitingSource {
             capture: self.capture.clone(),
-            block_io_before: self.block_io_before.clone(),
+            overlay_before: self.overlay_before.clone(),
             scoped_data_before: self.scoped_data_before,
             split: self.split,
         }

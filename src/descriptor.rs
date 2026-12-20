@@ -15,6 +15,7 @@ use crate::prelude::*;
 use crate::redirection::{Dup2List, RedirectionMode, RedirectionSpecList};
 use crate::wutil::{wdirname, wstat};
 use fish_util::perror;
+use libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
 use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -93,12 +94,28 @@ impl FdReferent {
 /// How a binding came to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BindingOrigin {
+    /// An automatic standard binding of an execution.
+    Standard,
     /// A descriptor the job bound for a stage.
     JobPipe,
     /// A redirection that creates, opens or closes a descriptor.
     Redirection,
     /// An fd redirection, recording the source descriptor number it named.
     Alias(RawFd),
+    /// A descriptor the resuming command lent to a continuation.
+    Lend,
+    /// A descriptor that shadows a capture pipe for a background execution.
+    Strip,
+}
+
+impl BindingOrigin {
+    /// Return whether the binding is an automatic execution binding rather than a redirection.
+    pub(crate) fn is_automatic(self) -> bool {
+        matches!(
+            self,
+            BindingOrigin::Standard | BindingOrigin::Lend | BindingOrigin::Strip
+        )
+    }
 }
 
 /// One descriptor binding.
@@ -148,8 +165,22 @@ impl BindingLayer {
     }
 
     /// Return a layer holding `bindings` in order.
+    #[cfg(test)]
     pub(crate) fn from_bindings(bindings: Vec<FdBinding>) -> Self {
         BindingLayer { bindings }
+    }
+
+    /// Return the standard layer of an execution.
+    pub(crate) fn standard(standard: [FdReferent; 3]) -> Self {
+        let mut layer = BindingLayer::new();
+        for (fd, referent) in standard.into_iter().enumerate() {
+            layer.push(FdBinding::new(
+                fd as RawFd,
+                Some(referent),
+                BindingOrigin::Standard,
+            ));
+        }
+        layer
     }
 
     /// Append `binding` to this layer.
@@ -209,6 +240,31 @@ impl DescriptorScope {
     /// Return an empty scope.
     pub fn new() -> Self {
         DescriptorScope::default()
+    }
+
+    /// Return the scope of a root execution: the shell process's standard descriptors and no
+    /// explicit bindings.
+    pub fn root() -> Self {
+        DescriptorScope::new().push(BindingLayer::standard([
+            FdReferent::shell(STDIN_FILENO),
+            FdReferent::shell(STDOUT_FILENO),
+            FdReferent::shell(STDERR_FILENO),
+        ]))
+    }
+
+    /// Return a scope of a fresh execution over this scope: its own standard descriptors, with the
+    /// explicit bindings of this scope visible through shadowing.
+    pub(crate) fn with_standard(&self, standard: [FdReferent; 3]) -> Self {
+        self.push(BindingLayer::standard(standard))
+    }
+
+    /// Return a fresh execution over this scope with the shell process's standard descriptors.
+    pub(crate) fn with_shell_standard(&self) -> Self {
+        self.with_standard([
+            FdReferent::shell(STDIN_FILENO),
+            FdReferent::shell(STDOUT_FILENO),
+            FdReferent::shell(STDERR_FILENO),
+        ])
     }
 
     /// Return a scope with `layer` on top.
@@ -300,30 +356,50 @@ impl DescriptorScope {
             .collect()
     }
 
-    /// Return this scope without capture pipe bindings.
+    /// Return this scope with every capture pipe shadowed by the shell descriptor of its number.
     ///
-    /// A background job does not hold the capture pipe of the evaluation that started it. Removing
-    /// the capture pipe bindings leaves whatever is beneath them visible, which is what the current
-    /// shell's fresh chain does.
-    pub(crate) fn without_capture_pipes(&self) -> Self {
-        let mut result = DescriptorScope::new();
-        for layer in self.layers_top_down().into_iter().rev() {
-            let bindings: Vec<FdBinding> = layer
-                .bindings()
-                .iter()
-                .filter(|binding| {
-                    !binding
-                        .referent
-                        .as_ref()
-                        .is_some_and(FdReferent::is_capture_pipe)
-                })
-                .cloned()
-                .collect();
-            if !bindings.is_empty() {
-                result = result.push(BindingLayer::from_bindings(bindings));
+    /// A background job does not hold the capture pipe of the evaluation that started it. The strip
+    /// layer shadows each capture pipe without revealing a binding beneath it; a background
+    /// execution gets the shell's own descriptor for that slot.
+    pub(crate) fn strip_capture_pipes(&self) -> Self {
+        let mut layer = BindingLayer::new();
+        for (fd, binding) in self.effective_bindings() {
+            if binding
+                .referent
+                .as_ref()
+                .is_some_and(FdReferent::is_capture_pipe)
+            {
+                layer.push(FdBinding::new(
+                    fd,
+                    Some(FdReferent::shell(fd)),
+                    BindingOrigin::Strip,
+                ));
             }
         }
-        result
+        if layer.is_empty() {
+            self.clone()
+        } else {
+            self.push(layer)
+        }
+    }
+
+    /// Return the layer that lends this scope's destinations to a resumed task.
+    ///
+    /// The resuming command supplies its standard output and standard error and every explicitly
+    /// bound descriptor it carries. Standard input and descriptors it does not bind stay with the
+    /// task.
+    pub(crate) fn lending_layer(&self) -> BindingLayer {
+        let mut layer = BindingLayer::new();
+        for fd in [STDOUT_FILENO, STDERR_FILENO] {
+            layer.push(FdBinding::new(fd, self.referent(fd), BindingOrigin::Lend));
+        }
+        for (fd, binding) in self.effective_bindings() {
+            if (0..=2).contains(&fd) {
+                continue;
+            }
+            layer.push(FdBinding::new(fd, binding.referent, BindingOrigin::Lend));
+        }
+        layer
     }
 
     /// Resolve `specs` against this scope, returning the layer they form.
@@ -463,9 +539,19 @@ impl DescriptorScope {
         let actions: Vec<AssignmentAction> = self
             .effective_bindings()
             .into_iter()
-            .map(|(target, binding)| AssignmentAction {
-                target,
-                source: binding.referent.as_ref().map(FdReferent::raw_fd),
+            .filter_map(|(target, binding)| {
+                if binding.origin.is_automatic()
+                    && matches!(
+                        &binding.referent,
+                        Some(FdReferent::Shell(source)) if *source == target
+                    )
+                {
+                    return None;
+                }
+                Some(AssignmentAction {
+                    target,
+                    source: binding.referent.as_ref().map(FdReferent::raw_fd),
+                })
             })
             .collect();
         let mut planner = AssignmentPlanner {

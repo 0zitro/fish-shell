@@ -5,7 +5,6 @@
 //! may not be safely called by signal handlers.
 
 use crate::{
-    descriptor::DescriptorScope,
     flog::flog,
     io::IoStreams,
     job_group::MaybeJobId,
@@ -687,10 +686,12 @@ fn fire_dispatch_natively(parser: &mut Parser, dispatch: &EventDispatch) {
     if let Some(function_store) = &handler.function_store {
         let saved_functions =
             std::mem::replace(parser.functions_mut(), function_store.copy_for_task());
-        parser.eval(&buffer, &DescriptorScope::new());
+        let descriptors = parser.current_task_effective_scope().with_shell_standard();
+        parser.eval(&buffer, &descriptors);
         *parser.functions_mut() = saved_functions;
     } else {
-        parser.eval(&buffer, &DescriptorScope::new());
+        let descriptors = parser.current_task_effective_scope().with_shell_standard();
+        parser.eval(&buffer, &descriptors);
     }
     parser.pop_block(b);
 

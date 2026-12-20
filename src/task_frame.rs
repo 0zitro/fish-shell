@@ -265,7 +265,7 @@ pub(crate) struct JobFrame {
     pub(crate) node: NodeRef<ast::JobPipeline>,
 
     /// The descriptors of the enclosing block.
-    pub(crate) block_io: DescriptorScope,
+    pub(crate) overlay: DescriptorScope,
 
     /// The parsed source the job was built from.
     pub(crate) parsed_source: ParsedSourceRef,
@@ -324,7 +324,7 @@ impl Clone for JobFrame {
         JobFrame {
             job: Rc::clone(&self.job),
             node: self.node.clone(),
-            block_io: self.block_io.clone(),
+            overlay: self.overlay.clone(),
             parsed_source: self.parsed_source.clone(),
             profile_item: self.profile_item.clone(),
             suspended_at: self.suspended_at,
@@ -379,8 +379,8 @@ pub(crate) struct StageFrame {
     /// stage's retained output chain.
     pub(crate) delivery_write: Option<TaskWriteOperation>,
 
-    /// The block descriptors before the stage's own chain applied.
-    pub(crate) block_io_before: Option<DescriptorScope>,
+    /// The evaluation overlay before the stage's own overlay applied.
+    pub(crate) overlay_before: Option<DescriptorScope>,
 
     /// The node that was current before the stage started.
     pub(crate) node_before: Option<Option<NodeRef<ast::JobPipeline>>>,
@@ -521,6 +521,8 @@ pub(crate) enum EvalKind {
         functions_before: Option<FunctionStore>,
         /// The file semantics the evaluation replaced, for an embedded function file.
         file: Option<FileEvaluation>,
+        /// The redirection overlay the evaluation replaced, once it starts.
+        descriptors_before: Option<DescriptorScope>,
     },
 }
 
@@ -547,6 +549,9 @@ pub(crate) struct EventEvaluation {
 
     /// The statuses the handler restores when it completes, once it starts.
     pub(crate) statuses_before: Option<Statuses>,
+
+    /// The redirection overlay the handler replaced, once it starts.
+    pub(crate) descriptors_before: Option<DescriptorScope>,
 }
 
 /// The file semantics an evaluation replaces.
@@ -650,7 +655,7 @@ pub(crate) struct PopulateFrame {
     pub(crate) background: bool,
 
     /// The block io chain the job launches with.
-    pub(crate) block_io: DescriptorScope,
+    pub(crate) overlay: DescriptorScope,
 }
 
 /// One population level: a statement and the assignments in force for it.

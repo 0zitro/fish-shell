@@ -158,7 +158,7 @@ fn source_config_in_directory(parser: &mut Parser, dir: &wstr) -> bool {
     let cmd: WString = L!("builtin source ").to_owned() + escaped_pathname.as_utfstr();
 
     parser.libdata_mut().within_fish_init = true;
-    _ = parser.eval(&cmd, &DescriptorScope::new());
+    _ = parser.eval(&cmd, &DescriptorScope::root());
     parser.libdata_mut().within_fish_init = false;
     true
 }
@@ -170,7 +170,7 @@ fn read_init(parser: &mut Parser, paths: &ConfigPaths) {
     let src = bytes2wcstring(&emfile.data);
     parser.libdata_mut().within_fish_init = true;
     let fname: Arc<WString> = Arc::new(L!("embedded:config.fish").into());
-    let ret = parser.eval_file_wstr(src, fname, &DescriptorScope::new(), None);
+    let ret = parser.eval_file_wstr(src, fname, &DescriptorScope::root(), None);
     parser.libdata_mut().within_fish_init = false;
     if let Err(msg) = ret {
         eprintf!("%s", msg);
@@ -199,7 +199,7 @@ fn run_command_list(parser: &mut Parser, cmds: &[OsString]) -> Result<(), libc::
         if !errored {
             // Construct a parsed source ref.
             let ps = Arc::new(ParsedSource::new(cmd_wcs, ast));
-            _ = parser.eval_parsed_source(&ps, &DescriptorScope::new(), None, BlockType::Top);
+            _ = parser.eval_parsed_source(&ps, &DescriptorScope::root(), None, BlockType::Top);
             retval = Ok(());
         } else {
             let backtrace = parser.get_backtrace(&cmd_wcs, &errors);
@@ -547,7 +547,7 @@ fn throwing_main() -> i32 {
             // above line should always exit
             return libc::EXIT_FAILURE;
         }
-        res = reader_read(parser, libc::STDIN_FILENO, &DescriptorScope::new());
+        res = reader_read(parser, libc::STDIN_FILENO, &DescriptorScope::root());
     } else {
         let filename = &args[my_optind];
         let n = wcs2bytes(filename);
@@ -574,7 +574,7 @@ fn throwing_main() -> i32 {
                     let _filename_push = parser
                         .current_filename
                         .scoped_replace(Some(Arc::new(filename.to_owned())));
-                    res = reader_read(parser, f.as_raw_fd(), &DescriptorScope::new());
+                    res = reader_read(parser, f.as_raw_fd(), &DescriptorScope::root());
                     if res.is_err() {
                         flog!(
                             warning,

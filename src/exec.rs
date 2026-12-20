@@ -292,15 +292,10 @@ fn can_use_posix_spawn_for_job(job: &Job, dup2s: &Dup2List) -> bool {
     !wants_terminal
 }
 
-pub(crate) fn internal_exec(
-    vars: &EnvStack,
-    is_repainting: bool,
-    j: &Job,
-    block_io: DescriptorScope,
-) {
+pub(crate) fn internal_exec(vars: &EnvStack, is_repainting: bool, j: &Job, scope: DescriptorScope) {
     // Do a regular launch -  but without forking first...
     let Some(all_ios) =
-        block_io.with_redirections(j.processes()[0].redirection_specs(), &vars.get_pwd_slash())
+        scope.with_redirections(j.processes()[0].redirection_specs(), &vars.get_pwd_slash())
     else {
         return;
     };
@@ -637,14 +632,14 @@ type ProcPerformer =
 
 /// Schedule a task stage: build its frames and make its task runnable.
 ///
-/// `base_io` is the context the stage was launched in, which the task's recorded descriptors come
-/// from; `evaluation_io` is the stage's own redirections, which the body evaluates under.
+/// `inherited` is the scope the stage was launched with, including the job's bindings;
+/// `overlay` is the stage's own redirections, which the body evaluates under.
 fn exec_task_process(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    base_io: DescriptorScope,
-    evaluation_io: DescriptorScope,
+    inherited: DescriptorScope,
+    overlay: DescriptorScope,
     result_destination: PipelineResultDestination,
 ) -> LaunchResult {
     let (frames, source) = match &p.typ {
@@ -681,8 +676,8 @@ fn exec_task_process(
     let task_id = parser.create_stage_task(
         frames,
         StageTask {
-            base_io,
-            evaluation_io,
+            inherited,
+            overlay,
             job: j.internal_job_id,
             job_group: j.group.clone(),
             pipeline_result_destination: result_destination,
@@ -696,17 +691,20 @@ fn exec_task_process(
     Ok(())
 }
 
-/// Start a background job whose single stage is the builtin `argv` over `io_chain` and return it.
+/// Start a background job whose single stage is the builtin `argv` and return it.
 ///
 /// The source of a command form is one evaluation with its own task, but it is not a pipeline read
 /// from a job node. Its job is one builtin process; the builtin-stage path creates the task, and a
-/// builtin that queues an eval source (`eval`) evaluates that source in the same task.
+/// builtin that queues an eval source (`eval`) evaluates that source in the same task. The recorded
+/// descriptor channels and standard input feed are inherited; the recorded standard output and
+/// standard error captures are the source segment's overlay.
 pub(crate) fn start_builtin_task_job(
     parser: &mut Parser,
     parsed_source: ParsedSourceRef,
     command: WString,
     argv: Vec<WString>,
-    descriptors: DescriptorScope,
+    inherited: DescriptorScope,
+    overlay: DescriptorScope,
 ) -> Rc<Job> {
     let mut properties = JobProperties {
         initial_background: true,
@@ -732,13 +730,14 @@ pub(crate) fn start_builtin_task_job(
     let job = Rc::new(job);
     parser.job_add(Rc::clone(&job));
     job.mark_constructed();
-    let pipeline_result_destination = PipelineResultDestination::Enclosing(descriptors.clone());
+    let result_scope = inherited.over(&overlay);
+    let pipeline_result_destination = PipelineResultDestination::Enclosing(result_scope);
     let _ = exec_task_process(
         parser,
         &job,
         &job.processes()[0],
-        descriptors,
-        DescriptorScope::new(),
+        inherited,
+        overlay,
         pipeline_result_destination,
     );
     job
@@ -788,8 +787,8 @@ fn get_performer_for_builtin(
                 // Ignore fd redirections from an fd other than the
                 // standard ones. e.g. in source <&3 don't actually read from fd 3,
                 // which is internal to fish. We still respect this redirection in
-                // that we pass it on as a block IO to the code that source runs,
-                // and therefore this is not an error.
+                // that the code source runs sees it in its descriptor context, and
+                // therefore this is not an error.
                 let ignore_redirect =
                     matches!(binding.origin, BindingOrigin::Alias(source) if source >= 3);
                 if !ignore_redirect {
@@ -809,8 +808,8 @@ fn get_performer_for_builtin(
             streams.job_group = job_group;
             streams.stdin_file = local_builtin_stdin;
             streams.stdin_is_directly_redirected = stdin_is_directly_redirected;
-            streams.out_is_redirected = descriptors.binding(STDOUT_FILENO).is_some();
-            streams.err_is_redirected = descriptors.binding(STDERR_FILENO).is_some();
+            streams.out_is_redirected = descriptor_is_redirected(&descriptors, STDOUT_FILENO);
+            streams.err_is_redirected = descriptor_is_redirected(&descriptors, STDERR_FILENO);
 
             // Disallow nul bytes in the arguments, as they are not allowed in builtins.
             let mut shim_argv: Vec<&wstr> =
@@ -819,6 +818,17 @@ fn get_performer_for_builtin(
             builtin_run(parser, &mut shim_argv, &mut streams)
         },
     )
+}
+
+/// Return whether a descriptor execution redirects `fd`.
+fn descriptor_is_redirected(descriptors: &DescriptorScope, fd: RawFd) -> bool {
+    match descriptors.binding(fd) {
+        None => false,
+        Some(binding) => !matches!(
+            &binding.referent,
+            Some(FdReferent::Shell(source)) if *source == fd && binding.origin.is_automatic()
+        ),
+    }
 }
 
 /// The destination of one captured builtin stream.
@@ -993,21 +1003,6 @@ pub(crate) fn current_stage_output_policy(
         return StageOutputPolicy::deferred();
     };
     stage_output_policy(&job, process, descriptors)
-}
-
-/// Return the descriptors the resuming command writes through, for a resumed task.
-///
-/// The last binding of each descriptor number is kept, so the continued task resolves a descriptor
-/// exactly as the resuming command does. Descriptor 0 is left out: a resume does not replace a
-/// task's descriptor input.
-pub(crate) fn resume_descriptors(descriptors: &DescriptorScope) -> DescriptorScope {
-    let bindings: Vec<FdBinding> = descriptors
-        .effective_bindings()
-        .into_iter()
-        .filter(|(fd, _)| *fd != STDIN_FILENO)
-        .map(|(_, binding)| binding)
-        .collect();
-    DescriptorScope::new().push(BindingLayer::from_bindings(bindings))
 }
 
 /// The output of a builtin stage of a task, with the write segments it produces.
@@ -1254,94 +1249,23 @@ pub(crate) struct PartialPipes {
 #[derive(Clone)]
 pub(crate) struct PendingStage {
     pub process_index: usize,
-    /// The descriptors the stage's command writes through.
-    pub chain: DescriptorScope,
-    /// The descriptors the stage's body evaluates under: the enclosing evaluation's redirections
-    /// over the stage's own.
-    pub(crate) evaluation_io: DescriptorScope,
+    /// The redirection overlay the stage's body evaluates under.
+    pub(crate) overlay: DescriptorScope,
     /// The pipe whose reader is the stage after this one, when the job has one.
     pub(crate) output_pipe: Option<Arc<OwnedFd>>,
     pub variable_assignments: Vec<crate::proc::ConcreteAssignment>,
 }
 
-/// Return the descriptors a background job inherits from `block_io`.
-///
-/// A background job does not write into the capture pipe of the evaluation that started it, so the
-/// capture pipe is not inherited.
-pub(crate) fn background_job_io(block_io: &DescriptorScope) -> DescriptorScope {
-    block_io.without_capture_pipes()
-}
-
-/// Build the descriptors of one stage.
-fn process_io_chain(
-    parser: &mut Parser,
-    p: &Process,
-    mut chain: DescriptorScope,
-    pipes: PartialPipes,
-    deferred_pipes: &PartialPipes,
-) -> Option<(DescriptorScope, DescriptorScope)> {
-    let mut job = DescriptorScope::new();
-    let push_binding =
-        |chain: &mut DescriptorScope, job: &mut DescriptorScope, binding: FdBinding| {
-            let layer = Arc::new(BindingLayer::from_binding(binding));
-            *chain = chain.push_shared(Arc::clone(&layer));
-            *job = job.push_shared(layer);
-        };
-    if let Some(fd) = pipes.write {
-        push_binding(
-            &mut chain,
-            &mut job,
-            FdBinding::new(
-                p.pipe_write_fd,
-                Some(FdReferent::descriptor(fd)),
-                BindingOrigin::JobPipe,
-            ),
-        );
-    }
-    let (layer, ok) =
-        chain.redirection_layer(p.redirection_specs(), &parser.vars().get_pwd_slash());
-    if !ok {
-        return None;
-    }
-    if !layer.is_empty() {
-        let layer = Arc::new(layer);
-        chain = chain.push_shared(Arc::clone(&layer));
-        job = job.push_shared(layer);
-    }
-    if let Some(fd) = pipes.read {
-        push_binding(
-            &mut chain,
-            &mut job,
-            FdBinding::new(
-                STDIN_FILENO,
-                Some(FdReferent::descriptor(fd)),
-                BindingOrigin::JobPipe,
-            ),
-        );
-    }
-    for afd in [&deferred_pipes.read, &deferred_pipes.write]
-        .into_iter()
-        .flatten()
-    {
-        push_binding(
-            &mut chain,
-            &mut job,
-            FdBinding::closed(afd.as_raw_fd(), BindingOrigin::Redirection),
-        );
-    }
-    Some((chain, job))
-}
-
 /// Launch one stage, recording a shell-evaluated stage instead of running it.
 ///
-/// `block_io` is the context the stage is launched in. The task's recorded descriptors are
-/// composed beneath it, and the stage's own redirections are the evaluation context the stage's
-/// body runs under; a task the stage starts inherits the former and evaluates under the latter.
+/// `launching_overlay` is the redirection overlay the launching task's evaluation has applied. The
+/// job's output pipe is inherited before the stage's command redirections; its input pipe and
+/// deferred closes are applied over those redirections, in the job's descriptor order.
 pub(crate) fn launch_stage(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    block_io: DescriptorScope,
+    launching_overlay: DescriptorScope,
     pipes: PartialPipes,
     deferred_pipes: &PartialPipes,
 ) -> Result<Option<PendingStage>, ()> {
@@ -1351,33 +1275,79 @@ pub(crate) fn launch_stage(
     } else {
         pipes.write.clone()
     };
-    // The descriptors the stage inherits are the task's recorded descriptors beneath the resuming
-    // command's destinations and the context it is launched in; the stage's own redirections are
-    // appended over all of them.
-    let table_scope = parser.descriptor_table().to_descriptor_scope();
-    let resumed_scope = parser
-        .current_task_resumed_destinations()
-        .cloned()
-        .unwrap_or_default();
-    // The stage's result belongs to the enclosing evaluation, before the destinations the resumption
-    // supplies: a suspended command's result goes where its own evaluation put it.
-    let enclosing = table_scope.over(&block_io);
-    let inherited = table_scope.over(&resumed_scope).over(&block_io);
+    // The stage inherits the launching task's effective scope. A background stage shadows every
+    // capture pipe with the shell's descriptor, so it does not hold a capture pipe of the
+    // evaluation that started it.
+    let task_inherited = parser.current_task_inherited_scope().clone();
+    let mut launching = task_inherited.over(&launching_overlay);
+    if j.is_initially_background() {
+        launching = launching.strip_capture_pipes();
+    }
+    // The stage's result belongs to the enclosing evaluation, before the job's bindings: a
+    // suspended command's result goes where its own evaluation put it.
+    let enclosing = launching.clone();
+    let mut output_job_layer = BindingLayer::new();
+    if let Some(fd) = pipes.write {
+        output_job_layer.push(FdBinding::new(
+            p.pipe_write_fd,
+            Some(FdReferent::descriptor(fd)),
+            BindingOrigin::JobPipe,
+        ));
+    }
+    let output_job_scope = if output_job_layer.is_empty() {
+        DescriptorScope::new()
+    } else {
+        DescriptorScope::new().push(output_job_layer)
+    };
+    let stage_inherited = launching.over(&output_job_scope);
+    let (redirection_layer, ok) =
+        stage_inherited.redirection_layer(p.redirection_specs(), &parser.vars().get_pwd_slash());
+    if !ok {
+        return Err(());
+    }
+    let stage_redirections = if redirection_layer.is_empty() {
+        DescriptorScope::new()
+    } else {
+        DescriptorScope::new().push(redirection_layer)
+    };
+    let mut input_job_layer = BindingLayer::new();
+    if let Some(fd) = pipes.read {
+        input_job_layer.push(FdBinding::new(
+            STDIN_FILENO,
+            Some(FdReferent::descriptor(fd)),
+            BindingOrigin::JobPipe,
+        ));
+    }
+    for afd in [&deferred_pipes.read, &deferred_pipes.write]
+        .into_iter()
+        .flatten()
+    {
+        input_job_layer.push(FdBinding::closed(
+            afd.as_raw_fd(),
+            BindingOrigin::Redirection,
+        ));
+    }
+    let input_job_scope = if input_job_layer.is_empty() {
+        DescriptorScope::new()
+    } else {
+        DescriptorScope::new().push(input_job_layer)
+    };
+    let stage_overlay = stage_redirections.over(&input_job_scope);
+    let stage_scope = stage_inherited.over(&stage_overlay);
+    let in_place_overlay = launching_overlay
+        .over(&output_job_scope)
+        .over(&stage_overlay);
     let pipeline_result_destination = match &output_pipe {
         Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
         None => PipelineResultDestination::Enclosing(enclosing),
     };
-    let (chain, stage_redirections) =
-        process_io_chain(parser, p, inherited, pipes, deferred_pipes).ok_or(())?;
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {
         eprintln!(
-            "DBG launch_stage '{}' chain={chain:?} task={}",
+            "DBG launch_stage '{}' scope={stage_scope:?} task={}",
             p.argv0().unwrap_or_default(),
             p.is_task_stage()
         );
     }
-    let evaluation_io = resumed_scope.over(&block_io).over(&stage_redirections);
-
     if !p.evaluates_block_statement() {
         parser.libdata_mut().exec_count += 1;
     }
@@ -1396,8 +1366,8 @@ pub(crate) fn launch_stage(
             parser,
             j,
             p,
-            block_io,
-            stage_redirections,
+            stage_inherited,
+            stage_overlay,
             pipeline_result_destination,
         )?;
         return Ok(None);
@@ -1406,7 +1376,7 @@ pub(crate) fn launch_stage(
     match &p.typ {
         ProcessType::External => {
             let block_id = push_assignment_block(parser, &assignments);
-            let result = exec_external_command(parser, j, p, &chain);
+            let result = exec_external_command(parser, j, p, &stage_scope);
             pop_assignment_block(parser, block_id);
             result?;
             parser.mut_wait_handles().remove_by_pid(p.pid().unwrap());
@@ -1415,8 +1385,7 @@ pub(crate) fn launch_stage(
         ProcessType::Exec => panic!("an exec process appeared in a pipeline"),
         ProcessType::Builtin => Ok(Some(PendingStage {
             process_index,
-            chain,
-            evaluation_io,
+            overlay: in_place_overlay,
             output_pipe,
             variable_assignments: assignments,
         })),
@@ -1426,16 +1395,14 @@ pub(crate) fn launch_stage(
                 .expect("a function stage records its properties");
             Ok(Some(PendingStage {
                 process_index,
-                chain,
-                evaluation_io,
+                overlay: in_place_overlay,
                 output_pipe,
                 variable_assignments: assignments,
             }))
         }
         ProcessType::BlockNode(_) => Ok(Some(PendingStage {
             process_index,
-            chain,
-            evaluation_io,
+            overlay: in_place_overlay,
             output_pipe,
             variable_assignments: assignments,
         })),
@@ -1646,14 +1613,14 @@ fn exec_subshell_internal(
         return Err(STATUS_CMD_ERROR);
     };
 
-    // The substitution replaces its standard output with the capture pipe and inherits the rest of
-    // the enclosing evaluation's descriptors.
-    let (context, _) = parser.current_task_evaluation_context();
-    let descriptors = context.push_binding(FdBinding::new(
-        STDOUT_FILENO,
-        Some(FdReferent::capture_pipe(capture_pipe.clone())),
-        BindingOrigin::Redirection,
-    ));
+    // The substitution binds its own standard descriptors: standard input and standard error are
+    // the shell's, and standard output is the capture pipe. Explicit bindings of the enclosing
+    // execution remain visible through the stack.
+    let descriptors = parser.current_task_effective_scope().with_standard([
+        FdReferent::shell(STDIN_FILENO),
+        FdReferent::capture_pipe(capture_pipe.clone()),
+        FdReferent::shell(STDERR_FILENO),
+    ]);
     let eval_res = parser.eval_with(cmd, &descriptors, job_group, BlockType::Subst);
     let evaluation = match finish_subshell_capture(
         capture_pipe,

@@ -1265,7 +1265,7 @@ impl Job {
     }
 
     /// Run ourselves. Returning once we complete or stop.
-    pub fn continue_job(&self, parser: &mut Parser, block_io: Option<&DescriptorScope>) {
+    pub fn continue_job(&self, parser: &mut Parser, descriptors: Option<&DescriptorScope>) {
         flogf!(
             proc_job_run,
             "Run job %d (%s), %s, %s",
@@ -1290,7 +1290,7 @@ impl Job {
             if fish_is_unwinding_for_exit() || self.is_stopped() || self.is_completed() {
                 break;
             }
-            process_mark_finished_children(parser, /*block_ok=*/ true, block_io);
+            process_mark_finished_children(parser, /*block_ok=*/ true, descriptors);
         }
         if self.is_completed() {
             // Set $status only if we are in the foreground and the last process in the job has
@@ -1441,14 +1441,14 @@ static JOB_CONTROL_MODE: AtomicU8 = AtomicU8::new(JobControl::Interactive as u8)
 pub fn job_reap(
     parser: &mut Parser,
     interactive: bool,
-    block_io: Option<&DescriptorScope>,
+    descriptors: Option<&DescriptorScope>,
 ) -> bool {
     // Early out for the common case that there are no jobs.
     if parser.jobs().is_empty() {
         return false;
     }
 
-    process_mark_finished_children(parser, /*block_ok=*/ false, block_io);
+    process_mark_finished_children(parser, /*block_ok=*/ false, descriptors);
     process_clean_after_marking(parser, interactive)
 }
 
@@ -1572,14 +1572,14 @@ fn handle_child_status(job: &Job, proc: &Process, status: ProcStatus) {
 
 /// Wait for any process finishing, or receipt of a signal.
 pub fn proc_wait_any(parser: &mut Parser) {
-    process_mark_finished_children(parser, /*block_ok=*/ true, /*block_io=*/ None);
+    process_mark_finished_children(parser, /*block_ok=*/ true, /*descriptors=*/ None);
     let is_interactive = parser.scope().is_interactive;
     process_clean_after_marking(parser, is_interactive);
 }
 
 /// Reap finished children and collect completed jobs, without waiting for an event.
 pub(crate) fn proc_clean_jobs(parser: &mut Parser) {
-    process_mark_finished_children(parser, /*block_ok=*/ false, /*block_io=*/ None);
+    process_mark_finished_children(parser, /*block_ok=*/ false, /*descriptors=*/ None);
     let is_interactive = parser.scope().is_interactive;
     process_clean_after_marking(parser, is_interactive);
 }
@@ -1908,7 +1908,7 @@ pub(crate) fn drain_forwarded_statuses(parser: &mut Parser) -> bool {
 pub(crate) fn process_mark_finished_children(
     parser: &mut Parser,
     block_ok: bool,
-    block_io: Option<&DescriptorScope>,
+    descriptors: Option<&DescriptorScope>,
 ) {
     // A detached process's carried children are another process's; their statuses arrive on the
     // channel before the wait decision, so a status already reported is acted on.
@@ -2015,7 +2015,7 @@ pub(crate) fn process_mark_finished_children(
                     proc.status().status_value()
                 );
 
-                block_io.map(capture_pipe_read_finished_process_output);
+                descriptors.map(capture_pipe_read_finished_process_output);
             } else {
                 assert!(status.stopped() || status.continued());
                 flogf!(
@@ -2034,8 +2034,8 @@ pub(crate) fn process_mark_finished_children(
     }
 }
 
-fn capture_pipe_read_finished_process_output(block_io: &DescriptorScope) {
-    if let Some(FdReferent::Resource(FdResource::CapturePipe(capture_pipe))) = block_io
+fn capture_pipe_read_finished_process_output(descriptors: &DescriptorScope) {
+    if let Some(FdReferent::Resource(FdResource::CapturePipe(capture_pipe))) = descriptors
         .binding(STDOUT_FILENO)
         .and_then(|binding| binding.referent.as_ref())
     {
@@ -2044,9 +2044,9 @@ fn capture_pipe_read_finished_process_output(block_io: &DescriptorScope) {
 }
 
 /// Collect the output completed external processes wrote into a capture pipe.
-pub(crate) fn collect_finished_process_output(block_io: &DescriptorScope) {
-    capture_pipe_read_finished_process_output(block_io);
-    if let Some(FdReferent::Resource(FdResource::CapturePipe(stderr_capture_pipe))) = block_io
+pub(crate) fn collect_finished_process_output(descriptors: &DescriptorScope) {
+    capture_pipe_read_finished_process_output(descriptors);
+    if let Some(FdReferent::Resource(FdResource::CapturePipe(stderr_capture_pipe))) = descriptors
         .binding(STDERR_FILENO)
         .and_then(|binding| binding.referent.as_ref())
     {
@@ -2160,7 +2160,8 @@ fn call_job_summary(parser: &mut Parser, cmd: &wstr) {
     let event = Event::generic(L!("fish_job_summary").to_owned());
     let b = parser.push_block(Block::event_block(event));
     let saved_status = parser.last_statuses();
-    parser.eval(cmd, &DescriptorScope::new());
+    let descriptors = parser.current_task_effective_scope().with_shell_standard();
+    parser.eval(cmd, &descriptors);
     parser.set_last_statuses(saved_status);
     parser.pop_block(b);
 }
