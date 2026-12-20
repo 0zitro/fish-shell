@@ -327,6 +327,8 @@ fn read_descriptor(fd: RawFd, buffer: &mut [u8]) -> Result<usize, nix::Error> {
 mod tests {
     use super::*;
     use crate::fds::make_fd_nonblocking;
+    use crate::io::CapturePipe;
+    use crate::tests::prelude::*;
     use nix::unistd::pipe;
     use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 
@@ -663,6 +665,73 @@ mod tests {
             discard.step(),
             TransferStep::Complete,
             "a completed transfer reports completion again"
+        );
+    }
+
+    #[test]
+    fn test_memory_transfer_fills_a_buffer() {
+        test_init();
+        let capture = CapturePipe::create(1024).expect("a capture pipe");
+        let buffer = capture.buffer().clone();
+        let data = bytes(512);
+        let mut transfer = ByteTransfer::memory(
+            Arc::new(data.clone()),
+            OutputSink::Buffer(buffer.clone()),
+        );
+        assert_eq!(transfer.step(), TransferStep::Complete);
+        assert!(!transfer.has_pending_bytes());
+        let delivered: Vec<u8> = buffer
+            .take_elements()
+            .into_iter()
+            .flat_map(|element| element.contents)
+            .collect();
+        assert_delivered(
+            &delivered,
+            &data,
+            "a memory source fills the capture buffer with every byte",
+        );
+    }
+
+    #[test]
+    fn test_descriptor_transfer_fills_a_buffer() {
+        test_init();
+        let capture = CapturePipe::create(1024).expect("a capture pipe");
+        let buffer = capture.buffer().clone();
+        let data = bytes(512);
+        let (read, write) = pipe_with(None);
+        let written = nix::unistd::write(&write, &data).expect("the source pipe takes the run");
+        assert_eq!(written, data.len());
+        drop(write);
+        let mut transfer =
+            ByteTransfer::descriptor(read.as_raw_fd(), OutputSink::Buffer(buffer.clone()));
+        assert_eq!(transfer.step(), TransferStep::Complete);
+        assert!(!transfer.has_pending_bytes());
+        let delivered: Vec<u8> = buffer
+            .take_elements()
+            .into_iter()
+            .flat_map(|element| element.contents)
+            .collect();
+        assert_delivered(
+            &delivered,
+            &data,
+            "a descriptor source fills the capture buffer with every byte",
+        );
+    }
+
+    #[test]
+    fn test_memory_transfer_reports_a_refused_buffer() {
+        test_init();
+        let capture = CapturePipe::create(1).expect("a capture pipe");
+        let buffer = capture.buffer().clone();
+        let mut transfer =
+            ByteTransfer::memory(Arc::new(bytes(4)), OutputSink::Buffer(buffer));
+        assert_eq!(
+            transfer.step(),
+            TransferStep::Failed(TransferFailure::Refused)
+        );
+        assert!(
+            transfer.has_pending_bytes(),
+            "a refused buffer leaves the run pending"
         );
     }
 }

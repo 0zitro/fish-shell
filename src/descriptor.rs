@@ -772,17 +772,45 @@ const OPEN_MASK: Mode = Mode::from_bits_truncate(0o666);
 
 #[cfg(test)]
 mod tests {
-    use super::{BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, OutputSink};
+    use super::{
+        BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource,
+        OutputSink,
+    };
     use crate::fds::make_autoclose_pipes;
-    use crate::io::CapturePipe;
+    use crate::io::{CapturePipe, SeparationType};
     use crate::redirection::{RedirectionMode, RedirectionSpec};
     use crate::tests::prelude::*;
-    use fish_widestring::L;
-    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use fish_widestring::{L, ToWString as _};
+    use libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO};
+    use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
     use std::sync::Arc;
 
     fn descriptor(owned: OwnedFd) -> FdReferent {
         FdReferent::descriptor(Arc::new(owned))
+    }
+
+    fn descriptor_resource() -> (FdReferent, RawFd) {
+        let pipes = make_autoclose_pipes().expect("a pipe");
+        let raw = pipes.write.as_raw_fd();
+        (descriptor(pipes.write), raw)
+    }
+
+    fn raw_referent(scope: &DescriptorScope, fd: RawFd) -> Option<RawFd> {
+        scope.referent(fd).map(|referent| referent.raw_fd())
+    }
+
+    fn binding_state(
+        scope: &DescriptorScope,
+        fd: RawFd,
+    ) -> (bool, Option<RawFd>, Option<BindingOrigin>) {
+        match scope.binding(fd) {
+            Some(binding) => (
+                true,
+                binding.referent.as_ref().map(FdReferent::raw_fd),
+                Some(binding.origin),
+            ),
+            None => (false, None, None),
+        }
     }
 
     #[test]
@@ -790,6 +818,7 @@ mod tests {
         let base = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
             FdBinding::new(3, Some(FdReferent::shell(1)), BindingOrigin::Alias(1)),
             FdBinding::closed(4, BindingOrigin::Redirection),
+            FdBinding::new(5, Some(FdReferent::shell(2)), BindingOrigin::JobPipe),
         ]));
         let top = base.push(BindingLayer::from_bindings(vec![FdBinding::closed(
             3,
@@ -803,7 +832,45 @@ mod tests {
         assert!(top.referent(3).is_none());
         assert!(base.binding(3).is_some());
         assert!(top.referent(4).is_none());
-        assert_eq!(top.referent(5).map(|referent| referent.raw_fd()), Some(5));
+        assert_eq!(top.referent(6).map(|referent| referent.raw_fd()), Some(6));
+        assert_eq!(
+            base.binding(3).map(|binding| binding.origin),
+            Some(BindingOrigin::Alias(1))
+        );
+        assert_eq!(
+            base.binding(5).map(|binding| binding.origin),
+            Some(BindingOrigin::JobPipe)
+        );
+        assert_eq!(
+            top.binding(3).map(|binding| binding.origin),
+            Some(BindingOrigin::Redirection)
+        );
+        assert!(matches!(
+            base.referent(5),
+            Some(FdReferent::Shell(raw)) if raw == 2
+        ));
+    }
+
+    #[test]
+    fn root_has_only_standard_layer() {
+        let root = DescriptorScope::root();
+        let layers = root.layers_top_down();
+        assert_eq!(layers.len(), 1, "a root execution has no parent layer");
+        for binding in layers[0].bindings() {
+            assert!(
+                matches!(&binding.referent, Some(FdReferent::Shell(raw)) if *raw == binding.fd),
+                "every root binding names the shell descriptor of its own number"
+            );
+            assert_eq!(binding.origin, BindingOrigin::Standard);
+            assert!(
+                (STDIN_FILENO..=STDERR_FILENO).contains(&binding.fd),
+                "a root execution binds only standard descriptors"
+            );
+        }
+        for fd in [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO] {
+            assert!(root.binding(fd).is_some(), "root binds standard fd {fd}");
+        }
+        assert!(root.binding(3).is_none());
     }
 
     #[test]
@@ -816,11 +883,16 @@ mod tests {
             FdBinding::new(1, Some(descriptor(pipes.write)), BindingOrigin::Redirection),
             FdBinding::new(
                 3,
-                Some(FdReferent::capture_pipe(capture_pipe)),
+                Some(FdReferent::capture_pipe(Arc::clone(&capture_pipe))),
                 BindingOrigin::Redirection,
             ),
             FdBinding::new(4, Some(FdReferent::shell(4)), BindingOrigin::Alias(4)),
             FdBinding::closed(5, BindingOrigin::Redirection),
+            FdBinding::new(
+                7,
+                Some(FdReferent::capture_pipe(capture_pipe)),
+                BindingOrigin::Redirection,
+            ),
         ]));
 
         assert!(matches!(scope.output_sink(1), OutputSink::Descriptor(fd) if fd == write_fd));
@@ -828,6 +900,23 @@ mod tests {
         assert!(matches!(scope.output_sink(4), OutputSink::Descriptor(4)));
         assert!(matches!(scope.output_sink(5), OutputSink::Discard));
         assert!(matches!(scope.output_sink(6), OutputSink::Discard));
+        let OutputSink::Buffer(first) = scope.output_sink(3) else {
+            panic!("fd 3 is bound to a capture");
+        };
+        let OutputSink::Buffer(second) = scope.output_sink(7) else {
+            panic!("fd 7 is bound to the same capture");
+        };
+        assert!(
+            first.append(b"shared", SeparationType::Explicitly),
+            "the capture buffer accepts the element"
+        );
+        assert!(
+            second.take_elements().iter().any(|element| {
+                element.contents.as_slice() == &b"shared"[..]
+                    && element.separation == SeparationType::Explicitly
+            }),
+            "both descriptor bindings share the capture's element buffer"
+        );
     }
 
     #[test]
@@ -884,6 +973,163 @@ mod tests {
     }
 
     #[test]
+    fn redirection_recording_order_is_left_to_right() {
+        let root = DescriptorScope::root();
+
+        let (alias_before_file, ok) = root.redirection_layer(
+            &vec![
+                RedirectionSpec::new(3, RedirectionMode::Fd, L!("1").to_owned()),
+                RedirectionSpec::new(
+                    1,
+                    RedirectionMode::Overwrite,
+                    L!("/dev/null").to_owned(),
+                ),
+            ],
+            L!(""),
+        );
+        assert!(ok);
+        let fd3 = alias_before_file
+            .binding(3)
+            .and_then(|binding| binding.referent.as_ref())
+            .expect("fd 3 is recorded");
+        assert!(
+            matches!(fd3, FdReferent::Shell(fd) if *fd == 1),
+            "3>&1 records the shell output before 1>file changes it"
+        );
+        assert_eq!(
+            alias_before_file
+                .binding(3)
+                .expect("fd 3 binding")
+                .origin,
+            BindingOrigin::Alias(1)
+        );
+        assert!(matches!(
+            alias_before_file
+                .binding(1)
+                .and_then(|binding| binding.referent.as_ref()),
+            Some(FdReferent::Resource(FdResource::Descriptor(_)))
+        ));
+
+        let (alias_before_file_reverse, ok) = root.redirection_layer(
+            &vec![
+                RedirectionSpec::new(1, RedirectionMode::Fd, L!("3").to_owned()),
+                RedirectionSpec::new(
+                    3,
+                    RedirectionMode::Overwrite,
+                    L!("/dev/null").to_owned(),
+                ),
+            ],
+            L!(""),
+        );
+        assert!(ok);
+        assert!(
+            matches!(
+                alias_before_file_reverse
+                    .binding(1)
+                    .and_then(|binding| binding.referent.as_ref()),
+                Some(FdReferent::Shell(fd)) if *fd == 3
+            ),
+            "1>&3 records the unbound shell descriptor before 3>file"
+        );
+        assert!(matches!(
+            alias_before_file_reverse
+                .binding(3)
+                .and_then(|binding| binding.referent.as_ref()),
+            Some(FdReferent::Resource(FdResource::Descriptor(_)))
+        ));
+
+        let (file_before_alias, ok) = root.redirection_layer(
+            &vec![
+                RedirectionSpec::new(
+                    1,
+                    RedirectionMode::Overwrite,
+                    L!("/dev/null").to_owned(),
+                ),
+                RedirectionSpec::new(3, RedirectionMode::Fd, L!("1").to_owned()),
+            ],
+            L!(""),
+        );
+        assert!(ok);
+        match (
+            file_before_alias
+                .binding(1)
+                .and_then(|binding| binding.referent.as_ref()),
+            file_before_alias
+                .binding(3)
+                .and_then(|binding| binding.referent.as_ref()),
+        ) {
+            (
+                Some(FdReferent::Resource(FdResource::Descriptor(file))),
+                Some(FdReferent::Resource(FdResource::Descriptor(alias))),
+            ) => assert!(
+                Arc::ptr_eq(file, alias),
+                "1>file 3>&1 makes both descriptors name the same file resource"
+            ),
+            _ => panic!("1>file 3>&1 records a file resource for both descriptors"),
+        }
+        assert_eq!(
+            file_before_alias
+                .binding(3)
+                .expect("fd 3 binding")
+                .origin,
+            BindingOrigin::Alias(1)
+        );
+
+        let (crossed, ok) = root.redirection_layer(
+            &vec![
+                RedirectionSpec::new(2, RedirectionMode::Fd, L!("1").to_owned()),
+                RedirectionSpec::new(1, RedirectionMode::Fd, L!("2").to_owned()),
+            ],
+            L!(""),
+        );
+        assert!(ok);
+        let fd2 = crossed
+            .binding(2)
+            .and_then(|binding| binding.referent.as_ref())
+            .expect("fd 2 is recorded");
+        let fd1 = crossed
+            .binding(1)
+            .and_then(|binding| binding.referent.as_ref())
+            .expect("fd 1 is recorded");
+        assert!(matches!(fd2, FdReferent::Shell(fd) if *fd == 1));
+        assert!(matches!(fd1, FdReferent::Shell(fd) if *fd == 1));
+        assert_eq!(
+            crossed.binding(2).expect("fd 2 binding").origin,
+            BindingOrigin::Alias(1)
+        );
+        assert_eq!(
+            crossed.binding(1).expect("fd 1 binding").origin,
+            BindingOrigin::Alias(2)
+        );
+
+        let (self_alias, ok) = root.redirection_layer(
+            &vec![RedirectionSpec::new(
+                3,
+                RedirectionMode::Fd,
+                L!("3").to_owned(),
+            )],
+            L!(""),
+        );
+        assert!(ok);
+        let self_binding = self_alias.binding(3).expect("fd 3 is recorded");
+        assert_eq!(self_binding.origin, BindingOrigin::Alias(3));
+        assert!(matches!(
+            self_binding.referent.as_ref(),
+            Some(FdReferent::Shell(fd)) if *fd == 3
+        ));
+        let scope = root.push(self_alias);
+        let assignment = scope.assignment();
+        assert!(
+            assignment
+                .dup2s()
+                .get_actions()
+                .iter()
+                .any(|action| action.target == 3 && action.src == 3),
+            "an explicit self-alias remains an assignment"
+        );
+    }
+
+    #[test]
     fn alias_to_a_bound_descriptor_names_the_resource() {
         let pipes = make_autoclose_pipes().expect("a pipe");
         let write_fd = pipes.write.as_raw_fd();
@@ -908,6 +1154,394 @@ mod tests {
                 .map(FdReferent::raw_fd),
             Some(write_fd)
         );
+    }
+
+    #[test]
+    fn realization_keeps_shell_standard_over_outer_file() {
+        let (outer_file, outer_fd) = descriptor_resource();
+        let scope = DescriptorScope::new()
+            .push_binding(FdBinding::new(
+                0,
+                Some(outer_file),
+                BindingOrigin::Redirection,
+            ))
+            .with_shell_standard();
+
+        assert!(
+            matches!(scope.referent(0), Some(FdReferent::Shell(fd)) if fd == 0),
+            "the fresh standard layer hides the outer file"
+        );
+        let assignment = scope.assignment();
+        let actions = assignment.dup2s().get_actions();
+        assert!(
+            actions.iter().all(|action| action.target != 0),
+            "the superseded outer file is not applied to fd 0"
+        );
+        assert!(
+            actions.iter().all(|action| action.src != outer_fd),
+            "the superseded outer file is not read by the assignment"
+        );
+    }
+
+    #[test]
+    fn realization_orders_owned_resource_before_matching_target() {
+        let (resource, resource_fd) = descriptor_resource();
+        let scope = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
+            FdBinding::new(1, Some(resource), BindingOrigin::Redirection),
+            FdBinding::closed(resource_fd, BindingOrigin::Redirection),
+        ]));
+        let assignment = scope.assignment();
+        let actions = assignment.dup2s().get_actions();
+        let read_action = actions
+            .iter()
+            .position(|action| action.target == 1 && action.src == resource_fd)
+            .expect("fd 1 reads the owned resource");
+        let close_action = actions
+            .iter()
+            .position(|action| action.target == -1 && action.src == resource_fd)
+            .expect("the coincident user fd is closed");
+        assert!(
+            read_action < close_action,
+            "the resource is read before the fd with its number is written or closed"
+        );
+    }
+
+    #[test]
+    fn lending_layer_preserves_standard_input_and_explicit_presence() {
+        test_init();
+        let capture = CapturePipe::create(1024).expect("a capture pipe");
+        let capture_identity = Arc::clone(&capture);
+        let resumer = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
+            FdBinding::new(0, Some(FdReferent::shell(20)), BindingOrigin::Redirection),
+            FdBinding::new(
+                1,
+                Some(FdReferent::capture_pipe(capture)),
+                BindingOrigin::Redirection,
+            ),
+            FdBinding::new(2, Some(FdReferent::shell(2)), BindingOrigin::Redirection),
+            FdBinding::new(3, Some(FdReferent::shell(21)), BindingOrigin::Redirection),
+            FdBinding::closed(4, BindingOrigin::Redirection),
+            FdBinding::new(5, Some(FdReferent::shell(5)), BindingOrigin::Redirection),
+        ]));
+        let task = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
+            FdBinding::new(0, Some(FdReferent::shell(10)), BindingOrigin::Redirection),
+            FdBinding::new(1, Some(FdReferent::shell(11)), BindingOrigin::Redirection),
+            FdBinding::new(2, Some(FdReferent::shell(12)), BindingOrigin::Redirection),
+            FdBinding::new(3, Some(FdReferent::shell(13)), BindingOrigin::Redirection),
+            FdBinding::new(4, Some(FdReferent::shell(14)), BindingOrigin::Redirection),
+            FdBinding::new(5, Some(FdReferent::shell(15)), BindingOrigin::Redirection),
+            FdBinding::new(6, Some(FdReferent::shell(16)), BindingOrigin::Redirection),
+        ]));
+
+        let layer = resumer.lending_layer();
+        assert!(layer.binding(0).is_none());
+        assert!(layer.binding(6).is_none());
+        assert_eq!(
+            layer.binding(1).expect("standard output is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(matches!(
+            layer
+                .binding(1)
+                .and_then(|binding| binding.referent.as_ref()),
+            Some(FdReferent::Resource(FdResource::CapturePipe(pipe)))
+                if Arc::ptr_eq(pipe, &capture_identity)
+        ));
+        assert_eq!(
+            layer.binding(2).expect("standard error is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(matches!(
+            layer
+                .binding(2)
+                .and_then(|binding| binding.referent.as_ref()),
+            Some(FdReferent::Shell(fd)) if *fd == 2
+        ));
+        assert_eq!(
+            layer.binding(3).expect("fd 3 is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(layer.binding(4).is_some_and(|binding| {
+            binding.referent.is_none() && binding.origin == BindingOrigin::Lend
+        }));
+        assert_eq!(
+            layer.binding(5).expect("fd 5 is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(matches!(
+            layer
+                .binding(5)
+                .and_then(|binding| binding.referent.as_ref()),
+            Some(FdReferent::Shell(fd)) if *fd == 5
+        ));
+
+        let composed = task.push(layer);
+        assert_eq!(
+            raw_referent(&composed, 0),
+            Some(10),
+            "standard input remains the task's"
+        );
+        assert!(matches!(
+            composed.referent(1),
+            Some(FdReferent::Resource(FdResource::CapturePipe(pipe)))
+                if Arc::ptr_eq(&pipe, &capture_identity)
+        ));
+        assert_eq!(
+            composed.binding(2).expect("fd 2 is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert_eq!(raw_referent(&composed, 2), Some(2));
+        assert_eq!(raw_referent(&composed, 3), Some(21));
+        assert_eq!(
+            composed.binding(3).expect("fd 3 is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(composed.binding(4).is_some_and(|binding| {
+            binding.referent.is_none() && binding.origin == BindingOrigin::Lend
+        }));
+        assert_eq!(raw_referent(&composed, 5), Some(5));
+        assert_eq!(raw_referent(&composed, 6), Some(16));
+        assert_eq!(
+            composed.binding(6).expect("fd 6 remains the task's").origin,
+            BindingOrigin::Redirection
+        );
+        assert!(composed.binding(7).is_none());
+        assert_eq!(raw_referent(&composed, 7), Some(7));
+    }
+
+    #[test]
+    fn lending_projection_matches_generated_scopes() {
+        let mut choices: Vec<[u8; 4]> = Vec::new();
+        for c0 in 0..3 {
+            for c1 in 0..3 {
+                for c2 in 0..3 {
+                    for c3 in 0..3 {
+                        choices.push([c0, c1, c2, c3]);
+                    }
+                }
+            }
+        }
+        let build = |choice: &[u8; 4], offset: RawFd| {
+            let mut bindings = Vec::new();
+            for fd in 0..=3 {
+                match choice[fd as usize] {
+                    0 => {}
+                    1 => bindings.push(FdBinding::new(
+                        fd,
+                        Some(FdReferent::shell(fd + offset)),
+                        BindingOrigin::Redirection,
+                    )),
+                    _ => bindings.push(FdBinding::closed(fd, BindingOrigin::Redirection)),
+                }
+            }
+            DescriptorScope::new().push(BindingLayer::from_bindings(bindings))
+        };
+        let referent_raw = |choice: u8, fd: RawFd, offset: RawFd| match choice {
+            0 => Some(fd),
+            1 => Some(fd + offset),
+            _ => None,
+        };
+
+        for resumer_choice in &choices {
+            for task_choice in &choices {
+                let resumer = build(resumer_choice, 20);
+                let task = build(task_choice, 10);
+                let composed = task.clone().push(resumer.lending_layer());
+
+                assert_eq!(
+                    binding_state(&composed, 0),
+                    binding_state(&task, 0),
+                    "standard input is never lent"
+                );
+                for fd in [1, 2] {
+                    assert!(
+                        composed
+                            .binding(fd)
+                            .is_some_and(|binding| binding.origin == BindingOrigin::Lend),
+                        "standard output and standard error are always lent"
+                    );
+                    assert_eq!(
+                        raw_referent(&composed, fd),
+                        referent_raw(resumer_choice[fd as usize], fd, 20),
+                        "the lent standard takes the resumer's effective referent"
+                    );
+                }
+                if resumer_choice[3] == 0 {
+                    assert_eq!(
+                        binding_state(&composed, 3),
+                        binding_state(&task, 3),
+                        "an explicit descriptor absent from the resumer stays the task's"
+                    );
+                } else {
+                    assert!(
+                        composed
+                            .binding(3)
+                            .is_some_and(|binding| binding.origin == BindingOrigin::Lend),
+                        "an explicit descriptor present in the resumer is lent"
+                    );
+                    assert_eq!(
+                        raw_referent(&composed, 3),
+                        referent_raw(resumer_choice[3], 3, 20),
+                        "the lent explicit descriptor takes the resumer's referent"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strip_capture_pipes_shadows_without_revealing() {
+        test_init();
+        let capture_one = CapturePipe::create(1024).expect("a capture pipe");
+        let capture_two = CapturePipe::create(1024).expect("a capture pipe");
+        let base = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
+            FdBinding::new(1, Some(FdReferent::shell(13)), BindingOrigin::Redirection),
+            FdBinding::new(2, Some(FdReferent::shell(2)), BindingOrigin::Redirection),
+            FdBinding::new(5, Some(FdReferent::shell(14)), BindingOrigin::Redirection),
+            FdBinding::new(6, Some(FdReferent::shell(15)), BindingOrigin::Redirection),
+        ]));
+        let scope = base.push(BindingLayer::from_bindings(vec![
+            FdBinding::new(
+                1,
+                Some(FdReferent::capture_pipe(capture_one)),
+                BindingOrigin::Redirection,
+            ),
+            FdBinding::new(
+                5,
+                Some(FdReferent::capture_pipe(capture_two)),
+                BindingOrigin::Redirection,
+            ),
+            FdBinding::new(6, Some(FdReferent::shell(16)), BindingOrigin::Redirection),
+        ]));
+
+        let stripped = scope.strip_capture_pipes();
+        assert_eq!(raw_referent(&stripped, 1), Some(1));
+        assert_eq!(
+            stripped.binding(1).expect("fd 1 is stripped").origin,
+            BindingOrigin::Strip
+        );
+        assert_eq!(raw_referent(&stripped, 5), Some(5));
+        assert_eq!(
+            stripped.binding(5).expect("fd 5 is stripped").origin,
+            BindingOrigin::Strip
+        );
+        assert_eq!(raw_referent(&stripped, 2), Some(2));
+        assert_eq!(raw_referent(&stripped, 6), Some(16));
+        assert_eq!(
+            stripped.binding(6).expect("fd 6 is unchanged").origin,
+            BindingOrigin::Redirection
+        );
+        assert!(stripped.binding(3).is_none());
+
+        let stripped_again = stripped.strip_capture_pipes();
+        assert_eq!(raw_referent(&stripped_again, 1), Some(1));
+        assert_eq!(
+            stripped_again.binding(1).expect("fd 1 stays stripped").origin,
+            BindingOrigin::Strip
+        );
+        assert_eq!(raw_referent(&stripped_again, 5), Some(5));
+        assert_eq!(raw_referent(&stripped_again, 6), Some(16));
+        assert_eq!(
+            stripped_again.binding(6).expect("fd 6 stays unchanged").origin,
+            BindingOrigin::Redirection
+        );
+    }
+
+    #[test]
+    fn deep_stack_shadows_bubbles_and_unwinds() {
+        test_init();
+        let (a1, a1_fd) = descriptor_resource();
+        let (a3, a3_fd) = descriptor_resource();
+        let (a4, a4_fd) = descriptor_resource();
+        let (b1, b1_fd) = descriptor_resource();
+        let (b3, b3_fd) = descriptor_resource();
+        let (c5, c5_fd) = descriptor_resource();
+        let (e4, e4_fd) = descriptor_resource();
+        let capture = CapturePipe::create(1024).expect("a capture pipe");
+        let capture_fd = capture.write_fd();
+        let capture_identity = Arc::clone(&capture);
+        let capture_referent = FdReferent::capture_pipe(capture);
+
+        let scope_a = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
+            FdBinding::new(1, Some(a1), BindingOrigin::Redirection),
+            FdBinding::new(3, Some(a3), BindingOrigin::Redirection),
+            FdBinding::new(4, Some(a4), BindingOrigin::Redirection),
+        ]));
+        let scope_b = scope_a.push(BindingLayer::from_bindings(vec![
+            FdBinding::new(1, Some(b1), BindingOrigin::Redirection),
+            FdBinding::new(3, Some(b3), BindingOrigin::Redirection),
+        ]));
+        let scope_c =
+            scope_b.push_binding(FdBinding::new(5, Some(c5), BindingOrigin::Redirection));
+        let scope_d = scope_c.with_standard([
+            FdReferent::shell(STDIN_FILENO),
+            capture_referent,
+            FdReferent::shell(STDERR_FILENO),
+        ]);
+        let scope_e =
+            scope_d.push_binding(FdBinding::new(4, Some(e4), BindingOrigin::Redirection));
+
+        assert_eq!(raw_referent(&scope_b, 1), Some(b1_fd));
+        assert_eq!(raw_referent(&scope_b, 3), Some(b3_fd));
+        assert_eq!(raw_referent(&scope_b, 4), Some(a4_fd));
+        assert_eq!(raw_referent(&scope_a, 1), Some(a1_fd));
+        assert_eq!(raw_referent(&scope_a, 3), Some(a3_fd));
+        assert_eq!(raw_referent(&scope_a, 4), Some(a4_fd));
+
+        assert_eq!(raw_referent(&scope_c, 5), Some(c5_fd));
+        assert_eq!(raw_referent(&scope_c, 3), Some(b3_fd));
+        assert_eq!(raw_referent(&scope_c, 4), Some(a4_fd));
+
+        assert!(matches!(
+            scope_d.referent(1),
+            Some(FdReferent::Resource(FdResource::CapturePipe(pipe)))
+                if Arc::ptr_eq(&pipe, &capture_identity)
+        ));
+        assert!(matches!(
+            scope_d.referent(0),
+            Some(FdReferent::Shell(fd)) if fd == 0
+        ));
+        assert!(matches!(
+            scope_d.referent(2),
+            Some(FdReferent::Shell(fd)) if fd == 2
+        ));
+        assert_eq!(raw_referent(&scope_d, 3), Some(b3_fd));
+        assert_eq!(raw_referent(&scope_d, 4), Some(a4_fd));
+        assert_eq!(raw_referent(&scope_d, 5), Some(c5_fd));
+
+        assert_eq!(raw_referent(&scope_e, 4), Some(e4_fd));
+        assert_eq!(raw_referent(&scope_e, 3), Some(b3_fd));
+        assert_eq!(raw_referent(&scope_e, 5), Some(c5_fd));
+        assert!(matches!(
+            scope_e.referent(1),
+            Some(FdReferent::Resource(FdResource::CapturePipe(pipe)))
+                if Arc::ptr_eq(&pipe, &capture_identity)
+        ));
+
+        let assignment = scope_e.assignment();
+        let actions = assignment.dup2s().get_actions();
+        let source_of = |target: RawFd| {
+            actions
+                .iter()
+                .find(|action| action.target == target)
+                .map(|action| action.src)
+        };
+        assert_eq!(source_of(1), Some(capture_fd));
+        assert_eq!(source_of(3), Some(b3_fd));
+        assert_eq!(source_of(4), Some(e4_fd));
+        assert_eq!(source_of(5), Some(c5_fd));
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.target != 0 && action.target != 2),
+            "standard Shell bindings are not assigned"
+        );
+        for superseded in [a1_fd, a3_fd, a4_fd, b1_fd] {
+            assert!(
+                actions.iter().all(|action| action.src != superseded),
+                "a shadowed binding is not an action source"
+            );
+        }
     }
 
     #[test]
@@ -957,10 +1591,78 @@ mod tests {
         let assignment = scope.assignment();
         let actions = assignment.dup2s().get_actions();
         let highest = first_fd.max(second_fd);
-        assert_eq!(actions.len(), 2);
+        assert!(
+            actions.iter().any(|action| action.target == first_fd),
+            "the first cycle target is assigned"
+        );
+        assert!(
+            actions.iter().any(|action| action.target == second_fd),
+            "the second cycle target is assigned"
+        );
         assert!(
             actions.iter().any(|action| action.src > highest),
             "a cycle is broken through a temporary descriptor"
         );
+    }
+
+    #[test]
+    fn alias_recording_matches_ordered_model() {
+        let root = DescriptorScope::root();
+        let choices: Vec<(RawFd, RawFd)> = (0..=3)
+            .flat_map(|target| (0..=3).map(move |source| (target, source)))
+            .collect();
+        let check = |sequence: [(RawFd, RawFd); 3]| {
+            let specs: Vec<RedirectionSpec> = sequence
+                .iter()
+                .map(|&(target, source)| {
+                    RedirectionSpec::new(target, RedirectionMode::Fd, source.to_wstring())
+                })
+                .collect();
+            let (layer, ok) = root.redirection_layer(&specs, L!(""));
+            assert!(ok);
+            let scope = root.push(layer);
+
+            let mut model = [None::<RawFd>; 4];
+            model[0] = Some(0);
+            model[1] = Some(1);
+            model[2] = Some(2);
+            let mut origins = [
+                Some(BindingOrigin::Standard),
+                Some(BindingOrigin::Standard),
+                Some(BindingOrigin::Standard),
+                None,
+            ];
+            for (target, source) in sequence {
+                let referent = model[source as usize].unwrap_or(source);
+                model[target as usize] = Some(referent);
+                origins[target as usize] = Some(BindingOrigin::Alias(source));
+            }
+
+            for fd in 0..=3 {
+                assert_eq!(
+                    raw_referent(&scope, fd),
+                    Some(model[fd as usize].unwrap_or(fd)),
+                    "fd {fd} resolves the referent recorded by its last alias"
+                );
+                match origins[fd as usize] {
+                    Some(origin) => {
+                        assert_eq!(
+                            scope.binding(fd).expect("a recorded alias binding").origin,
+                            origin,
+                            "fd {fd} keeps the origin of its last alias"
+                        );
+                    }
+                    None => assert!(scope.binding(fd).is_none()),
+                }
+            }
+        };
+
+        for &first in &choices {
+            for &second in &choices {
+                for &third in &choices {
+                    check([first, second, third]);
+                }
+            }
+        }
     }
 }

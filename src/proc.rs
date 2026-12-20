@@ -2386,8 +2386,10 @@ mod tests {
         StatusForwarding, SuspensionAvailability, SuspensionDirection, SuspensionForm,
         SuspensionHandle, SuspensionRecord, drain_forwarded_statuses,
     };
+    use crate::descriptor::FdResource;
     use crate::env::EnvStack;
     use crate::fds::{make_autoclose_pipes, make_fd_nonblocking};
+    use crate::io::CapturePipe;
     use crate::parser::{CancelBehavior, Parser};
     use crate::task::TaskId;
     use crate::tests::prelude::*;
@@ -2404,6 +2406,40 @@ mod tests {
         assert_eq!(SuspensionHandle::parse(L!("12")), None);
         assert_eq!(SuspensionHandle::parse(L!("^")), None);
         assert_eq!(SuspensionHandle::parse(L!("^1x")), None);
+    }
+
+    #[test]
+    fn suspension_record_stores_resources() {
+        test_init();
+        let (_read_end, write_end) = nix::unistd::pipe().expect("a pipe");
+        let write_fd = write_end.as_raw_fd();
+        let capture = CapturePipe::create(1024).expect("a capture pipe");
+        let capture_identity = Arc::clone(&capture);
+        let record = SuspensionRecord::new(SuspensionForm::Task);
+        record.record_descriptor(0, SuspensionDirection::In, write_end);
+        record.record_capture(1, SuspensionDirection::Out, Arc::clone(&capture));
+        record.record_capture(5, SuspensionDirection::Out, capture);
+
+        let taken = record.take_all_descriptors();
+        match taken.get(&0).expect("the descriptor is recorded") {
+            (SuspensionDirection::In, FdResource::Descriptor(descriptor)) => {
+                assert_eq!(descriptor.as_raw_fd(), write_fd)
+            }
+            _ => panic!("a recorded descriptor is an owned descriptor resource"),
+        }
+        for fd in [1, 5] {
+            match taken.get(&fd).expect("the capture is recorded") {
+                (SuspensionDirection::Out, FdResource::CapturePipe(recorded)) => {
+                    assert!(
+                        Arc::ptr_eq(recorded, &capture_identity),
+                        "the record keeps the capture resource, not a target"
+                    );
+                }
+                _ => panic!("a recorded capture is a capture resource"),
+            }
+        }
+        assert!(record.take_all_descriptors().is_empty());
+        assert!(record.take_descriptor(0).is_none());
     }
 
     /// One operation a suspension consumer can apply; two aliases apply it to one record.

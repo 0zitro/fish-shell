@@ -1242,4 +1242,89 @@ mod tests {
             L!("source")
         );
     }
+
+    #[test]
+    fn task_descriptors_lend_and_restore() {
+        let mut task = Task::session(EnvStack::new(), None);
+        let base = DescriptorScope::root().push_binding(FdBinding::new(
+            3,
+            Some(FdReferent::shell(13)),
+            BindingOrigin::Redirection,
+        ));
+        let resumer = DescriptorScope::root()
+            .push_binding(FdBinding::new(
+                0,
+                Some(FdReferent::shell(20)),
+                BindingOrigin::Redirection,
+            ))
+            .push_binding(FdBinding::new(
+                1,
+                Some(FdReferent::shell(21)),
+                BindingOrigin::Redirection,
+            ))
+            .push_binding(FdBinding::closed(4, BindingOrigin::Redirection));
+
+        task.descriptors_mut().set_inherited(base);
+        task.descriptors_mut().lend(&resumer);
+        let inherited = task.descriptors().inherited();
+        assert!(matches!(
+            inherited.referent(0),
+            Some(FdReferent::Shell(fd)) if fd == 0
+        ));
+        assert_eq!(
+            inherited.binding(0).expect("fd 0 is the task's").origin,
+            BindingOrigin::Standard
+        );
+        assert!(matches!(
+            inherited.referent(1),
+            Some(FdReferent::Shell(fd)) if fd == 21
+        ));
+        assert_eq!(
+            inherited.binding(1).expect("fd 1 is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(matches!(
+            inherited.referent(2),
+            Some(FdReferent::Shell(fd)) if fd == 2
+        ));
+        assert_eq!(
+            inherited.binding(2).expect("fd 2 is lent").origin,
+            BindingOrigin::Lend
+        );
+        assert!(matches!(
+            inherited.referent(3),
+            Some(FdReferent::Shell(fd)) if fd == 13
+        ));
+        assert_eq!(
+            inherited.binding(3).expect("fd 3 is the task's").origin,
+            BindingOrigin::Redirection
+        );
+        assert!(inherited.binding(4).is_some_and(|binding| {
+            binding.referent.is_none() && binding.origin == BindingOrigin::Lend
+        }));
+
+        task.descriptors_mut().restore_inherited();
+        let restored = task.descriptors().inherited();
+        assert!(matches!(
+            restored.referent(1),
+            Some(FdReferent::Shell(fd)) if fd == 1
+        ));
+        assert_eq!(
+            restored.binding(1).expect("fd 1 is restored").origin,
+            BindingOrigin::Standard
+        );
+        assert_eq!(
+            restored.binding(2).expect("fd 2 is restored").origin,
+            BindingOrigin::Standard
+        );
+        assert!(restored.binding(4).is_none());
+        assert!(matches!(
+            restored.referent(3),
+            Some(FdReferent::Shell(fd)) if fd == 13
+        ));
+        assert_eq!(
+            restored.binding(3).expect("fd 3 is restored").origin,
+            BindingOrigin::Redirection
+        );
+    }
 }
