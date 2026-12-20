@@ -1,22 +1,18 @@
 use crate::{
     builtins::{STATUS_CMD_ERROR, STATUS_CMD_OK, STATUS_READ_TOO_MUCH},
     fd_monitor::{Callback, FdMonitor, FdMonitorItemId},
-    fds::{BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes, make_fd_nonblocking, wopen_cloexec},
-    flog::{flog, flogf, should_flog},
+    fds::{BorrowedFdFile, PIPE_ERROR, make_autoclose_pipes, make_fd_nonblocking},
+    flog::flog,
     nix::isatty,
-    path::path_apply_working_directory,
     prelude::*,
     proc::JobGroupRef,
-    redirection::{RedirectionMode, RedirectionSpecList},
     signal::SigChecker,
-    wutil::{perror_io, perror_nix, unescape_bytes_and_write_to_fd, wdirname, wstat},
+    wutil::{perror_io, perror_nix, unescape_bytes_and_write_to_fd},
 };
-use fish_util::perror;
 use fish_widestring::{bytes2wcstring, str2bytes_callback, wcs2bytes};
 use libc::STDOUT_FILENO;
-use nix::{errno::Errno, fcntl::OFlag, sys::stat::Mode};
+use nix::errno::Errno;
 use std::{
-    fs::File,
     io,
     os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
@@ -163,199 +159,39 @@ impl SeparatedBuffer {
     }
 }
 
-/// Describes what type of IO operation an io_data_t represents.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum IoMode {
-    File,
-    Pipe,
-    Fd,
-    Close,
-    BufferFill,
-}
-
-/// Represents a FD redirection.
-pub trait IoData: Send + Sync {
-    /// Type of redirect.
-    fn io_mode(&self) -> IoMode;
-    /// FD to redirect.
-    fn fd(&self) -> RawFd;
-    /// Source fd. This is dup2'd to fd, or if it is -1, then fd is closed.
-    /// That is, we call dup2(source_fd, fd).
-    fn source_fd(&self) -> RawFd;
-    fn print(&self);
-
-    // If this is an IoBufferfill, return a reference to it.
-    fn as_bufferfill(&self) -> Option<&IoBufferfill> {
-        None
-    }
-
-    /// Return the shared descriptor this redirection records, when it records one.
-    fn shared_source_fd(&self) -> Option<Arc<OwnedFd>> {
-        None
-    }
-}
-
-pub struct IoClose {
-    fd: RawFd,
-}
-impl IoClose {
-    pub fn new(fd: RawFd) -> Self {
-        IoClose { fd }
-    }
-}
-impl IoData for IoClose {
-    fn io_mode(&self) -> IoMode {
-        IoMode::Close
-    }
-    fn fd(&self) -> RawFd {
-        self.fd
-    }
-    fn source_fd(&self) -> RawFd {
-        -1
-    }
-    fn print(&self) {
-        eprintf!("close %d\n", self.fd);
-    }
-}
-
-pub struct IoFd {
-    fd: RawFd,
-    source_fd: RawFd,
-}
-impl IoFd {
-    /// fd to redirect specified fd to. For example, in 2>&1, source_fd is 1, and io_data_t::fd
-    /// is 2.
-    pub fn new(fd: RawFd, source_fd: RawFd) -> Self {
-        IoFd { fd, source_fd }
-    }
-}
-impl IoData for IoFd {
-    fn io_mode(&self) -> IoMode {
-        IoMode::Fd
-    }
-    fn fd(&self) -> RawFd {
-        self.fd
-    }
-    fn source_fd(&self) -> RawFd {
-        self.source_fd
-    }
-    fn print(&self) {
-        eprintf!("FD map %d -> %d\n", self.source_fd, self.fd);
-    }
-}
-
-/// Represents a redirection to or from an opened file.
-pub struct IoFile {
-    fd: RawFd,
-    // The file which we are writing to or reading from.
-    file: Arc<OwnedFd>,
-}
-impl IoFile {
-    pub fn new(fd: RawFd, file: File) -> Self {
-        IoFile {
-            fd,
-            file: Arc::new(OwnedFd::from(file)),
-        }
-        // Invalid file redirections are replaced with a closed fd, so the following
-        // assertion isn't guaranteed to pass:
-        // assert(file_fd_.valid() && "File is not valid");
-    }
-}
-impl IoData for IoFile {
-    fn io_mode(&self) -> IoMode {
-        IoMode::File
-    }
-    fn fd(&self) -> RawFd {
-        self.fd
-    }
-    fn source_fd(&self) -> RawFd {
-        self.file.as_raw_fd()
-    }
-    fn print(&self) {
-        eprintf!("file %d -> %d\n", self.file.as_raw_fd(), self.fd);
-    }
-    fn shared_source_fd(&self) -> Option<Arc<OwnedFd>> {
-        Some(Arc::clone(&self.file))
-    }
-}
-
-/// Represents (one end) of a pipe.
-pub struct IoPipe {
-    fd: RawFd,
-    // The pipe's fd. Conceptually this is dup2'd to io_data_t::fd.
-    pipe_fd: Arc<OwnedFd>,
-    /// Whether this is an input pipe. This is used only for informational purposes.
-    is_input: bool,
-}
-impl IoPipe {
-    pub fn new(fd: RawFd, is_input: bool, pipe_fd: OwnedFd) -> Self {
-        Self::new_shared(fd, is_input, Arc::new(pipe_fd))
-    }
-
-    /// Return one end of a pipe whose descriptor is shared with another owner.
-    pub fn new_shared(fd: RawFd, is_input: bool, pipe_fd: Arc<OwnedFd>) -> Self {
-        IoPipe {
-            fd,
-            pipe_fd,
-            is_input,
-        }
-    }
-}
-impl IoData for IoPipe {
-    fn io_mode(&self) -> IoMode {
-        IoMode::Pipe
-    }
-    fn fd(&self) -> RawFd {
-        self.fd
-    }
-    fn source_fd(&self) -> RawFd {
-        self.pipe_fd.as_raw_fd()
-    }
-    fn print(&self) {
-        eprintf!(
-            "pipe {%d} (input: %s) -> %d\n",
-            self.source_fd(),
-            if self.is_input { "yes" } else { "no" },
-            self.fd
-        );
-    }
-    fn shared_source_fd(&self) -> Option<Arc<OwnedFd>> {
-        Some(Arc::clone(&self.pipe_fd))
-    }
-}
-
-/// Represents filling an IoBuffer. Very similar to IoPipe.
-pub struct IoBufferfill {
-    target: RawFd,
-
-    /// Write end. The other end is connected to an IoBuffer.
+/// A capture pipe: a pipe whose read end fills a buffer of elements.
+///
+/// The capture pipe is a resource. The descriptor that writes into it belongs to the binding that
+/// names the capture pipe; the capture pipe itself carries no target descriptor.
+pub struct CapturePipe {
+    /// Write end. The other end is connected to an `IoBuffer`.
     write_fd: OwnedFd,
 
     /// The receiving buffer.
     buffer: IoBuffer,
 
-    /// The id of the item in the fd monitor, used to stop the background fillthread operation.
+    /// The id of the item in the fd monitor, used to stop the background fill operation.
     item_id: FdMonitorItemId,
 
     /// The monitor that services the read end.
     ///
-    /// A copy of an evaluation state can register a capture in one monitor and be released in
+    /// A copy of an evaluation state can register a capture pipe in one monitor and be released in
     /// another process, so the registration names the monitor that owns it.
     monitor: &'static FdMonitor,
 }
 
-impl Drop for IoBufferfill {
+impl Drop for CapturePipe {
     fn drop(&mut self) {
         // The item is the registration of the read end; releasing it closes the read end. A capture
-        // a finish already released leaves nothing to remove.
+        // pipe a finish already released leaves nothing to remove.
         let _ = self.monitor.remove_item(self.item_id);
     }
 }
 
-impl IoBufferfill {
-    /// Read the bytes the writer has already put into this capture's pipe.
+impl CapturePipe {
+    /// Read the bytes the writer has already put into this capture pipe.
     ///
-    /// A capture is normally filled by the fd monitor; a caller that must order the captured
+    /// A capture pipe is normally filled by the fd monitor; a caller that must order the captured
     /// elements against another channel reads them itself.
     pub fn drain_available(&self) {
         let _ = self.monitor.with_fd(self.item_id, |fd| {
@@ -364,23 +200,14 @@ impl IoBufferfill {
         });
     }
 
-    /// Create an IoBufferfill which, when written from, fills a buffer with the contents.
+    /// Create a capture pipe that fills a buffer of elements up to `buffer_limit`.
     /// Returns an error on failure, e.g. too many open fds.
-    pub fn create() -> io::Result<Arc<Self>> {
-        Self::create_opts(0, STDOUT_FILENO)
-    }
-    /// Create an IoBufferfill which, when written from, fills a buffer with the contents.
-    /// Returns an error on failure, e.g. too many open fds.
-    ///
-    /// \param target the fd which this will be dup2'd to - typically stdout.
-    pub fn create_opts(buffer_limit: usize, target: RawFd) -> io::Result<Arc<Self>> {
-        assert!(target >= 0, "Invalid target fd");
-
+    pub fn create(buffer_limit: usize) -> io::Result<Arc<Self>> {
         // Construct our pipes.
         let pipes = make_autoclose_pipes()?;
         // Our buffer will read from the read end of the pipe. This end must be non-blocking. This is
-        // because our fillthread needs to poll to decide if it should shut down, and also accept input
-        // from direct buffer transfers.
+        // because our fill operation needs to poll to decide if it should shut down, and also accept
+        // input from direct buffer transfers.
         match make_fd_nonblocking(pipes.read.as_raw_fd()) {
             Ok(_) => (),
             Err(e) => {
@@ -389,12 +216,11 @@ impl IoBufferfill {
                 return Err(e);
             }
         }
-        // Our fillthread gets the read end of the pipe. Our returned Bufferfill gets the write end.
+        // The fill operation gets the read end of the pipe. The capture pipe gets the write end.
         let buffer = IoBuffer::new(buffer_limit);
         let monitor = fd_monitor();
         let item_id = begin_filling(monitor, buffer.clone(), pipes.read);
         Ok(Arc::new(Self {
-            target,
             write_fd: pipes.write,
             buffer,
             item_id,
@@ -406,43 +232,28 @@ impl IoBufferfill {
         &self.buffer
     }
 
+    /// Return the write end's descriptor, for a process that writes into this capture pipe.
+    pub fn write_fd(&self) -> RawFd {
+        self.write_fd.as_raw_fd()
+    }
+
     pub fn read_all_available(&self) {
-        // The item is absent when a copy of the evaluation state lost the capture to another copy.
+        // The item is absent when a copy of the evaluation state lost the capture pipe to another
+        // copy.
         let _ = self
             .monitor
             .with_fd(self.item_id, |fd| self.buffer.read_all_available(fd));
     }
 
-    /// Reset the receiver (possibly closing the write end of the pipe), and complete the fillthread
-    /// of the buffer. Return the buffer.
-    pub fn finish(filler: Arc<Self>) -> SeparatedBuffer {
-        // The io filler is passed in. This typically holds the only instance of the write side of the
-        // pipe used by the buffer's fillthread (except for that side held by other processes).
-        // Then allow the buffer to finish. A copy of the evaluation state may have released the
-        // registration already; it then owns no read end to drain.
-        let fd = filler.monitor.remove_item(filler.item_id);
-        filler.buffer.complete_and_take_buffer(fd)
-    }
-}
-impl IoData for IoBufferfill {
-    fn io_mode(&self) -> IoMode {
-        IoMode::BufferFill
-    }
-    fn fd(&self) -> RawFd {
-        self.target
-    }
-    fn source_fd(&self) -> RawFd {
-        self.write_fd.as_raw_fd()
-    }
-    fn print(&self) {
-        eprintf!(
-            "bufferfill %d -> %d\n",
-            self.write_fd.as_raw_fd(),
-            self.fd()
-        );
-    }
-    fn as_bufferfill(&self) -> Option<&IoBufferfill> {
-        Some(self)
+    /// Reset the receiver (possibly closing the write end of the pipe), and complete the fill
+    /// operation of the buffer. Return the buffer.
+    pub fn finish(capture_pipe: Arc<Self>) -> SeparatedBuffer {
+        // The capture pipe is passed in. This typically holds the only instance of the write side
+        // of the pipe used by the buffer's fill operation (except for that side held by other
+        // processes). Then allow the buffer to finish. A copy of the evaluation state may have
+        // released the registration already; it then owns no read end to drain.
+        let fd = capture_pipe.monitor.remove_item(capture_pipe.item_id);
+        capture_pipe.buffer.complete_and_take_buffer(fd)
     }
 }
 
@@ -563,210 +374,6 @@ fn begin_filling(monitor: &'static FdMonitor, iobuffer: IoBuffer, fd: OwnedFd) -
     });
 
     monitor.add(fd, item_callback)
-}
-
-pub type IoDataRef = Arc<dyn IoData>;
-
-#[derive(Clone, Default)]
-pub struct IoChain(pub Vec<IoDataRef>);
-
-// TEMPORARY investigation aid: render a chain as its descriptor bindings.
-impl std::fmt::Debug for IoChain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[")?;
-        for (index, io) in self.0.iter().enumerate() {
-            if index > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "({}, {:?}, {})", io.fd(), io.io_mode(), io.source_fd())?;
-        }
-        f.write_str("]")
-    }
-}
-
-impl IoChain {
-    pub fn new() -> Self {
-        Default::default()
-    }
-    pub fn remove(&mut self, element: &dyn IoData) {
-        // Discard vtable pointers when comparing.
-        let e1 = std::ptr::from_ref(element).cast::<()>();
-        let idx = self
-            .0
-            .iter()
-            .position(|e2| Arc::as_ptr(e2).cast::<()>() == e1)
-            .expect("Element not found");
-        self.0.remove(idx);
-    }
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-    pub fn push(&mut self, element: IoDataRef) {
-        self.0.push(element);
-    }
-    pub fn append(&mut self, chain: &IoChain) -> bool {
-        self.0.extend_from_slice(&chain.0);
-        true
-    }
-
-    /// Return the last io redirection in the chain for the specified file descriptor, or nullptr
-    /// if none.
-    pub fn io_for_fd(&self, fd: RawFd) -> Option<IoDataRef> {
-        self.0.iter().rev().find(|data| data.fd() == fd).cloned()
-    }
-
-    /// Follow this chain's redirections for `fd` down to a descriptor of the shell.
-    ///
-    /// Returns `None` when the chain closes the descriptor or redirects it to an in-process
-    /// buffer, and the descriptor itself when the chain records no redirection for it.
-    pub fn resolve_fd(&self, fd: RawFd) -> Option<RawFd> {
-        let mut current = fd;
-        for _ in 0..64 {
-            let Some(io) = self.io_for_fd(current) else {
-                return Some(current);
-            };
-            match io.io_mode() {
-                IoMode::Close | IoMode::BufferFill => return None,
-                IoMode::Fd if io.source_fd() == current => return Some(current),
-                IoMode::Fd => current = io.source_fd(),
-                IoMode::Pipe | IoMode::File => return Some(io.source_fd()),
-            }
-        }
-        None
-    }
-
-    /// Follow this chain's redirections for `fd` down to a descriptor the chain records as a
-    /// shared source.
-    ///
-    /// Returns `None` when the chain closes the descriptor, redirects it to an in-process buffer,
-    /// or records no redirection for it.
-    pub fn resolve_shared_fd(&self, fd: RawFd) -> Option<Arc<OwnedFd>> {
-        let mut current = fd;
-        for _ in 0..64 {
-            let io = self.io_for_fd(current)?;
-            match io.io_mode() {
-                IoMode::Close | IoMode::BufferFill => return None,
-                IoMode::Fd if io.source_fd() == current => return None,
-                IoMode::Fd => current = io.source_fd(),
-                IoMode::Pipe | IoMode::File => return io.shared_source_fd(),
-            }
-        }
-        None
-    }
-
-    /// Attempt to resolve a list of redirection specs to IOs, appending to 'this'.
-    /// Return true on success, false on error, in which case an error will have been printed.
-    #[allow(clippy::collapsible_else_if)]
-    pub fn append_from_specs(&mut self, specs: &RedirectionSpecList, pwd: &wstr) -> bool {
-        let mut have_error = false;
-
-        let print_error = |err, target: &wstr| {
-            // If the error is that the file doesn't exist
-            // or there's a non-directory component,
-            // find the first problematic component for a better message.
-            if [Errno::ENOENT, Errno::ENOTDIR].contains(&err) {
-                flogf!(warning, FILE_ERROR, target);
-                let mut dname: &wstr = target;
-                while !dname.is_empty() {
-                    let next: &wstr = wdirname(dname);
-                    if let Ok(md) = wstat(next) {
-                        if !md.is_dir() {
-                            flogf!(warning, "Path '%s' is not a directory", next);
-                        } else {
-                            flogf!(warning, "Path '%s' does not exist", dname);
-                        }
-                        break;
-                    }
-                    dname = next;
-                }
-            } else if err != Errno::EINTR {
-                // If we get EINTR we had a cancel signal.
-                // That's expected (ctrl-c on the commandline),
-                // so no warning.
-                flogf!(warning, FILE_ERROR, target);
-                perror("open");
-            }
-        };
-
-        for spec in specs {
-            match spec.mode {
-                RedirectionMode::Fd => {
-                    if spec.is_close() {
-                        self.push(Arc::new(IoClose::new(spec.fd)));
-                    } else {
-                        let target_fd = spec
-                            .get_target_as_fd()
-                            .expect("fd redirection should have been validated already");
-                        self.push(Arc::new(IoFd::new(spec.fd, target_fd)));
-                    }
-                }
-                _ => {
-                    // We have a path-based redirection. Resolve it to a file.
-                    // Mark it as CLOEXEC because we don't want it to be open in any child.
-                    let path = path_apply_working_directory(&spec.target, pwd);
-                    let oflags = spec.oflags();
-
-                    match wopen_cloexec(&path, oflags, OPEN_MASK) {
-                        Ok(file) => {
-                            self.push(Arc::new(IoFile::new(spec.fd, file)));
-                        }
-                        Err(err) => {
-                            if oflags.contains(OFlag::O_EXCL) && err == nix::Error::EEXIST {
-                                flogf!(warning, NOCLOB_ERROR, spec.target);
-                            } else if spec.mode != RedirectionMode::TryInput
-                                && should_flog!(warning)
-                            {
-                                print_error(Errno::last(), &spec.target);
-                            }
-                            // If opening a file fails, insert a closed FD instead of the file redirection
-                            // and return false. This lets execution potentially recover and at least gives
-                            // the shell a chance to gracefully regain control of the shell (see #7038).
-                            if spec.mode != RedirectionMode::TryInput {
-                                self.push(Arc::new(IoClose::new(spec.fd)));
-                                have_error = true;
-                                continue;
-                            } else {
-                                // If we're told to try via `<?`, we use /dev/null
-                                match wopen_cloexec(L!("/dev/null"), oflags, OPEN_MASK) {
-                                    Ok(fd) => {
-                                        self.push(Arc::new(IoFile::new(spec.fd, fd)));
-                                    }
-                                    _ => {
-                                        // /dev/null can't be opened???
-                                        if should_flog!(warning) {
-                                            print_error(Errno::last(), L!("/dev/null"));
-                                        }
-                                        self.push(Arc::new(IoClose::new(spec.fd)));
-                                        have_error = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        !have_error
-    }
-
-    /// Output debugging information to stderr.
-    pub fn print(&self) {
-        if self.0.is_empty() {
-            eprintf!("Empty chain %s\n", format!("{:p}", &raw const self));
-            return;
-        }
-
-        eprintf!(
-            "Chain %s (%d items):\n",
-            format!("{:p}", &raw const self),
-            self.0.len()
-        );
-        for (i, io) in self.0.iter().enumerate() {
-            eprintf!("\t%u: fd:%d, ", i, io.fd());
-            io.print();
-        }
-    }
 }
 
 /// Base class representing the output that a builtin can generate.
@@ -1176,17 +783,12 @@ pub struct IoStreams<'a> {
     // If stdin is closed (cmd <&-) this is false.
     pub stdin_is_directly_redirected: bool,
 
-    // Indicates whether stdout and stderr are specifically piped.
-    // If this is set, then the is_redirected flags must also be set.
-    pub out_is_piped: bool,
-    pub err_is_piped: bool,
-
     // Indicates whether stdout and stderr are at all redirected (e.g. to a file or piped).
     pub out_is_redirected: bool,
     pub err_is_redirected: bool,
 
-    // Actual IO redirections. This is only used by the source builtin.
-    pub io_chain: &'a IoChain,
+    // The descriptor scope the builtin's streams and nested evaluations read.
+    pub descriptors: &'a crate::descriptor::DescriptorScope,
 
     // The job group of the job, if any. This enables builtins which run more code like eval() to
     // share pgid.
@@ -1198,18 +800,16 @@ impl<'a> IoStreams<'a> {
     pub fn new(
         out: &'a mut OutputStream,
         err: &'a mut OutputStream,
-        io_chain: &'a IoChain,
+        descriptors: &'a crate::descriptor::DescriptorScope,
     ) -> Self {
         IoStreams {
             out,
             err,
             stdin_file: None,
             stdin_is_directly_redirected: false,
-            out_is_piped: false,
-            err_is_piped: false,
             out_is_redirected: false,
             err_is_redirected: false,
-            io_chain,
+            descriptors,
             job_group: None,
         }
     }
@@ -1231,13 +831,6 @@ impl<'a> IoStreams<'a> {
         self.stdin_file.is_none()
     }
 }
-
-/// File redirection error message.
-const FILE_ERROR: &wstr = L!("An error occurred while redirecting file '%s'");
-const NOCLOB_ERROR: &wstr = L!("The file '%s' already exists");
-
-/// Base open mode to pass to calls to open.
-const OPEN_MASK: Mode = Mode::from_bits_truncate(0o666);
 
 /// Provide the fd monitor used for background fillthread operations.
 static FD_MONITOR: LazyLock<FdMonitor> = LazyLock::new(FdMonitor::new);

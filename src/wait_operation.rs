@@ -10,9 +10,10 @@ use crate::builtins::{STATUS_CMD_ERROR, STATUS_CMD_OK};
 use crate::byte_transfer::{
     ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
 };
+use crate::descriptor::DescriptorScope;
 use crate::exec::CaptureDestination;
 use crate::exec::captured_destinations;
-use crate::io::{BufferedOutputStream, IoChain, OutputStream};
+use crate::io::{BufferedOutputStream, OutputStream};
 use crate::parser::Parser;
 use crate::prelude::*;
 use crate::proc::{Job, SuspensionHandle, SuspensionRecord};
@@ -222,15 +223,15 @@ pub(crate) enum WaitEmit {
 
 impl WaitEmit {
     /// Return the destination the stage's standard output has.
-    pub(crate) fn new(io_chain: &IoChain) -> WaitEmit {
-        let [_, destination, _] = captured_destinations(io_chain);
+    pub(crate) fn new(descriptors: &DescriptorScope) -> WaitEmit {
+        let [_, destination, _] = captured_destinations(descriptors);
         match destination {
             CaptureDestination::Descriptor(fd) => WaitEmit::Descriptor {
                 fd,
                 pending: Vec::new(),
                 transfer: None,
             },
-            CaptureDestination::Capture(buffer) => {
+            CaptureDestination::Buffer(buffer) => {
                 WaitEmit::Stream(OutputStream::Buffered(BufferedOutputStream::new(buffer)))
             }
             CaptureDestination::Discard => WaitEmit::Discard,

@@ -305,7 +305,7 @@ fn start_wait(
     emit: bool,
 ) -> BuiltinResult {
     let emit = if emit {
-        WaitEmit::new(streams.io_chain)
+        WaitEmit::new(streams.descriptors)
     } else {
         WaitEmit::Discard
     };

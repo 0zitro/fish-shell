@@ -14,10 +14,11 @@ use crate::{
     },
     common::valid_var_name_char,
     complete::{Completion, CompletionList, CompletionReceiver},
+    descriptor::DescriptorScope,
     env::{EnvVar, Environment},
     exec::exec_subshell_for_expand,
     history::{History, history_id},
-    io::{IoBufferfill, IoChain},
+    io::CapturePipe,
     operation_context::OperationContext,
     parse_constants::{ParseError, ParseErrorCode, ParseErrorList, SOURCE_LOCATION_UNKNOWN},
     parse_execution::EndExecutionReason,
@@ -1058,22 +1059,22 @@ pub(crate) enum ExpansionStep {
     Completed,
 }
 
-/// The capture one command substitution's source writes into, shared by the copies of one
+/// The capture pipe one command substitution's source writes into, shared by the copies of one
 /// evaluation state.
 ///
-/// The capture has one finisher: a copy of the evaluation state that loses the capture observes it
-/// consumed rather than finishing it a second time.
+/// The capture pipe has one finisher: a copy of the evaluation state that loses the capture pipe
+/// observes it consumed rather than finishing it a second time.
 #[derive(Clone)]
-pub(crate) struct SubstitutionCapture(Arc<Mutex<Option<Arc<IoBufferfill>>>>);
+pub(crate) struct SubstitutionCapture(Arc<Mutex<Option<Arc<CapturePipe>>>>);
 
 impl SubstitutionCapture {
-    /// Record the capture a source writes into.
-    pub(crate) fn new(capture: Arc<IoBufferfill>) -> Self {
-        SubstitutionCapture(Arc::new(Mutex::new(Some(capture))))
+    /// Record the capture pipe a source writes into.
+    pub(crate) fn new(capture_pipe: Arc<CapturePipe>) -> Self {
+        SubstitutionCapture(Arc::new(Mutex::new(Some(capture_pipe))))
     }
 
-    /// Take the capture to finish it, or `None` when another copy took it.
-    pub(crate) fn take(&self) -> Option<Arc<IoBufferfill>> {
+    /// Take the capture pipe to finish it, or `None` when another copy took it.
+    pub(crate) fn take(&self) -> Option<Arc<CapturePipe>> {
         self.0
             .lock()
             .expect("the substitution capture lock is not poisoned")
@@ -1083,10 +1084,10 @@ impl SubstitutionCapture {
 
 /// The context a substitution replaced while its source is evaluated.
 pub(crate) struct AwaitingSource {
-    /// The capture the source's output writes into.
+    /// The capture slot the source's output writes into.
     pub(crate) capture: SubstitutionCapture,
-    /// The block descriptors before the capture chain was installed.
-    pub(crate) block_io_before: IoChain,
+    /// The block descriptors before the capture was installed.
+    pub(crate) block_io_before: DescriptorScope,
     /// The scoped data before the substitution's scope was installed.
     pub(crate) scoped_data_before: ScopedData,
     /// Whether the sourced words split on the IFS.

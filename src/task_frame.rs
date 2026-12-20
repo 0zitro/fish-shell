@@ -7,12 +7,12 @@
 //! frame stack can be retained while a task waits.
 
 use crate::ast;
+use crate::descriptor::DescriptorScope;
 use crate::env::Statuses;
 use crate::event::{Event, EventHandler};
 use crate::exec::{PartialPipes, PendingStage, TaskWriteOperation};
 use crate::expand::Expansion;
 use crate::function::{FunctionProperties, FunctionStore, PendingAutoload};
-use crate::io::IoChain;
 use crate::parse_execution::{ArgumentExpansion, AssignmentExpansion, EndExecutionReason};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{BlockId, BlockType, ScopedData};
@@ -265,7 +265,7 @@ pub(crate) struct JobFrame {
     pub(crate) node: NodeRef<ast::JobPipeline>,
 
     /// The descriptors of the enclosing block.
-    pub(crate) block_io: IoChain,
+    pub(crate) block_io: DescriptorScope,
 
     /// The parsed source the job was built from.
     pub(crate) parsed_source: ParsedSourceRef,
@@ -380,7 +380,7 @@ pub(crate) struct StageFrame {
     pub(crate) delivery_write: Option<TaskWriteOperation>,
 
     /// The block descriptors before the stage's own chain applied.
-    pub(crate) block_io_before: Option<IoChain>,
+    pub(crate) block_io_before: Option<DescriptorScope>,
 
     /// The node that was current before the stage started.
     pub(crate) node_before: Option<Option<NodeRef<ast::JobPipeline>>>,
@@ -508,7 +508,7 @@ pub(crate) enum EvalKind {
         /// The event block the handler's jobs run under.
         event: Event,
         /// The task's io chain the handler replaces, once the handler starts.
-        io_before: Option<IoChain>,
+        io_before: Option<DescriptorScope>,
         /// The statuses the handler restores.
         statuses: Statuses,
     },
@@ -650,7 +650,7 @@ pub(crate) struct PopulateFrame {
     pub(crate) background: bool,
 
     /// The block io chain the job launches with.
-    pub(crate) block_io: IoChain,
+    pub(crate) block_io: DescriptorScope,
 }
 
 /// One population level: a statement and the assignments in force for it.

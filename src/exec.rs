@@ -8,6 +8,9 @@ use crate::builtins::{
     builtin_run,
 };
 use crate::byte_transfer::{ByteTransfer, TransferSink};
+use crate::descriptor::{
+    BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource,
+};
 use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _, READ_BYTE_LIMIT};
 #[cfg(have_posix_spawn)]
 use crate::env_dispatch::use_posix_spawn;
@@ -25,8 +28,8 @@ use crate::fork_exec::{
 use crate::function::FunctionProperties;
 use crate::io::IoBuffer;
 use crate::io::{
-    BufferedOutputStream, DeferredOutputStream, DirectOutputStream, IoBufferfill, IoChain, IoClose,
-    IoDataRef, IoMode, IoPipe, IoStreams, OutputStream, SeparatedBuffer, SeparationType,
+    BufferedOutputStream, CapturePipe, DeferredOutputStream, DirectOutputStream, IoStreams,
+    OutputStream, SeparatedBuffer, SeparationType,
 };
 use crate::nix::isatty;
 use crate::null_terminated_array::OwningNullTerminatedArray;
@@ -39,7 +42,7 @@ use crate::proc::{
     print_exit_warning_for_jobs,
 };
 use crate::reader::{reader_run_count, restore_term_mode};
-use crate::redirection::{Dup2List, dup2_list_resolve_chain};
+use crate::redirection::Dup2List;
 use crate::task::{PipelineResultDestination, StageTask};
 use crate::task_frame::{Frame, FrameStack, FunctionCallFrame, StatementFrame};
 use crate::threads::is_forked_child;
@@ -289,12 +292,18 @@ fn can_use_posix_spawn_for_job(job: &Job, dup2s: &Dup2List) -> bool {
     !wants_terminal
 }
 
-pub(crate) fn internal_exec(vars: &EnvStack, is_repainting: bool, j: &Job, block_io: IoChain) {
+pub(crate) fn internal_exec(
+    vars: &EnvStack,
+    is_repainting: bool,
+    j: &Job,
+    block_io: DescriptorScope,
+) {
     // Do a regular launch -  but without forking first...
-    let mut all_ios = block_io;
-    if !all_ios.append_from_specs(j.processes()[0].redirection_specs(), &vars.get_pwd_slash()) {
+    let Some(all_ios) =
+        block_io.with_redirections(j.processes()[0].redirection_specs(), &vars.get_pwd_slash())
+    else {
         return;
-    }
+    };
 
     let mut blocked_signals = MaybeUninit::uninit();
     let mut blocked_signals = unsafe {
@@ -308,12 +317,13 @@ pub(crate) fn internal_exec(vars: &EnvStack, is_repainting: bool, j: &Job, block
     };
 
     // child_setup_process makes sure signals are properly set up.
-    let redirs = dup2_list_resolve_chain(&all_ios);
+    let assignment = all_ios.assignment();
+    let redirs = assignment.dup2s();
     if child_setup_process(
         None, /* not claim_tty */
         blocked_signals,
         false, /* not is_forked */
-        &redirs,
+        redirs,
     ) == 0
     {
         // Decrement SHLVL as we're removing ourselves from the shell "stack".
@@ -477,7 +487,7 @@ pub(crate) fn exec_external_command(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    proc_io_chain: &IoChain,
+    proc_io_scope: &DescriptorScope,
 ) -> LaunchResult {
     assert!(
         p.is_external() || p.is_exec(),
@@ -487,8 +497,9 @@ pub(crate) fn exec_external_command(
     let narrow_argv = p.argv().iter().map(|s| wcs2zstring(s)).collect();
     let argv = OwningNullTerminatedArray::new(narrow_argv);
 
-    // Convert our IO chain to a dup2 sequence.
-    let dup2s = dup2_list_resolve_chain(proc_io_chain);
+    // Convert our descriptor scope to a dup2 sequence.
+    let assignment = proc_io_scope.assignment();
+    let dup2s = assignment.dup2s();
 
     // Decide on pgroups - either we stay in fish's pgroup, or we set the pgroup from our leader,
     // or we become the leader.
@@ -510,10 +521,10 @@ pub(crate) fn exec_external_command(
 
     #[cfg(have_posix_spawn)]
     // Prefer to use posix_spawn, since it's faster on some systems like OS X.
-    if can_use_posix_spawn_for_job(j, &dup2s) {
+    if can_use_posix_spawn_for_job(j, dup2s) {
         let count = FORK_COUNT.fetch_add(1, Ordering::Relaxed) + 1; // spawn counts as a fork+exec
 
-        let pid = PosixSpawner::new(j, pgroup_policy, &dup2s).and_then(|mut spawner| {
+        let pid = PosixSpawner::new(j, pgroup_policy, dup2s).and_then(|mut spawner| {
             spawner.spawn(actual_cmd.as_ptr(), argv.get_mut(), envv.get_mut())
         });
         let pid = match pid {
@@ -552,7 +563,7 @@ pub(crate) fn exec_external_command(
         return Ok(());
     }
 
-    fork_child_for_process(j, p, &dup2s, pgroup_policy, |p| {
+    fork_child_for_process(j, p, dup2s, pgroup_policy, |p| {
         signal_safe_launch_process(p, &actual_cmd, &argv, &envv)
     })
 }
@@ -632,8 +643,8 @@ fn exec_task_process(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    base_io: IoChain,
-    evaluation_io: IoChain,
+    base_io: DescriptorScope,
+    evaluation_io: DescriptorScope,
     result_destination: PipelineResultDestination,
 ) -> LaunchResult {
     let (frames, source) = match &p.typ {
@@ -695,7 +706,7 @@ pub(crate) fn start_builtin_task_job(
     parsed_source: ParsedSourceRef,
     command: WString,
     argv: Vec<WString>,
-    io_chain: IoChain,
+    descriptors: DescriptorScope,
 ) -> Rc<Job> {
     let mut properties = JobProperties {
         initial_background: true,
@@ -721,19 +732,23 @@ pub(crate) fn start_builtin_task_job(
     let job = Rc::new(job);
     parser.job_add(Rc::clone(&job));
     job.mark_constructed();
-    let pipeline_result_destination = PipelineResultDestination::Enclosing(io_chain.clone());
+    let pipeline_result_destination = PipelineResultDestination::Enclosing(descriptors.clone());
     let _ = exec_task_process(
         parser,
         &job,
         &job.processes()[0],
-        io_chain,
-        IoChain::new(),
+        descriptors,
+        DescriptorScope::new(),
         pipeline_result_destination,
     );
     job
 }
 
-fn get_performer_for_builtin(p: &Process, j: &Job, io_chain: &IoChain) -> Box<ProcPerformer> {
+fn get_performer_for_builtin(
+    p: &Process,
+    j: &Job,
+    descriptors: &DescriptorScope,
+) -> Box<ProcPerformer> {
     assert!(p.evaluates_builtin(), "Process must be a builtin");
 
     // Determine if we have a "direct" redirection for stdin.
@@ -755,7 +770,7 @@ fn get_performer_for_builtin(p: &Process, j: &Job, io_chain: &IoChain) -> Box<Pr
     // Pull out some fields which we want to copy. We don't want to store the process or job in the
     // returned closure.
     let job_group = j.group.clone();
-    let io_chain = io_chain.clone();
+    let descriptors = descriptors.clone();
 
     // Be careful to not capture p or j by value, as the intent is that this may be run on another
     // thread.
@@ -766,37 +781,36 @@ fn get_performer_for_builtin(p: &Process, j: &Job, io_chain: &IoChain) -> Box<Pr
               errput_stream: Option<&mut OutputStream>| {
             let output_stream = output_stream.unwrap();
             let errput_stream = errput_stream.unwrap();
-            let out_io = io_chain.io_for_fd(STDOUT_FILENO);
-            let err_io = io_chain.io_for_fd(STDERR_FILENO);
 
             // Figure out what fd to use for the builtin's stdin.
             let mut local_builtin_stdin = Some(BorrowedFdFile::stdin());
-            if let Some(inp) = io_chain.io_for_fd(STDIN_FILENO) {
-                // An fd of -1 is treated as closing stdin.
+            if let Some(binding) = descriptors.binding(STDIN_FILENO) {
                 // Ignore fd redirections from an fd other than the
                 // standard ones. e.g. in source <&3 don't actually read from fd 3,
                 // which is internal to fish. We still respect this redirection in
                 // that we pass it on as a block IO to the code that source runs,
                 // and therefore this is not an error.
-                let fd = inp.source_fd();
-                let ignore_redirect = fd >= 3 && inp.io_mode() == IoMode::Fd;
-                if fd == -1 {
-                    local_builtin_stdin = None;
-                } else if !ignore_redirect {
-                    // Safety: the fd may in principal be closed, but this only panics on negative values.
-                    local_builtin_stdin = Some(unsafe { BorrowedFdFile::from_raw_fd(fd) });
+                let ignore_redirect =
+                    matches!(binding.origin, BindingOrigin::Alias(source) if source >= 3);
+                if !ignore_redirect {
+                    match &binding.referent {
+                        None => local_builtin_stdin = None,
+                        Some(referent) => {
+                            let fd = referent.raw_fd();
+                            // Safety: the fd may in principal be closed, but this only panics on negative values.
+                            local_builtin_stdin = Some(unsafe { BorrowedFdFile::from_raw_fd(fd) });
+                        }
+                    }
                 }
             }
 
             // Populate our IoStreams. This is a bag of information for the builtin.
-            let mut streams = IoStreams::new(output_stream, errput_stream, &io_chain);
+            let mut streams = IoStreams::new(output_stream, errput_stream, &descriptors);
             streams.job_group = job_group;
             streams.stdin_file = local_builtin_stdin;
             streams.stdin_is_directly_redirected = stdin_is_directly_redirected;
-            streams.out_is_redirected = out_io.is_some();
-            streams.err_is_redirected = err_io.is_some();
-            streams.out_is_piped = out_io.is_some_and(|io| io.io_mode() == IoMode::Pipe);
-            streams.err_is_piped = err_io.is_some_and(|io| io.io_mode() == IoMode::Pipe);
+            streams.out_is_redirected = descriptors.binding(STDOUT_FILENO).is_some();
+            streams.err_is_redirected = descriptors.binding(STDERR_FILENO).is_some();
 
             // Disallow nul bytes in the arguments, as they are not allowed in builtins.
             let mut shim_argv: Vec<&wstr> =
@@ -811,39 +825,26 @@ fn get_performer_for_builtin(p: &Process, j: &Job, io_chain: &IoChain) -> Box<Pr
 #[derive(Clone)]
 pub(crate) enum CaptureDestination {
     Descriptor(RawFd),
-    Capture(IoBuffer),
+    Buffer(IoBuffer),
     Discard,
 }
 
-/// Resolve the destinations the redirects in `io_chain` give descriptors 0 through 2.
-///
-/// A chain entry applies in order, and an `Fd` entry names the destination the source descriptor
-/// has at that point, so a cycle such as `2>&1 1>&2` resolves without following itself forever.
-pub(crate) fn captured_destinations(io_chain: &IoChain) -> [CaptureDestination; 3] {
-    let mut targets: Vec<(RawFd, CaptureDestination)> = Vec::new();
-    let lookup = |targets: &[(RawFd, CaptureDestination)], fd: RawFd| {
-        targets
-            .iter()
-            .rev()
-            .find(|(recorded_fd, _)| *recorded_fd == fd)
-            .map(|(_, destination)| destination.clone())
-            .unwrap_or(CaptureDestination::Descriptor(fd))
+/// Resolve the destinations the scope gives descriptors 0 through 2.
+pub(crate) fn captured_destinations(descriptors: &DescriptorScope) -> [CaptureDestination; 3] {
+    let destination = |fd: RawFd| match descriptors.referent(fd) {
+        None => CaptureDestination::Discard,
+        Some(FdReferent::Shell(fd)) => CaptureDestination::Descriptor(fd),
+        Some(FdReferent::Resource(FdResource::Descriptor(descriptor))) => {
+            CaptureDestination::Descriptor(descriptor.as_raw_fd())
+        }
+        Some(FdReferent::Resource(FdResource::CapturePipe(capture_pipe))) => {
+            CaptureDestination::Buffer(capture_pipe.buffer().clone())
+        }
     };
-    for io in &io_chain.0 {
-        let destination = match io.io_mode() {
-            IoMode::Close => CaptureDestination::Discard,
-            IoMode::BufferFill => {
-                CaptureDestination::Capture(io.as_bufferfill().unwrap().buffer().clone())
-            }
-            IoMode::Pipe | IoMode::File => CaptureDestination::Descriptor(io.source_fd()),
-            IoMode::Fd => lookup(&targets, io.source_fd()),
-        };
-        targets.push((io.fd(), destination));
-    }
     [
-        lookup(&targets, STDIN_FILENO),
-        lookup(&targets, STDOUT_FILENO),
-        lookup(&targets, STDERR_FILENO),
+        destination(STDIN_FILENO),
+        destination(STDOUT_FILENO),
+        destination(STDERR_FILENO),
     ]
 }
 
@@ -912,12 +913,12 @@ fn descriptor_kind(fd: RawFd) -> DescriptorKind {
 pub(crate) fn stage_output_policy(
     job: &Job,
     process: &Process,
-    io_chain: &IoChain,
+    descriptors: &DescriptorScope,
 ) -> StageOutputPolicy {
-    let [_, out, err] = captured_destinations(io_chain);
+    let [_, out, err] = captured_destinations(descriptors);
     StageOutputPolicy {
-        out: write_policy(job, process, io_chain, &out),
-        err: write_policy(job, process, io_chain, &err),
+        out: write_policy(job, process, descriptors, &out),
+        err: write_policy(job, process, descriptors, &err),
     }
 }
 
@@ -925,7 +926,7 @@ pub(crate) fn stage_output_policy(
 fn write_policy(
     job: &Job,
     process: &Process,
-    io_chain: &IoChain,
+    descriptors: &DescriptorScope,
     destination: &CaptureDestination,
 ) -> WritePolicy {
     let CaptureDestination::Descriptor(fd) = destination else {
@@ -934,7 +935,7 @@ fn write_policy(
     match descriptor_kind(*fd) {
         DescriptorKind::File => WritePolicy::Direct,
         DescriptorKind::Pipe
-            if job.is_foreground() && pipe_reader_is_process(job, process, io_chain, *fd) =>
+            if job.is_foreground() && pipe_reader_is_process(job, process, descriptors, *fd) =>
         {
             WritePolicy::Direct
         }
@@ -943,16 +944,27 @@ fn write_policy(
 }
 
 /// Return whether the pipe `fd` reads into a process the stage feeds, rather than into a task.
-fn pipe_reader_is_process(job: &Job, process: &Process, io_chain: &IoChain, fd: RawFd) -> bool {
+fn pipe_reader_is_process(
+    job: &Job,
+    process: &Process,
+    descriptors: &DescriptorScope,
+    fd: RawFd,
+) -> bool {
     if process.is_last_in_job {
         // The reader is outside this job; the stage's write operation writes the bytes with the
         // scheduler stepping it, so an unknown reader never blocks the shell.
         return false;
     }
-    let Some(output) = io_chain.io_for_fd(process.pipe_write_fd) else {
+    let Some(binding) = descriptors.binding(process.pipe_write_fd) else {
         return false;
     };
-    if output.io_mode() != IoMode::Pipe || output.source_fd() != fd {
+    if binding.origin != BindingOrigin::JobPipe {
+        return false;
+    }
+    let Some(FdReferent::Resource(FdResource::Descriptor(descriptor))) = &binding.referent else {
+        return false;
+    };
+    if descriptor.as_raw_fd() != fd {
         return false;
     }
     let Some(index) = job
@@ -972,7 +984,7 @@ fn pipe_reader_is_process(job: &Job, process: &Process, io_chain: &IoChain, fd: 
 /// Decide how the stage the current task evaluates writes its descriptors.
 pub(crate) fn current_stage_output_policy(
     parser: &Parser,
-    io_chain: &IoChain,
+    descriptors: &DescriptorScope,
 ) -> StageOutputPolicy {
     let Some((job, process_index)) = parser.current_stage_process() else {
         return StageOutputPolicy::deferred();
@@ -980,25 +992,22 @@ pub(crate) fn current_stage_output_policy(
     let Some(process) = job.processes().get(process_index) else {
         return StageOutputPolicy::deferred();
     };
-    stage_output_policy(&job, process, io_chain)
+    stage_output_policy(&job, process, descriptors)
 }
 
 /// Return the descriptors the resuming command writes through, for a resumed task.
 ///
-/// The last chain entry of each descriptor number is kept, so the continued task resolves a
-/// descriptor exactly as the resuming command does. Descriptor 0 is left out: a resume does not
-/// replace a task's descriptor input.
-pub(crate) fn resume_descriptors(io_chain: &IoChain) -> IoChain {
-    let mut entries: Vec<IoDataRef> = Vec::new();
-    for io in &io_chain.0 {
-        let fd = io.fd();
-        if fd == STDIN_FILENO {
-            continue;
-        }
-        entries.retain(|entry| entry.fd() != fd);
-        entries.push(Arc::clone(io));
-    }
-    IoChain(entries)
+/// The last binding of each descriptor number is kept, so the continued task resolves a descriptor
+/// exactly as the resuming command does. Descriptor 0 is left out: a resume does not replace a
+/// task's descriptor input.
+pub(crate) fn resume_descriptors(descriptors: &DescriptorScope) -> DescriptorScope {
+    let bindings: Vec<FdBinding> = descriptors
+        .effective_bindings()
+        .into_iter()
+        .filter(|(fd, _)| *fd != STDIN_FILENO)
+        .map(|(_, binding)| binding)
+        .collect();
+    DescriptorScope::new().push(BindingLayer::from_bindings(bindings))
 }
 
 /// The output of a builtin stage of a task, with the write segments it produces.
@@ -1010,13 +1019,16 @@ pub(crate) struct TaskBuiltinOutput {
 }
 
 impl TaskBuiltinOutput {
-    /// Capture the output of a builtin stage whose descriptors are `io_chain`, written as `policy`
-    /// decides.
-    pub(crate) fn new(io_chain: &IoChain, policy: StageOutputPolicy) -> TaskBuiltinOutput {
+    /// Capture the output of a builtin stage whose descriptors are `descriptors`, written as
+    /// `policy` decides.
+    pub(crate) fn new(
+        descriptors: &DescriptorScope,
+        policy: StageOutputPolicy,
+    ) -> TaskBuiltinOutput {
         fn output_stream(destination: &CaptureDestination, policy: WritePolicy) -> OutputStream {
             match destination {
                 CaptureDestination::Discard => OutputStream::Null,
-                CaptureDestination::Capture(buffer) => {
+                CaptureDestination::Buffer(buffer) => {
                     OutputStream::Buffered(BufferedOutputStream::new(buffer.clone()))
                 }
                 CaptureDestination::Descriptor(fd) => match policy {
@@ -1029,7 +1041,7 @@ impl TaskBuiltinOutput {
             }
         }
 
-        let [_, out_destination, err_destination] = captured_destinations(io_chain);
+        let [_, out_destination, err_destination] = captured_destinations(descriptors);
         TaskBuiltinOutput {
             out: output_stream(&out_destination, policy.out),
             err: output_stream(&err_destination, policy.err),
@@ -1050,12 +1062,12 @@ impl TaskBuiltinOutput {
             (self.out_destination, self.out),
             (self.err_destination, self.err),
         ] {
-            let (CaptureDestination::Descriptor(fd), OutputStream::Deferred(capture)) =
+            let (CaptureDestination::Descriptor(fd), OutputStream::Deferred(deferred)) =
                 (&destination, stream)
             else {
                 continue;
             };
-            let bytes = capture.into_bytes();
+            let bytes = deferred.into_bytes();
             if !bytes.is_empty() {
                 transfers.push(ByteTransfer::memory(
                     Arc::new(bytes),
@@ -1073,11 +1085,11 @@ pub(crate) fn exec_builtin_process_for_task(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    io_chain: &IoChain,
+    descriptors: &DescriptorScope,
 ) -> (ProcStatus, Vec<ByteTransfer>) {
-    let policy = stage_output_policy(j, p, io_chain);
-    let mut output = TaskBuiltinOutput::new(io_chain, policy);
-    let performer = get_performer_for_builtin(p, j, io_chain);
+    let policy = stage_output_policy(j, p, descriptors);
+    let mut output = TaskBuiltinOutput::new(descriptors, policy);
+    let performer = get_performer_for_builtin(p, j, descriptors);
     let (out_stream, err_stream) = output.streams();
     let status = performer(parser, Some(out_stream), Some(err_stream));
     p.status.set(status);
@@ -1108,8 +1120,8 @@ pub(crate) fn delivered_value_transfers(
                 TransferSink::Descriptor(pipe.as_raw_fd()),
             )]
         }
-        PipelineResultDestination::Enclosing(enclosing_chain) => {
-            let mut output = TaskBuiltinOutput::new(enclosing_chain, StageOutputPolicy::deferred());
+        PipelineResultDestination::Enclosing(enclosing_scope) => {
+            let mut output = TaskBuiltinOutput::new(enclosing_scope, StageOutputPolicy::deferred());
             {
                 let (out_stream, _) = output.streams();
                 for value in values {
@@ -1155,7 +1167,7 @@ pub(crate) struct TaskReadOperation {
     /// The read invocation whose records the task supplies.
     pub(crate) session: crate::builtins::read::ReadSession,
     /// The stage's descriptors.
-    pub(crate) io_chain: IoChain,
+    pub(crate) descriptors: DescriptorScope,
     /// The record read so far.
     pub(crate) buffer: WString,
     /// The bytes of an incomplete UTF-8 character.
@@ -1169,7 +1181,7 @@ pub(crate) struct TerminalReadOperation {
     /// The read invocation the task resumes when the job is foregrounded.
     pub(crate) session: crate::builtins::read::ReadSession,
     /// The stage's descriptors.
-    pub(crate) io_chain: IoChain,
+    pub(crate) descriptors: DescriptorScope,
 }
 
 /// Where the continued task's recorded output goes.
@@ -1177,7 +1189,7 @@ pub(crate) struct TerminalReadOperation {
 pub(crate) enum ResumeDestination {
     /// A descriptor of the resuming command.
     Descriptor(RawFd),
-    /// The command's output capture.
+    /// The command's output buffer.
     Buffer(IoBuffer),
     /// The command discards the bytes.
     Discard,
@@ -1218,9 +1230,9 @@ pub(crate) struct StdinFeed {
 pub(crate) struct ResumeOperation {
     /// The recorded descriptors and their destinations.
     pub(crate) endpoints: Vec<ResumeEndpoint>,
-    /// The captured channels and where their elements go.
-    pub(crate) captures: Vec<(ResumeDestination, IoDataRef)>,
-    /// The bytes a recorded capture puts into a descriptor destination.
+    /// The capture pipes and where their elements go.
+    pub(crate) capture_pipes: Vec<(ResumeDestination, Arc<CapturePipe>)>,
+    /// The bytes a recorded capture pipe puts into a descriptor destination.
     pub(crate) transfers: Vec<ByteTransfer>,
     /// The command's standard input when a recorded input takes it.
     pub(crate) stdin: Option<StdinFeed>,
@@ -1243,10 +1255,10 @@ pub(crate) struct PartialPipes {
 pub(crate) struct PendingStage {
     pub process_index: usize,
     /// The descriptors the stage's command writes through.
-    pub chain: IoChain,
+    pub chain: DescriptorScope,
     /// The descriptors the stage's body evaluates under: the enclosing evaluation's redirections
     /// over the stage's own.
-    pub(crate) evaluation_io: IoChain,
+    pub(crate) evaluation_io: DescriptorScope,
     /// The pipe whose reader is the stage after this one, when the job has one.
     pub(crate) output_pipe: Option<Arc<OwnedFd>>,
     pub variable_assignments: Vec<crate::proc::ConcreteAssignment>,
@@ -1254,42 +1266,70 @@ pub(crate) struct PendingStage {
 
 /// Return the descriptors a background job inherits from `block_io`.
 ///
-/// A background job does not write into the capture of the evaluation that started it, so the
-/// capture's bufferfill is not inherited.
-pub(crate) fn background_job_io(block_io: &IoChain) -> IoChain {
-    let mut inherited = IoChain::new();
-    for io in &block_io.0 {
-        if io.io_mode() != IoMode::BufferFill {
-            inherited.push(Arc::clone(io));
-        }
-    }
-    inherited
+/// A background job does not write into the capture pipe of the evaluation that started it, so the
+/// capture pipe is not inherited.
+pub(crate) fn background_job_io(block_io: &DescriptorScope) -> DescriptorScope {
+    block_io.without_capture_pipes()
 }
 
 /// Build the descriptors of one stage.
 fn process_io_chain(
     parser: &mut Parser,
     p: &Process,
-    mut chain: IoChain,
+    mut chain: DescriptorScope,
     pipes: PartialPipes,
     deferred_pipes: &PartialPipes,
-) -> Option<IoChain> {
+) -> Option<(DescriptorScope, DescriptorScope)> {
+    let mut job = DescriptorScope::new();
+    let push_binding =
+        |chain: &mut DescriptorScope, job: &mut DescriptorScope, binding: FdBinding| {
+            let layer = Arc::new(BindingLayer::from_binding(binding));
+            *chain = chain.push_shared(Arc::clone(&layer));
+            *job = job.push_shared(layer);
+        };
     if let Some(fd) = pipes.write {
-        chain.push(Arc::new(IoPipe::new_shared(p.pipe_write_fd, false, fd)));
+        push_binding(
+            &mut chain,
+            &mut job,
+            FdBinding::new(
+                p.pipe_write_fd,
+                Some(FdReferent::descriptor(fd)),
+                BindingOrigin::JobPipe,
+            ),
+        );
     }
-    if !chain.append_from_specs(p.redirection_specs(), &parser.vars().get_pwd_slash()) {
+    let (layer, ok) =
+        chain.redirection_layer(p.redirection_specs(), &parser.vars().get_pwd_slash());
+    if !ok {
         return None;
     }
+    if !layer.is_empty() {
+        let layer = Arc::new(layer);
+        chain = chain.push_shared(Arc::clone(&layer));
+        job = job.push_shared(layer);
+    }
     if let Some(fd) = pipes.read {
-        chain.push(Arc::new(IoPipe::new_shared(STDIN_FILENO, true, fd)));
+        push_binding(
+            &mut chain,
+            &mut job,
+            FdBinding::new(
+                STDIN_FILENO,
+                Some(FdReferent::descriptor(fd)),
+                BindingOrigin::JobPipe,
+            ),
+        );
     }
     for afd in [&deferred_pipes.read, &deferred_pipes.write]
         .into_iter()
         .flatten()
     {
-        chain.push(Arc::new(IoClose::new(afd.as_raw_fd())));
+        push_binding(
+            &mut chain,
+            &mut job,
+            FdBinding::closed(afd.as_raw_fd(), BindingOrigin::Redirection),
+        );
     }
-    Some(chain)
+    Some((chain, job))
 }
 
 /// Launch one stage, recording a shell-evaluated stage instead of running it.
@@ -1301,7 +1341,7 @@ pub(crate) fn launch_stage(
     parser: &mut Parser,
     j: &Job,
     p: &Process,
-    block_io: IoChain,
+    block_io: DescriptorScope,
     pipes: PartialPipes,
     deferred_pipes: &PartialPipes,
 ) -> Result<Option<PendingStage>, ()> {
@@ -1314,23 +1354,21 @@ pub(crate) fn launch_stage(
     // The descriptors the stage inherits are the task's recorded descriptors beneath the resuming
     // command's destinations and the context it is launched in; the stage's own redirections are
     // appended over all of them.
-    let table_io = parser.descriptor_table().to_io_chain();
-    let table_len = table_io.0.len();
+    let table_scope = parser.descriptor_table().to_descriptor_scope();
+    let resumed_scope = parser
+        .current_task_resumed_destinations()
+        .cloned()
+        .unwrap_or_default();
     // The stage's result belongs to the enclosing evaluation, before the destinations the resumption
     // supplies: a suspended command's result goes where its own evaluation put it.
-    let mut enclosing = IoChain(table_io.0[..table_len].to_vec());
-    enclosing.append(&block_io);
-    let mut inherited = table_io;
-    if let Some(destinations) = parser.current_task_resumed_destinations() {
-        inherited.append(destinations);
-    }
-    inherited.append(&block_io);
-    let inherited_len = inherited.0.len();
+    let enclosing = table_scope.over(&block_io);
+    let inherited = table_scope.over(&resumed_scope).over(&block_io);
     let pipeline_result_destination = match &output_pipe {
         Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
         None => PipelineResultDestination::Enclosing(enclosing),
     };
-    let chain = process_io_chain(parser, p, inherited, pipes, deferred_pipes).ok_or(())?;
+    let (chain, stage_redirections) =
+        process_io_chain(parser, p, inherited, pipes, deferred_pipes).ok_or(())?;
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {
         eprintln!(
             "DBG launch_stage '{}' chain={chain:?} task={}",
@@ -1338,8 +1376,7 @@ pub(crate) fn launch_stage(
             p.is_task_stage()
         );
     }
-    let stage_redirections = IoChain(chain.0[inherited_len..].to_vec());
-    let evaluation_io = IoChain(chain.0[table_len..].to_vec());
+    let evaluation_io = resumed_scope.over(&block_io).over(&stage_redirections);
 
     if !p.evaluates_block_statement() {
         parser.libdata_mut().exec_count += 1;
@@ -1547,12 +1584,12 @@ pub(crate) struct SubshellEvaluation {
 /// Return `Err` when the substitution breaks expansion with that status: its output exceeded the
 /// read limit, or its capture could not be taken.
 pub(crate) fn finish_subshell_capture(
-    capture: Arc<IoBufferfill>,
+    capture_pipe: Arc<CapturePipe>,
     split_output: bool,
     break_expand: bool,
     status: c_int,
 ) -> Result<SubshellEvaluation, c_int> {
-    let buffer = IoBufferfill::finish(capture);
+    let buffer = CapturePipe::finish(capture_pipe);
     if buffer.discarded() {
         return Err(STATUS_READ_TOO_MUCH);
     }
@@ -1604,19 +1641,22 @@ fn exec_subshell_internal(
 
     // IO buffer creation may fail (e.g. if we have too many open files to make a pipe), so this may
     // be null.
-    let Ok(bufferfill) = IoBufferfill::create_opts(parser.scope().read_limit, STDOUT_FILENO) else {
+    let Ok(capture_pipe) = CapturePipe::create(parser.scope().read_limit) else {
         *break_expand = true;
         return Err(STATUS_CMD_ERROR);
     };
 
-    // The substitution replaces its standard output with the capture and inherits the rest of the
-    // enclosing evaluation's descriptors.
+    // The substitution replaces its standard output with the capture pipe and inherits the rest of
+    // the enclosing evaluation's descriptors.
     let (context, _) = parser.current_task_evaluation_context();
-    let mut io_chain = context;
-    io_chain.push(bufferfill.clone());
-    let eval_res = parser.eval_with(cmd, &io_chain, job_group, BlockType::Subst);
+    let descriptors = context.push_binding(FdBinding::new(
+        STDOUT_FILENO,
+        Some(FdReferent::capture_pipe(capture_pipe.clone())),
+        BindingOrigin::Redirection,
+    ));
+    let eval_res = parser.eval_with(cmd, &descriptors, job_group, BlockType::Subst);
     let evaluation = match finish_subshell_capture(
-        bufferfill,
+        capture_pipe,
         split_output,
         eval_res.break_expand,
         eval_res.status.status_value(),

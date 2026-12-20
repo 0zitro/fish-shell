@@ -4,13 +4,14 @@ use super::prelude::*;
 use crate::byte_transfer::{
     ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
 };
+use crate::descriptor::{BindingOrigin, DescriptorScope, FdReferent, FdResource};
 use crate::exec::{
     CaptureDestination, ResumeDestination, ResumeEndpoint, ResumeOperation, StageOperation,
     StdinFeed, captured_destinations, resume_descriptors,
 };
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
-use crate::io::{IoChain, IoDataRef, IoMode};
+use crate::io::CapturePipe;
 use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_execution::OperationStep;
 use crate::parse_tree::parse_source;
@@ -368,9 +369,9 @@ fn resume_task(
     let inherited = parser
         .task(continuation)
         .and_then(|task| task.stage())
-        .map(|stage| captures_of(&stage.base_io))
+        .map(|stage| capture_pipes_of(&stage.base_io))
         .unwrap_or_default();
-    let resuming_descriptors = resume_descriptors(streams.io_chain);
+    let resuming_descriptors = resume_descriptors(streams.descriptors);
     let Some((task_id, job_id)) = parser.start_resumed_task(continuation, &resuming_descriptors)
     else {
         streams
@@ -384,7 +385,7 @@ fn resume_task(
     let use_site_assignments = resume_process_assignments(parser);
     let replacements = install_use_site_bindings(parser, task_id, &use_site_assignments);
     drive_resumed_task(parser, task_id);
-    forward_inherited_captures(&inherited, streams);
+    forward_inherited_capture_pipes(&inherited, streams);
     remove_use_site_bindings(parser, task_id, &replacements);
     let status = match parser.task_point_status(task_id) {
         Some(status) => status,
@@ -452,33 +453,37 @@ fn drive_resumed_task(parser: &mut Parser, task_id: TaskId) {
     }
 }
 
-/// Return the captured channels a chain inherits.
-fn captures_of(chain: &IoChain) -> Vec<(RawFd, IoDataRef)> {
-    chain
-        .0
-        .iter()
-        .filter(|io| io.as_bufferfill().is_some())
-        .map(|io| (io.fd(), Arc::clone(io)))
+/// Return the capture pipes a descriptor scope inherits.
+fn capture_pipes_of(descriptors: &DescriptorScope) -> Vec<(RawFd, Arc<CapturePipe>)> {
+    descriptors
+        .effective_capture_pipes()
+        .into_iter()
+        .filter_map(|binding| match binding.referent {
+            Some(FdReferent::Resource(FdResource::CapturePipe(capture_pipe))) => {
+                Some((binding.fd, capture_pipe))
+            }
+            _ => None,
+        })
         .collect()
 }
 
-/// Append the elements the continued task wrote into the captured channels it inherited.
+/// Append the elements the continued task wrote into the capture pipes it inherited.
 ///
 /// A command-form source writes its standard output and standard error into those channels, so what
 /// it appended while the resumption ran is the resuming command's output; forwarding the elements
 /// keeps the separation the writer stated.
-fn forward_inherited_captures(channels: &[(RawFd, IoDataRef)], streams: &mut IoStreams) {
-    for (fd, channel) in channels {
-        let Some(capture) = channel.as_bufferfill() else {
-            continue;
-        };
-        capture.drain_available();
+fn forward_inherited_capture_pipes(
+    capture_pipes: &[(RawFd, Arc<CapturePipe>)],
+    streams: &mut IoStreams,
+) {
+    for (fd, capture_pipe) in capture_pipes {
+        capture_pipe.drain_available();
         let target = if *fd == STDERR_FILENO {
             &mut *streams.err
         } else {
             &mut *streams.out
         };
-        for element in capture.buffer().take_elements() {
+        for element in capture_pipe.buffer().take_elements() {
             target.append_with_separation(
                 &bytes2wcstring(&element.contents),
                 element.separation,
@@ -543,14 +548,17 @@ fn pipeline_handoff(parser: &Parser, streams: &IoStreams) -> Option<PipelineHand
     }
     // The edge is the pipeline pipe the job frame created for this stage's standard output; a
     // user redirection of it uses another descriptor kind and is not a pipeline edge.
-    let edge = streams.io_chain.io_for_fd(STDOUT_FILENO)?;
-    if edge.io_mode() != IoMode::Pipe {
+    let edge = streams.descriptors.binding(STDOUT_FILENO)?;
+    if edge.origin != BindingOrigin::JobPipe {
         return None;
     }
+    let Some(FdReferent::Resource(FdResource::Descriptor(descriptor))) = &edge.referent else {
+        return None;
+    };
     Some(PipelineHandoff {
         job: job_id,
         stage: stage + 1,
-        edge: edge.source_fd(),
+        edge: descriptor.as_raw_fd(),
     })
 }
 
@@ -591,13 +599,13 @@ fn descriptor_operation(
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {
         eprintln!("DBG descriptor operation: recorded={}", descriptors.len());
     }
-    let destinations = captured_destinations(streams.io_chain);
+    let destinations = captured_destinations(streams.descriptors);
     let stdin_source = streams
         .stdin_file
         .as_ref()
         .map(|stdin| stdin.as_fd().as_raw_fd());
     let mut entries = Vec::with_capacity(descriptors.len());
-    let mut captures = Vec::new();
+    let mut capture_pipes = Vec::new();
     for (fd, (direction, channel)) in descriptors {
         let destination = match direction {
             SuspensionDirection::Out => resume_destination(streams, &destinations, fd),
@@ -607,8 +615,8 @@ fn descriptor_operation(
             SuspensionDirection::InOut => stream_destination(&destinations, false),
         };
         let shell_end = match channel {
-            RecordedChannel::Capture(channel) => {
-                captures.push((destination, channel));
+            RecordedChannel::CapturePipe(capture_pipe) => {
+                capture_pipes.push((destination, capture_pipe));
                 continue;
             }
             RecordedChannel::Descriptor(shell_end) => shell_end,
@@ -720,7 +728,7 @@ fn descriptor_operation(
     };
     ResumeOperation {
         endpoints,
-        captures,
+        capture_pipes,
         transfers: Vec::new(),
         stdin,
         job: suspension.job(),
@@ -732,7 +740,7 @@ fn descriptor_operation(
 fn transfer_sink(destination: &ResumeDestination) -> TransferSink {
     match destination {
         ResumeDestination::Descriptor(fd) => TransferSink::Descriptor(*fd),
-        ResumeDestination::Buffer(buffer) => TransferSink::Capture(buffer.clone()),
+        ResumeDestination::Buffer(buffer) => TransferSink::Buffer(buffer.clone()),
         ResumeDestination::Discard => TransferSink::Discard,
     }
 }
@@ -742,7 +750,7 @@ fn stream_destination(destinations: &[CaptureDestination; 3], stderr: bool) -> R
     let destination = &destinations[if stderr { STDERR_FILENO } else { STDOUT_FILENO } as usize];
     match destination {
         CaptureDestination::Descriptor(fd) => ResumeDestination::Descriptor(*fd),
-        CaptureDestination::Capture(buffer) => ResumeDestination::Buffer(buffer.clone()),
+        CaptureDestination::Buffer(buffer) => ResumeDestination::Buffer(buffer.clone()),
         CaptureDestination::Discard => ResumeDestination::Discard,
     }
 }
@@ -758,7 +766,7 @@ fn resume_destination(
         // command writes that stream to its standard output.
         STDIN_FILENO | STDOUT_FILENO => stream_destination(destinations, false),
         STDERR_FILENO => stream_destination(destinations, true),
-        _ => match streams.io_chain.resolve_fd(fd) {
+        _ => match streams.descriptors.resolve_fd(fd) {
             Some(fd) => ResumeDestination::Descriptor(fd),
             None => ResumeDestination::Discard,
         },
@@ -776,7 +784,7 @@ fn resume_source(streams: &IoStreams, fd: RawFd) -> Option<RawFd> {
             .as_ref()
             .map(|stdin| stdin.as_fd().as_raw_fd());
     }
-    streams.io_chain.resolve_fd(fd)
+    streams.descriptors.resolve_fd(fd)
 }
 
 /// Advance the operation that moves a descriptor-only suspension's recorded bytes.
@@ -795,12 +803,9 @@ pub(crate) fn step_resume_operation(
         // A recorded capture's elements reach their destination before the recorded descriptors
         // move, and a capture's pipe is read here so the elements its producer already wrote are
         // ordered before them.
-        for (destination, channel) in &operation.captures {
-            let Some(capture) = channel.as_bufferfill() else {
-                continue;
-            };
-            capture.drain_available();
-            let elements = capture.buffer().take_elements();
+        for (destination, capture_pipe) in &operation.capture_pipes {
+            capture_pipe.drain_available();
+            let elements = capture_pipe.buffer().take_elements();
             if elements.is_empty() {
                 continue;
             }

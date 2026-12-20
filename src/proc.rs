@@ -6,12 +6,13 @@ use crate::task::TaskId;
 use crate::{
     ast,
     common::{WSL, is_windows_subsystem_for_linux},
+    descriptor::{DescriptorScope, FdReferent, FdResource},
     env::Statuses,
     event::{self, Event},
     flog::flogf,
     function::FunctionProperties,
     global_safety::RelaxedAtomicBool,
-    io::{IoChain, IoDataRef},
+    io::CapturePipe,
     job_group::{JobGroup, MaybeJobId},
     parse_tree::NodeRef,
     parse_tree::ParsedSourceRef,
@@ -687,14 +688,14 @@ pub enum SuspensionResolution {
 /// its other copies leave it in.
 /// The shell's end of one recorded channel of a suspension.
 ///
-/// The channel keeps the kind of destination it records: a pipe carries bytes, while a capture keeps
-/// the elements the shell wrote with their separation.
+/// The channel keeps the kind of destination it records: a pipe carries bytes, while a capture pipe
+/// keeps the elements the shell wrote with their separation.
 #[derive(Clone)]
 pub enum RecordedChannel {
     /// The shell's end of a pipe.
     Descriptor(Arc<OwnedFd>),
     /// The elements the shell wrote, with the separation it stated for each.
-    Capture(IoDataRef),
+    CapturePipe(Arc<CapturePipe>),
 }
 
 struct SuspensionPayload {
@@ -770,12 +771,12 @@ impl SuspensionRecord {
             );
     }
 
-    /// Record the captured elements for `descriptor_fd`.
-    pub fn record_capture(
+    /// Record the capture pipe for `descriptor_fd`.
+    pub fn record_capture_pipe(
         &self,
         descriptor_fd: RawFd,
         direction: SuspensionDirection,
-        capture: IoDataRef,
+        capture_pipe: Arc<CapturePipe>,
     ) {
         self.payload
             .descriptors
@@ -783,7 +784,7 @@ impl SuspensionRecord {
             .expect("the suspension descriptor lock is not poisoned")
             .insert(
                 descriptor_fd,
-                (direction, RecordedChannel::Capture(capture)),
+                (direction, RecordedChannel::CapturePipe(capture_pipe)),
             );
     }
 
@@ -1264,7 +1265,7 @@ impl Job {
     }
 
     /// Run ourselves. Returning once we complete or stop.
-    pub fn continue_job(&self, parser: &mut Parser, block_io: Option<&IoChain>) {
+    pub fn continue_job(&self, parser: &mut Parser, block_io: Option<&DescriptorScope>) {
         flogf!(
             proc_job_run,
             "Run job %d (%s), %s, %s",
@@ -1437,7 +1438,11 @@ static JOB_CONTROL_MODE: AtomicU8 = AtomicU8::new(JobControl::Interactive as u8)
 /// Notify the user about stopped or terminated jobs, and delete completed jobs from the job list.
 /// If `interactive` is set, allow removing interactive jobs; otherwise skip them.
 /// Return whether text was printed to stdout.
-pub fn job_reap(parser: &mut Parser, interactive: bool, block_io: Option<&IoChain>) -> bool {
+pub fn job_reap(
+    parser: &mut Parser,
+    interactive: bool,
+    block_io: Option<&DescriptorScope>,
+) -> bool {
     // Early out for the common case that there are no jobs.
     if parser.jobs().is_empty() {
         return false;
@@ -1903,7 +1908,7 @@ pub(crate) fn drain_forwarded_statuses(parser: &mut Parser) -> bool {
 pub(crate) fn process_mark_finished_children(
     parser: &mut Parser,
     block_ok: bool,
-    block_io: Option<&IoChain>,
+    block_io: Option<&DescriptorScope>,
 ) {
     // A detached process's carried children are another process's; their statuses arrive on the
     // channel before the wait decision, so a status already reported is acted on.
@@ -2010,7 +2015,7 @@ pub(crate) fn process_mark_finished_children(
                     proc.status().status_value()
                 );
 
-                block_io.map(bufferfill_read_finished_process_output);
+                block_io.map(capture_pipe_read_finished_process_output);
             } else {
                 assert!(status.stopped() || status.continued());
                 flogf!(
@@ -2029,23 +2034,23 @@ pub(crate) fn process_mark_finished_children(
     }
 }
 
-fn bufferfill_read_finished_process_output(block_io: &IoChain) {
-    let Some(stdout) = block_io.io_for_fd(STDOUT_FILENO) else {
-        return;
-    };
-    let Some(stdout) = stdout.as_bufferfill() else {
-        return;
-    };
-    stdout.read_all_available();
+fn capture_pipe_read_finished_process_output(block_io: &DescriptorScope) {
+    if let Some(FdReferent::Resource(FdResource::CapturePipe(capture_pipe))) = block_io
+        .binding(STDOUT_FILENO)
+        .and_then(|binding| binding.referent.as_ref())
+    {
+        capture_pipe.read_all_available();
+    }
 }
 
-/// Collect the output completed external processes wrote into a capture.
-pub(crate) fn collect_finished_process_output(block_io: &IoChain) {
-    bufferfill_read_finished_process_output(block_io);
-    if let Some(stderr) = block_io.io_for_fd(STDERR_FILENO)
-        && let Some(stderr) = stderr.as_bufferfill()
+/// Collect the output completed external processes wrote into a capture pipe.
+pub(crate) fn collect_finished_process_output(block_io: &DescriptorScope) {
+    capture_pipe_read_finished_process_output(block_io);
+    if let Some(FdReferent::Resource(FdResource::CapturePipe(stderr_capture_pipe))) = block_io
+        .binding(STDERR_FILENO)
+        .and_then(|binding| binding.referent.as_ref())
     {
-        stderr.read_all_available();
+        stderr_capture_pipe.read_all_available();
     }
 }
 
@@ -2155,7 +2160,7 @@ fn call_job_summary(parser: &mut Parser, cmd: &wstr) {
     let event = Event::generic(L!("fish_job_summary").to_owned());
     let b = parser.push_block(Block::event_block(event));
     let saved_status = parser.last_statuses();
-    parser.eval(cmd, &IoChain::new());
+    parser.eval(cmd, &DescriptorScope::new());
     parser.set_last_statuses(saved_status);
     parser.pop_block(b);
 }

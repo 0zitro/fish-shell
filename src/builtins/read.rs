@@ -536,7 +536,7 @@ impl ReadSession {
             argv: args.iter().map(|arg| (*arg).to_owned()).collect(),
             var_ptr: 0,
             stdin_fd: streams
-                .io_chain
+                .descriptors
                 .resolve_fd(STDIN_FILENO)
                 .unwrap_or_else(|| streams.stdin_fd()),
         })
@@ -825,7 +825,7 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
         Ok(session) => session,
         Err(result) => return result,
     };
-    let io_chain = streams.io_chain.clone();
+    let descriptors = streams.descriptors.clone();
 
     let terminal_read = session.stdin_is_tty()
         && !session.opts.split_null
@@ -834,8 +834,10 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
             .and_then(|id| parser.job_with_internal_id(id))
             .is_some_and(|job| !job.is_foreground());
     if terminal_read {
-        let operation =
-            StageOperation::TerminalRead(Box::new(TerminalReadOperation { session, io_chain }));
+        let operation = StageOperation::TerminalRead(Box::new(TerminalReadOperation {
+            session,
+            descriptors,
+        }));
         parser.set_task_operation(parser.current_task_id(), operation);
         return Ok(SUCCESS);
     }
@@ -847,7 +849,7 @@ pub fn read(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
 
     let operation = StageOperation::Read(Box::new(TaskReadOperation {
         session,
-        io_chain,
+        descriptors,
         buffer: WString::new(),
         unconsumed: vec![],
         nbytes: 0,

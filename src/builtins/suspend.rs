@@ -1,8 +1,9 @@
 //! Implementation of the `suspend` builtin.
 
 use super::prelude::*;
+use crate::descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent};
 use crate::fds::{heightenize_fd, make_autoclose_pipes, wopen_cloexec};
-use crate::io::{IoBufferfill, IoChain, IoFile, IoPipe};
+use crate::io::CapturePipe;
 use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_tree::parse_source;
 use crate::proc::{
@@ -22,7 +23,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 /// The descriptor layout a `--fd` binding creates.
-enum BindingBackend {
+enum FdSpecBackend {
     Pipe,
     Inherit {
         path: WString,
@@ -35,31 +36,31 @@ enum BindingBackend {
     },
 }
 
-impl BindingBackend {
+impl FdSpecBackend {
     /// The direction a binding of this backend takes when the specification omits one.
     fn default_direction(&self) -> SuspensionDirection {
         match self {
-            BindingBackend::Pipe => SuspensionDirection::Out,
-            BindingBackend::Inherit { .. }
-            | BindingBackend::Pty
-            | BindingBackend::Socketpair
-            | BindingBackend::Pair { .. } => SuspensionDirection::InOut,
+            FdSpecBackend::Pipe => SuspensionDirection::Out,
+            FdSpecBackend::Inherit { .. }
+            | FdSpecBackend::Pty
+            | FdSpecBackend::Socketpair
+            | FdSpecBackend::Pair { .. } => SuspensionDirection::InOut,
         }
     }
 }
 
 /// One descriptor beyond the standard ones that the command form suspends.
-struct FdBinding {
+struct FdSpec {
     /// The descriptor of the suspended pipeline.
     fd: RawFd,
     /// The direction of that descriptor in the suspended pipeline.
     direction: SuspensionDirection,
     /// The backend that creates or opens the descriptor.
-    backend: BindingBackend,
+    backend: FdSpecBackend,
 }
 
 /// Why a `--fd` specification is not accepted.
-pub enum FdBindingError {
+pub enum FdSpecError {
     /// The specification does not match `FD[:DIRECTION][=BACKEND]`.
     Malformed,
     /// The descriptor is one of 0, 1 or 2, which the command form suspends already.
@@ -75,20 +76,20 @@ pub enum FdBindingError {
 }
 
 impl TryFrom<&wstr> for SuspensionDirection {
-    type Error = FdBindingError;
+    type Error = FdSpecError;
 
     fn try_from(text: &wstr) -> Result<Self, Self::Error> {
         match text {
             text if text == L!("in") => Ok(SuspensionDirection::In),
             text if text == L!("out") => Ok(SuspensionDirection::Out),
             text if text == L!("inout") => Ok(SuspensionDirection::InOut),
-            _ => Err(FdBindingError::Malformed),
+            _ => Err(FdSpecError::Malformed),
         }
     }
 }
 
 /// Parse one `--fd` specification, `FD[:DIRECTION][=BACKEND]`.
-fn parse_fd_binding(specification: &wstr) -> Result<FdBinding, FdBindingError> {
+fn parse_fd_binding(specification: &wstr) -> Result<FdSpec, FdSpecError> {
     let (descriptor_text, backend_text) = match specification.find_char('=') {
         Some(equals) => (
             specification.slice_to(equals),
@@ -106,17 +107,17 @@ fn parse_fd_binding(specification: &wstr) -> Result<FdBinding, FdBindingError> {
     };
 
     let Ok(fd) = fish_wcstol(fd_text) else {
-        return Err(FdBindingError::Malformed);
+        return Err(FdSpecError::Malformed);
     };
     let Ok(fd) = RawFd::try_from(fd) else {
-        return Err(FdBindingError::Malformed);
+        return Err(FdSpecError::Malformed);
     };
     if fd <= STDERR_FILENO {
-        return Err(FdBindingError::StandardDescriptor);
+        return Err(FdSpecError::StandardDescriptor);
     }
 
     let backend = match backend_text {
-        None => BindingBackend::Pipe,
+        None => FdSpecBackend::Pipe,
         Some(backend_text) => parse_binding_backend(backend_text)?,
     };
 
@@ -126,20 +127,20 @@ fn parse_fd_binding(specification: &wstr) -> Result<FdBinding, FdBindingError> {
     };
 
     match &backend {
-        BindingBackend::Pipe => {
+        FdSpecBackend::Pipe => {
             if direction == SuspensionDirection::InOut {
-                return Err(FdBindingError::InoutWithoutBackend);
+                return Err(FdSpecError::InoutWithoutBackend);
             }
         }
-        BindingBackend::Pty | BindingBackend::Socketpair => {
+        FdSpecBackend::Pty | FdSpecBackend::Socketpair => {
             if direction != SuspensionDirection::InOut {
-                return Err(FdBindingError::DirectionUnsupported);
+                return Err(FdSpecError::DirectionUnsupported);
             }
         }
-        BindingBackend::Inherit { .. } | BindingBackend::Pair { .. } => {}
+        FdSpecBackend::Inherit { .. } | FdSpecBackend::Pair { .. } => {}
     }
 
-    Ok(FdBinding {
+    Ok(FdSpec {
         fd,
         direction,
         backend,
@@ -147,23 +148,23 @@ fn parse_fd_binding(specification: &wstr) -> Result<FdBinding, FdBindingError> {
 }
 
 /// Parse the backend part of a `--fd` specification.
-fn parse_binding_backend(text: &wstr) -> Result<BindingBackend, FdBindingError> {
+fn parse_binding_backend(text: &wstr) -> Result<FdSpecBackend, FdSpecError> {
     if text == L!("pty") {
-        return Ok(BindingBackend::Pty);
+        return Ok(FdSpecBackend::Pty);
     }
     if text == L!("socketpair") {
-        return Ok(BindingBackend::Socketpair);
+        return Ok(FdSpecBackend::Socketpair);
     }
     if let Some(descriptors) = text.strip_prefix(L!("pair:")) {
         return parse_pair_backend(descriptors);
     }
     let Some(path) = text.strip_prefix(L!("inherit:")) else {
-        return Err(FdBindingError::UnknownBackend);
+        return Err(FdSpecError::UnknownBackend);
     };
     if path.is_empty() {
-        return Err(FdBindingError::Malformed);
+        return Err(FdSpecError::Malformed);
     }
-    Ok(BindingBackend::Inherit {
+    Ok(FdSpecBackend::Inherit {
         path: path.to_owned(),
     })
 }
@@ -181,21 +182,21 @@ fn descriptor_is_open(fd: RawFd) -> bool {
 }
 
 /// Parse the two descriptor numbers of a `pair:S:D` backend.
-fn parse_pair_backend(text: &wstr) -> Result<BindingBackend, FdBindingError> {
+fn parse_pair_backend(text: &wstr) -> Result<FdSpecBackend, FdSpecError> {
     let Some(colon) = text.find_char(':') else {
-        return Err(FdBindingError::InvalidPairDescriptor);
+        return Err(FdSpecError::InvalidPairDescriptor);
     };
     let Ok(source_descriptor) = fish_wcstol(text.slice_to(colon)) else {
-        return Err(FdBindingError::InvalidPairDescriptor);
+        return Err(FdSpecError::InvalidPairDescriptor);
     };
     let Ok(destination_descriptor) = fish_wcstol(text.slice_from(colon + 1)) else {
-        return Err(FdBindingError::InvalidPairDescriptor);
+        return Err(FdSpecError::InvalidPairDescriptor);
     };
     let (Ok(source_descriptor), Ok(destination_descriptor)) = (
         RawFd::try_from(source_descriptor),
         RawFd::try_from(destination_descriptor),
     ) else {
-        return Err(FdBindingError::InvalidPairDescriptor);
+        return Err(FdSpecError::InvalidPairDescriptor);
     };
     if source_descriptor <= STDERR_FILENO
         || destination_descriptor <= STDERR_FILENO
@@ -203,9 +204,9 @@ fn parse_pair_backend(text: &wstr) -> Result<BindingBackend, FdBindingError> {
         || !descriptor_is_open(source_descriptor)
         || !descriptor_is_open(destination_descriptor)
     {
-        return Err(FdBindingError::InvalidPairDescriptor);
+        return Err(FdSpecError::InvalidPairDescriptor);
     }
-    Ok(BindingBackend::Pair {
+    Ok(FdSpecBackend::Pair {
         source_descriptor,
         destination_descriptor,
     })
@@ -236,7 +237,7 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
 
     let mut force = false;
     let mut print_help = false;
-    let mut bindings: Vec<FdBinding> = Vec::new();
+    let mut bindings: Vec<FdSpec> = Vec::new();
     let mut w = WGetopter::new(shortopts, longopts, argv);
     while let Some(c) = w.next_opt() {
         match c {
@@ -253,42 +254,42 @@ pub fn suspend(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr])
                         }
                         bindings.push(binding);
                     }
-                    Err(FdBindingError::Malformed) => {
+                    Err(FdSpecError::Malformed) => {
                         streams.err.appendln(&wgettext_fmt!(
                             "suspend: %s: expected FD[:in|out|inout][=BACKEND]",
                             specification
                         ));
                         return Err(STATUS_INVALID_ARGS);
                     }
-                    Err(FdBindingError::StandardDescriptor) => {
+                    Err(FdSpecError::StandardDescriptor) => {
                         streams.err.appendln(&wgettext_fmt!(
                             "suspend: %s: standard descriptors are suspended already",
                             specification
                         ));
                         return Err(STATUS_INVALID_ARGS);
                     }
-                    Err(FdBindingError::InoutWithoutBackend) => {
+                    Err(FdSpecError::InoutWithoutBackend) => {
                         streams.err.appendln(&wgettext_fmt!(
                             "suspend: %s: inout requires a backend",
                             specification
                         ));
                         return Err(STATUS_INVALID_ARGS);
                     }
-                    Err(FdBindingError::UnknownBackend) => {
+                    Err(FdSpecError::UnknownBackend) => {
                         streams.err.appendln(&wgettext_fmt!(
                             "suspend: %s: unknown backend",
                             specification
                         ));
                         return Err(STATUS_INVALID_ARGS);
                     }
-                    Err(FdBindingError::InvalidPairDescriptor) => {
+                    Err(FdSpecError::InvalidPairDescriptor) => {
                         streams.err.appendln(&wgettext_fmt!(
                             "suspend: %s: invalid pair descriptor",
                             specification
                         ));
                         return Err(STATUS_INVALID_ARGS);
                     }
-                    Err(FdBindingError::DirectionUnsupported) => {
+                    Err(FdSpecError::DirectionUnsupported) => {
                         streams.err.appendln(&wgettext_fmt!(
                             "suspend: %s: direction unsupported by backend",
                             specification
@@ -444,7 +445,7 @@ fn suspend_command_pipeline(
     parser: &mut Parser,
     streams: &mut IoStreams,
     source_words: &[&wstr],
-    bindings: &[FdBinding],
+    bindings: &[FdSpec],
 ) -> BuiltinResult {
     let source = join_strings(source_words, ' ');
 
@@ -460,39 +461,55 @@ fn suspend_command_pipeline(
         perror_nix("pipe", nix::Error::last());
         return Err(STATUS_CMD_ERROR);
     };
-    let Ok(stdout_capture) = IoBufferfill::create_opts(0, STDOUT_FILENO) else {
+    let Ok(stdout_capture_pipe) = CapturePipe::create(0) else {
         perror_nix("pipe", nix::Error::last());
         return Err(STATUS_CMD_ERROR);
     };
-    let Ok(stderr_capture) = IoBufferfill::create_opts(0, STDERR_FILENO) else {
+    let Ok(stderr_capture_pipe) = CapturePipe::create(0) else {
         perror_nix("pipe", nix::Error::last());
         return Err(STATUS_CMD_ERROR);
     };
 
-    let mut io_chain = IoChain::new();
-    io_chain.push(Arc::new(IoPipe::new(STDIN_FILENO, true, stdin_pipe.read)));
-    io_chain.push(stdout_capture.clone());
-    io_chain.push(stderr_capture.clone());
+    let mut scope = DescriptorScope::new();
+    scope = scope.push_binding(FdBinding::new(
+        STDIN_FILENO,
+        Some(FdReferent::descriptor(Arc::new(stdin_pipe.read))),
+        BindingOrigin::Redirection,
+    ));
+    scope = scope.push_binding(FdBinding::new(
+        STDOUT_FILENO,
+        Some(FdReferent::capture_pipe(Arc::clone(&stdout_capture_pipe))),
+        BindingOrigin::Redirection,
+    ));
+    scope = scope.push_binding(FdBinding::new(
+        STDERR_FILENO,
+        Some(FdReferent::capture_pipe(Arc::clone(&stderr_capture_pipe))),
+        BindingOrigin::Redirection,
+    ));
 
     // The source writes through the shell's streams when it is shell code, so its standard output
     // and standard error are recorded as captured elements, which keep the separation of each
-    // element. An external process in the source writes through the capture's descriptor and its
-    // bytes are inferred elements, exactly as in a command substitution.
+    // element. An external process in the source writes through the capture pipe's descriptor and
+    // its bytes are inferred elements, exactly as in a command substitution.
     let suspension = Arc::new(SuspensionRecord::new(SuspensionForm::Command));
     suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::In, stdin_pipe.write);
-    suspension.record_capture(STDOUT_FILENO, SuspensionDirection::Out, stdout_capture);
-    suspension.record_capture(STDERR_FILENO, SuspensionDirection::Out, stderr_capture);
+    suspension.record_capture_pipe(STDOUT_FILENO, SuspensionDirection::Out, stdout_capture_pipe);
+    suspension.record_capture_pipe(STDERR_FILENO, SuspensionDirection::Out, stderr_capture_pipe);
 
     for binding in bindings {
         match &binding.backend {
-            BindingBackend::Pipe => {
+            FdSpecBackend::Pipe => {
                 let Ok(pipes) = make_autoclose_pipes() else {
                     perror_nix("pipe", nix::Error::last());
                     return Err(STATUS_CMD_ERROR);
                 };
                 match binding.direction {
                     SuspensionDirection::Out => {
-                        io_chain.push(Arc::new(IoPipe::new(binding.fd, false, pipes.write)));
+                        scope = scope.push_binding(FdBinding::new(
+                            binding.fd,
+                            Some(FdReferent::descriptor(Arc::new(pipes.write))),
+                            BindingOrigin::Redirection,
+                        ));
                         suspension.record_descriptor(
                             binding.fd,
                             SuspensionDirection::Out,
@@ -500,7 +517,11 @@ fn suspend_command_pipeline(
                         );
                     }
                     SuspensionDirection::In => {
-                        io_chain.push(Arc::new(IoPipe::new(binding.fd, true, pipes.read)));
+                        scope = scope.push_binding(FdBinding::new(
+                            binding.fd,
+                            Some(FdReferent::descriptor(Arc::new(pipes.read))),
+                            BindingOrigin::Redirection,
+                        ));
                         suspension.record_descriptor(
                             binding.fd,
                             SuspensionDirection::In,
@@ -510,7 +531,7 @@ fn suspend_command_pipeline(
                     SuspensionDirection::InOut => panic!("pipe binding rejects inout"),
                 }
             }
-            BindingBackend::Inherit { path } => {
+            FdSpecBackend::Inherit { path } => {
                 let flags = match binding.direction {
                     SuspensionDirection::In => OFlag::O_RDONLY,
                     SuspensionDirection::Out => OFlag::O_WRONLY,
@@ -522,9 +543,13 @@ fn suspend_command_pipeline(
                         .appendln(&wgettext_fmt!("suspend: %s: cannot open", &path));
                     return Err(STATUS_CMD_ERROR);
                 };
-                io_chain.push(Arc::new(IoFile::new(binding.fd, file)));
+                scope = scope.push_binding(FdBinding::new(
+                    binding.fd,
+                    Some(FdReferent::descriptor(Arc::new(OwnedFd::from(file)))),
+                    BindingOrigin::Redirection,
+                ));
             }
-            BindingBackend::Pty => {
+            FdSpecBackend::Pty => {
                 let Ok(pty) = openpty(None, None) else {
                     perror_nix("openpty", nix::Error::last());
                     return Err(STATUS_CMD_ERROR);
@@ -535,10 +560,14 @@ fn suspend_command_pipeline(
                 let Ok(master) = heightenize_fd(pty.master, false) else {
                     return Err(STATUS_CMD_ERROR);
                 };
-                io_chain.push(Arc::new(IoPipe::new(binding.fd, false, slave)));
+                scope = scope.push_binding(FdBinding::new(
+                    binding.fd,
+                    Some(FdReferent::descriptor(Arc::new(slave))),
+                    BindingOrigin::Redirection,
+                ));
                 suspension.record_descriptor(binding.fd, SuspensionDirection::InOut, master);
             }
-            BindingBackend::Socketpair => {
+            FdSpecBackend::Socketpair => {
                 let Ok((source_endpoint, record_endpoint)) = UnixStream::pair() else {
                     perror_nix("socketpair", nix::Error::last());
                     return Err(STATUS_CMD_ERROR);
@@ -551,14 +580,18 @@ fn suspend_command_pipeline(
                 else {
                     return Err(STATUS_CMD_ERROR);
                 };
-                io_chain.push(Arc::new(IoPipe::new(binding.fd, false, source_endpoint)));
+                scope = scope.push_binding(FdBinding::new(
+                    binding.fd,
+                    Some(FdReferent::descriptor(Arc::new(source_endpoint))),
+                    BindingOrigin::Redirection,
+                ));
                 suspension.record_descriptor(
                     binding.fd,
                     SuspensionDirection::InOut,
                     record_endpoint,
                 );
             }
-            BindingBackend::Pair {
+            FdSpecBackend::Pair {
                 source_descriptor,
                 destination_descriptor,
             } => {
@@ -578,11 +611,11 @@ fn suspend_command_pipeline(
                 ) else {
                     return Err(STATUS_CMD_ERROR);
                 };
-                io_chain.push(Arc::new(IoPipe::new(
+                scope = scope.push_binding(FdBinding::new(
                     binding.fd,
-                    binding.direction == SuspensionDirection::In,
-                    source_endpoint,
-                )));
+                    Some(FdReferent::descriptor(Arc::new(source_endpoint))),
+                    BindingOrigin::Redirection,
+                ));
                 suspension.record_descriptor(binding.fd, binding.direction, destination_endpoint);
             }
         }
@@ -598,7 +631,7 @@ fn suspend_command_pipeline(
         parsed_source,
         source.clone(),
         vec![L!("eval").to_owned(), source],
-        io_chain,
+        scope,
     );
     suspension.record_job(job.internal_job_id);
     let handle = parser.add_suspension(Arc::clone(&suspension));

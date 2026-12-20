@@ -31,6 +31,7 @@ use crate::{
         CompleteFlags, Completion, CompletionList, CompletionRequestOptions, ReplacementScope,
         WantsEscaping, WantsSuffix, WillReplaceToken, complete, complete_load, sort_and_prioritize,
     },
+    descriptor::DescriptorScope,
     editable_line::{Edit, EditableLine, line_at_cursor, range_of_line_at_cursor},
     env::{EnvMode, EnvStack, Environment, Statuses},
     env_dispatch::{
@@ -60,7 +61,6 @@ use crate::{
         InputEventQueuer as _, LONG_READ_TIMEOUT, QueryResponse, QueryResultEvent, ReadlineCmd,
         RecurrentQuery, TerminalQuery, stop_query,
     },
-    io::IoChain,
     key::ViewportPosition,
     kill::{kill_add, kill_replace, kill_yank, kill_yank_rotate},
     nix::isatty,
@@ -801,7 +801,11 @@ impl<'a> Reader<'a> {
 
 /// Read commands from \c fd until encountering EOF.
 /// The fd is not closed.
-pub fn reader_read(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
+pub fn reader_read(
+    parser: &mut Parser,
+    fd: RawFd,
+    descriptors: &DescriptorScope,
+) -> Result<(), ErrorCode> {
     // If reader_read is called recursively through the '.' builtin, we need to preserve
     // is_interactive. This, and signal handler setup is handled by
     // proc_push_interactive/proc_pop_interactive.
@@ -814,7 +818,7 @@ pub fn reader_read(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), E
         read_i(parser);
         Ok(())
     } else {
-        read_ni(parser, fd, io)
+        read_ni(parser, fd, descriptors)
     };
 
     // If the exit command was called in a script, only exit the script, not the program.
@@ -925,9 +929,9 @@ fn read_i(parser: &mut Parser) {
 
 /// Read commands from the file non-interactively and evaluate them in the reading task's native
 /// evaluation.
-fn read_ni(parser: &mut Parser, fd: RawFd, io: &IoChain) -> Result<(), ErrorCode> {
+fn read_ni(parser: &mut Parser, fd: RawFd, descriptors: &DescriptorScope) -> Result<(), ErrorCode> {
     let s = read_file_contents(parser, fd)?;
-    match parser.eval_wstr(s, io, None, BlockType::Top) {
+    match parser.eval_wstr(s, descriptors, None, BlockType::Top) {
         Ok(_) => Ok(()),
         Err(msg) => {
             eprintf!("%s", msg);
@@ -2743,7 +2747,7 @@ impl<'a> Reader<'a> {
         let mut scoped_tty = TtyHandoff::new(reader_save_screen_state);
         scoped_tty.disable_tty_protocols();
 
-        self.parser.eval(cmd, &IoChain::new());
+        self.parser.eval(cmd, &DescriptorScope::new());
         self.parser.set_last_statuses(last_statuses);
     }
 
@@ -6525,7 +6529,7 @@ fn reader_run_command(parser: &mut Parser, cmd: &wstr) -> EvalRes {
     term_donate(false);
 
     let time_before = Instant::now();
-    let eval_res = parser.eval(cmd, &IoChain::new());
+    let eval_res = parser.eval(cmd, &DescriptorScope::new());
     job_reap(parser, true, None);
 
     // Update the execution duration iff a command is requested for execution

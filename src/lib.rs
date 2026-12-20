@@ -18,6 +18,7 @@ pub mod autoload;
 pub mod builtins;
 pub mod byte_transfer;
 pub mod complete;
+pub mod descriptor;
 pub mod detach;
 pub mod editable_line;
 pub mod env;

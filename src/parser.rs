@@ -5,6 +5,7 @@ use crate::{
     builtins::STATUS_ILLEGAL_CMD,
     common::{CancelChecker, PROFILING_ACTIVE},
     complete::CompletionList,
+    descriptor::{BindingLayer, DescriptorScope},
     env::{
         EnvMode, EnvSetMode, EnvStack, EnvStackSetResult, Environment,
         FISH_TERMINAL_COLOR_THEME_VAR, Statuses,
@@ -14,7 +15,6 @@ use crate::{
     fd_ready_set::{FdReadySet, Readiness, Timeout, poll_fd_ready_or_hangup},
     fds::{BEST_O_SEARCH, open_dir},
     flog, flogf, function,
-    io::IoChain,
     job_group::MaybeJobId,
     operation_context::{EXPANSION_LIMIT_DEFAULT, OperationContext},
     parse_constants::{
@@ -628,14 +628,14 @@ impl Parser {
         }
     }
 
-    pub fn eval(&mut self, cmd: &wstr, io: &IoChain) -> EvalRes {
-        self.eval_with(cmd, io, None, BlockType::Top)
+    pub fn eval(&mut self, cmd: &wstr, descriptors: &DescriptorScope) -> EvalRes {
+        self.eval_with(cmd, descriptors, None, BlockType::Top)
     }
 
     /// Evaluate the expressions contained in cmd.
     ///
     /// \param cmd the string to evaluate
-    /// \param io io redirections to perform on all started jobs
+    /// \param descriptors the descriptor scope the evaluation reads
     /// \param job_group if set, the job group to give to spawned jobs.
     /// \param block_type The type of block to push on the block stack, which must be either 'top'
     /// or 'subst'.
@@ -643,13 +643,13 @@ impl Parser {
     pub fn eval_with(
         &mut self,
         cmd: &wstr,
-        io: &IoChain,
+        descriptors: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> EvalRes {
         // Parse the source into a tree, if we can.
         if let Some(ps) = self.parse_eval_source(cmd) {
-            return self.eval_parsed_source(&ps, io, job_group, block_type);
+            return self.eval_parsed_source(&ps, descriptors, job_group, block_type);
         }
 
         let break_expand = true;
@@ -713,7 +713,7 @@ impl Parser {
     pub fn eval_parsed_source(
         &mut self,
         ps: &ParsedSourceRef,
-        io: &IoChain,
+        descriptors: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> EvalRes {
@@ -721,7 +721,7 @@ impl Parser {
         let job_list = ps.top_job_list();
         if !job_list.is_empty() {
             // Execute the top job list.
-            self.eval_node(&job_list, io, job_group, block_type)
+            self.eval_node(&job_list, descriptors, job_group, block_type)
         } else {
             let status = ProcStatus::from_exit_code(self.last_status());
             EvalRes {
@@ -736,12 +736,12 @@ impl Parser {
     pub fn eval_wstr(
         &mut self,
         src: WString,
-        io: &IoChain,
+        descriptors: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> Result<EvalRes, WString> {
         let ps = self.parse_file_source(&src)?;
-        Ok(self.eval_parsed_source(&ps, io, job_group, block_type))
+        Ok(self.eval_parsed_source(&ps, descriptors, job_group, block_type))
     }
 
     /// Record that a file evaluation started.
@@ -758,7 +758,7 @@ impl Parser {
         &mut self,
         src: WString,
         filename: Arc<WString>,
-        io: &IoChain,
+        descriptors: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
     ) -> Result<EvalRes, WString> {
         let _interactive_push = self.push_scope(|s| s.is_interactive = false);
@@ -766,7 +766,7 @@ impl Parser {
         let _filename_push = self.current_filename.scoped_replace(Some(filename));
 
         self.enter_file_evaluation();
-        let ret = self.eval_wstr(src, io, job_group, BlockType::Top);
+        let ret = self.eval_wstr(src, descriptors, job_group, BlockType::Top);
         self.leave_file_evaluation();
 
         self.pop_block(sb);
@@ -854,7 +854,7 @@ impl Parser {
     pub fn eval_node<T: Node>(
         &mut self,
         node: &NodeRef<T>,
-        block_io: &IoChain,
+        block_io: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> EvalRes {
@@ -874,7 +874,7 @@ impl Parser {
     fn eval_node_inner<T: Node>(
         &mut self,
         node: &NodeRef<T>,
-        block_io: &IoChain,
+        block_io: &DescriptorScope,
         job_group: Option<&JobGroupRef>,
         block_type: BlockType,
     ) -> EvalRes {
@@ -1392,28 +1392,25 @@ impl Parser {
     pub(crate) fn start_resumed_task(
         &mut self,
         continuation: TaskId,
-        resuming_descriptors: &IoChain,
+        resuming_descriptors: &DescriptorScope,
     ) -> Option<(TaskId, Option<InternalJobId>)> {
         let task_id = continuation;
         let job_id = {
             let task = self.task_mut(task_id)?;
-            let mut task_descriptors = IoChain::new();
-            for io in &resuming_descriptors.0 {
-                if io.fd() != libc::STDIN_FILENO {
-                    task_descriptors.push(Arc::clone(io));
-                }
-            }
+            let task_descriptors = DescriptorScope::new().push(BindingLayer::from_bindings(
+                resuming_descriptors
+                    .effective_bindings()
+                    .into_iter()
+                    .filter(|(fd, _)| *fd != libc::STDIN_FILENO)
+                    .map(|(_, binding)| binding)
+                    .collect(),
+            ));
             task.descriptors_mut()
                 .record_resumed_descriptors(&task_descriptors);
-            let destinations = IoChain(
-                task_descriptors
-                    .0
-                    .iter()
-                    .filter(|io| io.as_bufferfill().is_some())
-                    .map(Arc::clone)
-                    .collect(),
-            );
-            if !destinations.0.is_empty() {
+            let capture_bindings = task_descriptors.effective_capture_pipes();
+            if !capture_bindings.is_empty() {
+                let destinations =
+                    DescriptorScope::new().push(BindingLayer::from_bindings(capture_bindings));
                 task.set_resumed_destinations(&destinations);
             }
             let _ = task.transition_lifecycle_to(TaskLifecycle::Runnable);
@@ -1888,7 +1885,7 @@ impl Parser {
     }
 
     /// Return the block descriptors and job group of the current task's evaluation.
-    pub(crate) fn current_task_evaluation_context(&self) -> (IoChain, Option<JobGroupRef>) {
+    pub(crate) fn current_task_evaluation_context(&self) -> (DescriptorScope, Option<JobGroupRef>) {
         let task = self.current_task();
         (task.block_io().clone(), task.job_group().cloned())
     }
@@ -1899,7 +1896,7 @@ impl Parser {
     /// the task, so a suspension retains the context its continuation reads.
     pub(crate) fn set_current_task_evaluation_context(
         &mut self,
-        block_io: IoChain,
+        block_io: DescriptorScope,
         job_group: Option<JobGroupRef>,
     ) {
         self.current_task_mut()
@@ -1946,7 +1943,7 @@ impl Parser {
     }
 
     /// Return the resuming command's destinations for the current task's evaluation.
-    pub(crate) fn current_task_resumed_destinations(&self) -> Option<&IoChain> {
+    pub(crate) fn current_task_resumed_destinations(&self) -> Option<&DescriptorScope> {
         self.current_task().resumed_destinations()
     }
 
@@ -1954,13 +1951,12 @@ impl Parser {
     /// task's recorded descriptors beneath the resuming command's destinations and the evaluation's
     /// own redirections, so redirections and captures the evaluation builds stay over the resumption's
     /// destinations.
-    pub(crate) fn evaluation_chain(&self, context: &IoChain) -> IoChain {
-        let mut chain = self.descriptor_table().to_io_chain();
+    pub(crate) fn evaluation_scope(&self, context: &DescriptorScope) -> DescriptorScope {
+        let mut scope = self.descriptor_table().to_descriptor_scope();
         if let Some(destinations) = self.current_task_resumed_destinations() {
-            chain.append(destinations);
+            scope = scope.over(destinations);
         }
-        chain.append(context);
-        chain
+        scope.over(context)
     }
 
     /// Remove the current task's frame stack for evaluation.
@@ -1989,17 +1985,16 @@ impl Parser {
         };
         task.descriptors_mut()
             .descriptor_table_mut()
-            .record_from_chain(&stage.base_io);
+            .record_from_scope(&stage.base_io);
         // A stage task evaluates at one block level below the task that launched it.
         task.blocks_mut().push(Block::scope_block(BlockType::Top));
         *task.frames_mut() = frames;
-        let mut block_io = IoChain::new();
-        for io in &stage.base_io.0 {
-            if io.as_bufferfill().is_some() {
-                block_io.push(Arc::clone(io));
-            }
+        let capture_bindings = stage.base_io.effective_capture_pipes();
+        let mut block_io = DescriptorScope::new();
+        if !capture_bindings.is_empty() {
+            block_io = block_io.push(BindingLayer::from_bindings(capture_bindings));
         }
-        block_io.append(&stage.evaluation_io);
+        block_io = block_io.over(&stage.evaluation_io);
         let job_group = stage.job_group.clone();
         task.set_stage(stage);
         task.set_evaluation_context(block_io, job_group);
@@ -3192,9 +3187,10 @@ mod tests {
     use super::{CancelBehavior, Parser};
     use crate::{
         ast::{self, Ast, JobList, Kind, Node, Traversal, is_same_node},
+        descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent},
         env::EnvStack,
         expand::ExpandFlags,
-        io::{IoBufferfill, IoChain},
+        io::CapturePipe,
         parse_constants::{
             ParseErrorCode, ParseIssue, ParseTokenType, ParseTreeFlags, StatementDecoration,
         },
@@ -4237,7 +4233,7 @@ mod tests {
         let parser = &mut TestParser::new().suppressing_stderr();
         parser.eval(
             L!("function recursive ; recursive ; end ; recursive; "),
-            &IoChain::new(),
+            &DescriptorScope::new(),
         );
 
         parser.eval(
@@ -4245,7 +4241,7 @@ mod tests {
                 "function recursive1 ; recursive2 ; end ; ",
                 "function recursive2 ; recursive1 ; end ; recursive1; ",
             )),
-            &IoChain::new(),
+            &DescriptorScope::new(),
         );
     }
 
@@ -4259,7 +4255,7 @@ mod tests {
         } = TestParser::new().suppressing_stderr();
         macro_rules! validate {
             ($cmd:expr, $result:expr) => {
-                parser.eval($cmd, &IoChain::new());
+                parser.eval($cmd, &DescriptorScope::new());
                 let exit_status = parser.last_status();
                 assert_eq!(exit_status, parser.last_status());
             };
@@ -4285,7 +4281,7 @@ mod tests {
         let parser = &mut TestParser::new().suppressing_stderr();
         parser.eval(
             L!("function '' ; echo fail; exit 42 ; end ; ''"),
-            &IoChain::new(),
+            &DescriptorScope::new(),
         );
     }
 
@@ -4306,7 +4302,7 @@ mod tests {
     }
 
     fn test_1_cancellation(parser: &mut Parser, src: &wstr) {
-        let filler = IoBufferfill::create().unwrap();
+        let capture_pipe = CapturePipe::create(0).unwrap();
         let delay = Duration::from_millis(100);
         #[allow(clippy::unnecessary_cast)]
         let thread = unsafe { libc::pthread_self() } as usize;
@@ -4317,10 +4313,13 @@ mod tests {
                 libc::pthread_kill(thread as libc::pthread_t, SIGINT);
             }
         });
-        let mut io = IoChain::new();
-        io.push(filler.clone());
+        let io = DescriptorScope::new().push_binding(FdBinding::new(
+            libc::STDOUT_FILENO,
+            Some(FdReferent::capture_pipe(Arc::clone(&capture_pipe))),
+            BindingOrigin::Redirection,
+        ));
         let res = parser.eval(src, &io);
-        let buffer = IoBufferfill::finish(filler);
+        let buffer = CapturePipe::finish(capture_pipe);
         assert_eq!(
             buffer.len(),
             0,

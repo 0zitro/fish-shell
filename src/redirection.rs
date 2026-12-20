@@ -1,6 +1,5 @@
 //! This file supports specifying and applying redirections.
 
-use crate::io::IoChain;
 use crate::prelude::*;
 use crate::wutil::fish_wcstoi;
 use nix::fcntl::OFlag;
@@ -88,21 +87,6 @@ impl RedirectionSpec {
 
 pub type RedirectionSpecList = Vec<RedirectionSpec>;
 
-/// Produce a dup_fd_list_t from an io_chain. This may not be called before fork().
-/// The result contains the list of fd actions (dup2 and close), as well as the list
-/// of fds opened.
-pub fn dup2_list_resolve_chain(io_chain: &IoChain) -> Dup2List {
-    let mut result = Dup2List { actions: vec![] };
-    for io in &io_chain.0 {
-        if io.source_fd() < 0 {
-            result.add_close(io.fd());
-        } else {
-            result.add_dup2(io.source_fd(), io.fd());
-        }
-    }
-    result
-}
-
 impl Dup2List {
     pub fn new() -> Self {
         Default::default()
@@ -127,29 +111,5 @@ impl Dup2List {
             src: fd,
             target: -1,
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::io::{IoChain, IoClose, IoFd};
-    use crate::redirection::dup2_list_resolve_chain;
-    use std::sync::Arc;
-
-    #[test]
-    fn test_dup2s() {
-        let mut chain = IoChain::new();
-        chain.push(Arc::new(IoClose::new(17)));
-        chain.push(Arc::new(IoFd::new(3, 19)));
-        let list = dup2_list_resolve_chain(&chain);
-        assert_eq!(list.get_actions().len(), 2);
-
-        let act1 = list.get_actions()[0];
-        assert_eq!(act1.src, 17);
-        assert_eq!(act1.target, -1);
-
-        let act2 = list.get_actions()[1];
-        assert_eq!(act2.src, 19);
-        assert_eq!(act2.target, 3);
     }
 }

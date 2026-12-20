@@ -103,7 +103,7 @@ pub fn source(parser: &mut Parser, streams: &mut IoStreams, args: &mut [&wstr]) 
             .current_filename
             .scoped_replace(Some(func_filename.clone()));
         parser.vars().set_argv(argv_list, parser.is_repainting());
-        let retval = reader_read(parser, fd, streams.io_chain);
+        let retval = reader_read(parser, fd, streams.descriptors);
         parser.pop_block(sb);
         retval
     };

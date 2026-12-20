@@ -3,7 +3,7 @@
 //! A transfer has a source and a sink. A descriptor source is read only when it is ready, and a
 //! descriptor-to-descriptor transfer is `splice`: the kernel pipe is then the transfer buffer, so
 //! the machine keeps no user-space copy of the stream. A memory source is written with `write`, and
-//! a capture sink appends the chunk. A step moves at most `PIPE_BUF` bytes, the largest write a pipe
+//! a buffer sink appends the chunk. A step moves at most `PIPE_BUF` bytes, the largest write a pipe
 //! accepts atomically, so a sink that cannot take a whole chunk is resumed from the remainder the
 //! machine retains. The remainder exists only where the kernel cannot splice the pair.
 
@@ -35,8 +35,8 @@ pub(crate) enum TransferSource {
 pub(crate) enum TransferSink {
     /// A descriptor.
     Descriptor(RawFd),
-    /// The command's output capture.
-    Capture(IoBuffer),
+    /// The command's output buffer.
+    Buffer(IoBuffer),
     /// The bytes are dropped.
     Discard,
 }
@@ -151,7 +151,7 @@ impl ByteTransfer {
                     Err(error) => Some(failed(error)),
                 }
             }
-            (TransferSource::Memory { bytes, offset }, TransferSink::Capture(buffer)) => {
+            (TransferSource::Memory { bytes, offset }, TransferSink::Buffer(buffer)) => {
                 if *offset == bytes.len() {
                     return Some(TransferStep::Complete);
                 }
@@ -176,7 +176,7 @@ impl ByteTransfer {
                     splice_step(source_fd, sink_fd, fallback, carry)
                 }
             }
-            (TransferSource::Descriptor(source_fd), TransferSink::Capture(buffer)) => {
+            (TransferSource::Descriptor(source_fd), TransferSink::Buffer(buffer)) => {
                 read_step(*source_fd, |bytes| {
                     buffer.append(bytes, SeparationType::Inferred)
                 })

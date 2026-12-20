@@ -584,7 +584,7 @@ pub fn builtin_print_help(parser: &mut Parser, streams: &mut IoStreams, cmd: &ws
     let cmd = sprintf!("__fish_print_help %s ", &name_esc);
     let res = parser.eval_with(
         &cmd,
-        streams.io_chain,
+        streams.descriptors,
         streams.job_group.as_ref(),
         BlockType::Top,
     );

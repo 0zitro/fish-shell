@@ -1099,9 +1099,7 @@ pub fn test(parser: &mut Parser, streams: &mut IoStreams, argv: &mut [&wstr]) ->
 mod tests {
     use super::test as builtin_test;
     use crate::{
-        builtins::prelude::*,
-        io::{IoChain, OutputStream},
-        tests::prelude::*,
+        builtins::prelude::*, descriptor::DescriptorScope, io::OutputStream, tests::prelude::*,
     };
     use fish_widestring::str2wcstring;
 
@@ -1124,8 +1122,8 @@ mod tests {
         let mut argv = argv.iter().map(|s| s.as_ref()).collect::<Vec<_>>();
         let mut out = OutputStream::Null;
         let mut err = OutputStream::Null;
-        let io_chain = IoChain::new();
-        let mut streams = IoStreams::new(&mut out, &mut err, &io_chain);
+        let descriptors = DescriptorScope::new();
+        let mut streams = IoStreams::new(&mut out, &mut err, &descriptors);
 
         let result = builtin_test(parser, &mut streams, &mut argv).builtin_status_code();
 
@@ -1152,8 +1150,8 @@ mod tests {
 
         let mut out = OutputStream::Null;
         let mut err = OutputStream::Null;
-        let io_chain = IoChain::new();
-        let mut streams = IoStreams::new(&mut out, &mut err, &io_chain);
+        let descriptors = DescriptorScope::new();
+        let mut streams = IoStreams::new(&mut out, &mut err, &descriptors);
 
         let args1 = &mut [L!("["), L!("foo")];
         assert_eq!(

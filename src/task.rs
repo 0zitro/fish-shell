@@ -7,12 +7,14 @@
 //! in the same slot.
 
 use crate::ast;
+use crate::descriptor::{
+    BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource,
+};
 use crate::env::EnvStack;
 use crate::event::EventHandler;
 use crate::exec::StageOperation;
 use crate::fd_ready_set::Readiness;
 use crate::function::{FunctionProperties, FunctionStore};
-use crate::io::{IoChain, IoClose, IoFd, IoMode};
 use crate::parse_tree::{NodeRef, ParsedSourceRef};
 use crate::parser::{Block, BlockId, ScopedData};
 use crate::prelude::*;
@@ -100,44 +102,6 @@ struct DescriptorTableEntries {
     closed: Vec<RawFd>,
 }
 
-/// What a descriptor context binds for one descriptor.
-enum DescriptorBinding {
-    /// The context owns this descriptor.
-    Owned(Arc<OwnedFd>),
-    /// The context leaves the descriptor at the shell's descriptor of this number.
-    Shell(RawFd),
-    /// The context closes the descriptor.
-    Closed,
-}
-
-/// Return what `chain` binds for `fd`: the chain's redirections followed from `fd` down to a
-/// descriptor it owns, a descriptor of the shell, or a close.
-///
-/// An in-memory destination is not a descriptor, so it binds nothing for a table.
-fn chain_binding(chain: &IoChain, fd: RawFd) -> Option<DescriptorBinding> {
-    let mut current = fd;
-    for _ in 0..64 {
-        let Some(io) = chain.io_for_fd(current) else {
-            return Some(DescriptorBinding::Shell(current));
-        };
-        match io.io_mode() {
-            IoMode::Close => return Some(DescriptorBinding::Closed),
-            IoMode::BufferFill => return None,
-            IoMode::Pipe | IoMode::File => {
-                return Some(match io.shared_source_fd() {
-                    Some(descriptor) => DescriptorBinding::Owned(descriptor),
-                    None => DescriptorBinding::Shell(io.source_fd()),
-                });
-            }
-            IoMode::Fd if io.source_fd() == current => {
-                return Some(DescriptorBinding::Shell(current));
-            }
-            IoMode::Fd => current = io.source_fd(),
-        }
-    }
-    Some(DescriptorBinding::Shell(fd))
-}
-
 impl DescriptorTable {
     /// Return the descriptor recorded for `fd`.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -217,22 +181,22 @@ impl DescriptorTable {
         )
     }
 
-    /// Record the descriptors `chain` binds.
+    /// Record the descriptors `scope` binds.
     ///
-    /// The chain is a descriptor context: the descriptors a task inherits from the job that
-    /// launched it, or the descriptors a resume supplies. A descriptor the chain owns is recorded
-    /// as that descriptor, shared with the chain; a descriptor the chain leaves at its own number
+    /// The scope is a descriptor context: the descriptors a task inherits from the job that
+    /// launched it, or the descriptors a resume supplies. A descriptor the scope owns is recorded
+    /// as that descriptor, shared with the scope; a descriptor the scope leaves at its own number
     /// stops being recorded, so a stage launched from the table inherits the shell's; a descriptor
-    /// the chain aliases to another shell descriptor is duplicated; a descriptor the chain closes
-    /// is recorded as closed.
-    pub fn record_from_chain(&mut self, chain: &IoChain) {
-        for io in &chain.0 {
-            let fd = io.fd();
-            match chain_binding(chain, fd) {
-                Some(DescriptorBinding::Owned(descriptor)) => self.insert(fd, descriptor),
-                Some(DescriptorBinding::Shell(source)) if source == fd => self.remove(fd),
-                Some(DescriptorBinding::Shell(source)) => {
-                    // SAFETY: `dup` only reads the descriptor table; a descriptor the chain names
+    /// the scope aliases to another shell descriptor is duplicated; a descriptor the scope closes
+    /// is recorded as closed. A capture is an in-process destination, not a descriptor the task
+    /// records.
+    pub fn record_from_scope(&mut self, scope: &DescriptorScope) {
+        for (fd, binding) in scope.effective_bindings() {
+            match binding.referent {
+                None => self.close(fd),
+                Some(FdReferent::Shell(source)) if source == fd => self.remove(fd),
+                Some(FdReferent::Shell(source)) => {
+                    // SAFETY: `dup` only reads the descriptor table; a descriptor the scope names
                     // but the shell has closed makes `dup` fail without dereferencing anything.
                     let source = unsafe { BorrowedFd::borrow_raw(source) };
                     match nix::unistd::dup(source) {
@@ -240,27 +204,32 @@ impl DescriptorTable {
                         Err(_) => self.remove(fd),
                     }
                 }
-                Some(DescriptorBinding::Closed) => self.close(fd),
-                // An in-memory destination is part of the context, not of the task's descriptors.
-                None => (),
+                Some(FdReferent::Resource(FdResource::Descriptor(descriptor))) => {
+                    self.insert(fd, descriptor);
+                }
+                Some(FdReferent::Resource(FdResource::CapturePipe(_))) => (),
             }
         }
     }
 
-    /// Return a chain that redirects every recorded descriptor to its source descriptor, so a
+    /// Return the scope that redirects every recorded descriptor to its source descriptor, so a
     /// process stage inherits the table without duplicating its descriptors.
-    pub fn to_io_chain(&self) -> IoChain {
-        let mut chain = IoChain::new();
+    pub fn to_descriptor_scope(&self) -> DescriptorScope {
+        let mut layer = BindingLayer::new();
         for (fd, descriptor) in self.entries() {
             let source_fd = descriptor.as_raw_fd();
             if source_fd != fd {
-                chain.push(Arc::new(IoFd::new(fd, source_fd)));
+                layer.push(FdBinding::new(
+                    fd,
+                    Some(FdReferent::descriptor(Arc::clone(descriptor))),
+                    BindingOrigin::Redirection,
+                ));
             }
         }
         for fd in &self.0.closed {
-            chain.push(Arc::new(IoClose::new(*fd)));
+            layer.push(FdBinding::closed(*fd, BindingOrigin::Redirection));
         }
-        chain
+        DescriptorScope::new().push(layer)
     }
 }
 
@@ -281,13 +250,13 @@ pub(crate) struct TaskDescriptors {
 
 impl TaskDescriptors {
     /// Record the resuming command's descriptors on the task for the continuation about to run.
-    pub(crate) fn record_resumed_descriptors(&mut self, chain: &IoChain) {
+    pub(crate) fn record_resumed_descriptors(&mut self, scope: &DescriptorScope) {
         assert!(
             self.own_descriptors.is_none(),
             "a task runs one resumption at a time"
         );
         self.own_descriptors = Some(self.descriptor_table.clone());
-        self.descriptor_table.record_from_chain(chain);
+        self.descriptor_table.record_from_scope(scope);
     }
 
     /// Restore the task's own descriptors when the continuation parks or finishes.
@@ -339,17 +308,17 @@ pub(crate) enum PipelineResultDestination {
     /// The pipe whose reader is the stage after the command.
     Pipe(Arc<OwnedFd>),
     /// The descriptors of the enclosing evaluation.
-    Enclosing(IoChain),
+    Enclosing(DescriptorScope),
 }
 
 /// The job stage a scheduled task evaluates.
 #[derive(Clone)]
 pub(crate) struct StageTask {
     /// The descriptors the task inherits from the job that launched it.
-    pub(crate) base_io: IoChain,
+    pub(crate) base_io: DescriptorScope,
 
     /// The redirections the stage's own command applies over the inherited descriptors.
-    pub(crate) evaluation_io: IoChain,
+    pub(crate) evaluation_io: DescriptorScope,
 
     /// The job whose stage this task is.
     pub(crate) job: InternalJobId,
@@ -405,13 +374,13 @@ pub(crate) struct Task {
     /// The task's descriptors are its table; this chain holds only the redirections the evaluation
     /// itself applies. A job launch composes the two, so a resume that replaces the table reaches
     /// every later statement while the evaluation's own redirections stay.
-    block_io: IoChain,
+    block_io: DescriptorScope,
     /// The resuming command's destinations for the task's evaluation, while the continuation runs.
     ///
     /// They are composed beneath the evaluation context, so redirections and captures the continuation
     /// builds stay over them; a descriptor stays a descriptor and an in-memory destination stays an
     /// in-memory destination, so the element separation a writer states survives.
-    resumed_destinations: Option<IoChain>,
+    resumed_destinations: Option<DescriptorScope>,
     /// The job group nested jobs reuse.
     job_group: Option<JobGroupRef>,
     /// The scoped evaluation data of this task's evaluation.
@@ -449,7 +418,7 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            block_io: IoChain::new(),
+            block_io: DescriptorScope::new(),
             resumed_destinations: None,
             job_group: None,
             scoped_data: ScopedCell::new(ScopedData::default()),
@@ -479,7 +448,7 @@ impl Task {
             delivered_values: None,
             pending_stage_delivery: None,
             identity: None,
-            block_io: IoChain::new(),
+            block_io: DescriptorScope::new(),
             resumed_destinations: None,
             job_group: None,
             scoped_data: ScopedCell::new(source.scoped_data.get()),
@@ -652,7 +621,7 @@ impl Task {
     }
 
     /// Return the block descriptors the task's evaluation writes through.
-    pub fn block_io(&self) -> &IoChain {
+    pub fn block_io(&self) -> &DescriptorScope {
         &self.block_io
     }
 
@@ -665,18 +634,22 @@ impl Task {
     ///
     /// A frame that changes either records the previous value for completion restore and updates
     /// the task, so a suspension retains the context its continuation reads.
-    pub fn set_evaluation_context(&mut self, block_io: IoChain, job_group: Option<JobGroupRef>) {
+    pub fn set_evaluation_context(
+        &mut self,
+        block_io: DescriptorScope,
+        job_group: Option<JobGroupRef>,
+    ) {
         self.block_io = block_io;
         self.job_group = job_group;
     }
 
     /// Record the resuming command's destinations for the task's evaluation.
-    pub fn set_resumed_destinations(&mut self, chain: &IoChain) {
+    pub fn set_resumed_destinations(&mut self, chain: &DescriptorScope) {
         self.resumed_destinations = Some(chain.clone());
     }
 
     /// Return the resuming command's destinations for the task's evaluation.
-    pub fn resumed_destinations(&self) -> Option<&IoChain> {
+    pub fn resumed_destinations(&self) -> Option<&DescriptorScope> {
         self.resumed_destinations.as_ref()
     }
 
@@ -1119,10 +1092,10 @@ mod tests {
         DescriptorTable, DescriptorWait, Scheduler, Task, TaskId, TaskLifecycle, TaskTable,
         WaitCondition, WaitReason,
     };
+    use crate::descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent};
     use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _};
     use crate::fd_ready_set::Readiness;
     use crate::fds::make_autoclose_pipes;
-    use crate::io::{IoChain, IoClose, IoFd, IoMode, IoPipe};
     use crate::proc::InternalJobId;
     use crate::tests::prelude::*;
     use fish_widestring::L;
@@ -1277,7 +1250,7 @@ mod tests {
         );
         let _ = parser.eval(
             L!("function task_probe_function; echo parent; end"),
-            &IoChain::new(),
+            &DescriptorScope::new(),
         );
 
         let task_id = parser.create_task();
@@ -1386,19 +1359,24 @@ mod tests {
     fn test_descriptor_table_records_a_chain() {
         let pipes = make_autoclose_pipes().expect("a pipe");
         let write_fd = pipes.write.as_raw_fd();
-        let mut chain = IoChain::new();
-        chain.push(Arc::new(IoPipe::new(1, false, pipes.write)));
-        chain.push(Arc::new(IoFd::new(2, 1)));
+        let write = Arc::new(pipes.write);
+        let mut scope = DescriptorScope::new().push_binding(FdBinding::new(
+            1,
+            Some(FdReferent::descriptor(Arc::clone(&write))),
+            BindingOrigin::JobPipe,
+        ));
+        let referent = scope.referent(1);
+        scope = scope.push_binding(FdBinding::new(2, referent, BindingOrigin::Alias(1)));
 
         let mut table = DescriptorTable::default();
-        table.record_from_chain(&chain);
+        table.record_from_scope(&scope);
         assert_eq!(table.get(1).unwrap().as_raw_fd(), write_fd);
         assert_eq!(table.get(2).unwrap().as_raw_fd(), write_fd);
 
-        let launch = table.to_io_chain();
-        assert_eq!(launch.io_for_fd(1).unwrap().source_fd(), write_fd);
-        assert_eq!(launch.io_for_fd(2).unwrap().source_fd(), write_fd);
-        assert!(launch.io_for_fd(0).is_none());
+        let launch = table.to_descriptor_scope();
+        assert_eq!(launch.resolve_fd(1), Some(write_fd));
+        assert_eq!(launch.resolve_fd(2), Some(write_fd));
+        assert!(launch.binding(0).is_none());
     }
 
     #[test]
@@ -1407,11 +1385,20 @@ mod tests {
         // closes; a descriptor it leaves at the shell's own number stops being recorded.
         let pipes = make_autoclose_pipes().expect("a pipe");
         let write_fd = pipes.write.as_raw_fd();
-        let mut chain = IoChain::new();
-        chain.push(Arc::new(IoPipe::new(1, false, pipes.write)));
-        chain.push(Arc::new(IoFd::new(2, 1)));
-        chain.push(Arc::new(IoFd::new(3, 3)));
-        chain.push(Arc::new(IoClose::new(9)));
+        let write = Arc::new(pipes.write);
+        let mut scope = DescriptorScope::new().push_binding(FdBinding::new(
+            1,
+            Some(FdReferent::descriptor(Arc::clone(&write))),
+            BindingOrigin::JobPipe,
+        ));
+        let referent = scope.referent(1);
+        scope = scope.push_binding(FdBinding::new(2, referent, BindingOrigin::Alias(1)));
+        scope = scope.push_binding(FdBinding::new(
+            3,
+            Some(FdReferent::shell(3)),
+            BindingOrigin::Alias(3),
+        ));
+        scope = scope.push_binding(FdBinding::closed(9, BindingOrigin::Redirection));
 
         let mut table = DescriptorTable::default();
         table.insert(
@@ -1422,19 +1409,18 @@ mod tests {
             3,
             Arc::new(make_autoclose_pipes().expect("the reset pipe").write),
         );
-        table.record_from_chain(&chain);
+        table.record_from_scope(&scope);
 
         assert_eq!(table.get(1).unwrap().as_raw_fd(), write_fd);
         assert_eq!(table.get(2).unwrap().as_raw_fd(), write_fd);
         assert!(table.get(3).is_none());
         assert!(table.get(9).is_none());
 
-        let launch = table.to_io_chain();
+        let launch = table.to_descriptor_scope();
         assert!(
             launch
-                .0
-                .iter()
-                .any(|io| { io.io_mode() == IoMode::Close && io.fd() == 9 })
+                .binding(9)
+                .is_some_and(|binding| binding.referent.is_none())
         );
     }
 

@@ -285,8 +285,8 @@ pub fn main() {
 }
 
 fn throwing_main() -> i32 {
+    use crate::descriptor::DescriptorScope;
     use crate::io::FdOutputStream;
-    use crate::io::IoChain;
     use crate::io::OutputStream::Fd;
     use libc::{STDERR_FILENO, STDOUT_FILENO};
 
@@ -305,8 +305,8 @@ fn throwing_main() -> i32 {
 
     let mut out = Fd(FdOutputStream::new(STDOUT_FILENO));
     let mut err = Fd(FdOutputStream::new(STDERR_FILENO));
-    let io_chain = IoChain::new();
-    let streams = &mut IoStreams::new(&mut out, &mut err, &io_chain);
+    let descriptors = DescriptorScope::new();
+    let streams = &mut IoStreams::new(&mut out, &mut err, &descriptors);
 
     let mut continuous_mode = false;
     let mut verbose = false;

@@ -754,7 +754,7 @@ impl FunctionProperties {
 #[cfg(test)]
 mod tests {
     use super::FunctionFrame;
-    use crate::io::IoChain;
+    use crate::descriptor::DescriptorScope;
     use crate::prelude::*;
     use crate::tests::prelude::*;
     use fish_widestring::L;
@@ -768,7 +768,7 @@ mod tests {
         let mut parser = TestParser::new();
         let _ = parser.eval(
             L!("function task_function_probe; echo parent; end"),
-            &IoChain::new(),
+            &DescriptorScope::new(),
         );
         let parent_props = parser
             .functions()

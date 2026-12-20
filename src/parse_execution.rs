@@ -14,6 +14,7 @@ use crate::{
     byte_transfer::{ByteTransfer, TransferFailure, TransferStep},
     common::{get_program_name, valid_var_name},
     complete::CompletionReceiver,
+    descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent},
     env::{
         EnvMode, EnvStackSetResult, EnvVar, Environment as _, READ_BYTE_LIMIT, Statuses,
         handle_env_return,
@@ -37,9 +38,7 @@ use crate::{
     flog::flog,
     flogf, function,
     input::{DecodeState, InvalidPolicy, decode_utf8},
-    io::{
-        FdOutputStream, IoBufferfill, IoChain, IoPipe, IoStreams, OutputStream, StringOutputStream,
-    },
+    io::{CapturePipe, FdOutputStream, IoStreams, OutputStream, StringOutputStream},
     job_group::JobGroup,
     operation_context::OperationContext,
     parse_constants::{
@@ -116,7 +115,7 @@ pub struct ExecutionContext {
 
     /// The block IO chain.
     /// For example, in `begin; foo ; end < file.txt` this would have the 'file.txt' IO.
-    block_io: IoChain,
+    block_io: DescriptorScope,
 
     /// The job group nested jobs reuse.
     pub(crate) job_group: Option<crate::proc::JobGroupRef>,
@@ -303,7 +302,7 @@ enum JobStep {
 impl ExecutionContext {
     /// Construct a context in preparation for evaluating a node in a tree, with the given block_io.
     /// The execution context may access the parser and parent job group (if any) through ctx.
-    pub fn new(pstree: ParsedSourceRef, block_io: IoChain) -> Self {
+    pub fn new(pstree: ParsedSourceRef, block_io: DescriptorScope) -> Self {
         Self {
             pstree,
             cancel_signal: None,
@@ -513,8 +512,8 @@ impl ExecutionContext {
                             // A task's exec starts the command as a process stage and discards the
                             // task's evaluation.
                             let process = &frame.job.processes()[0];
-                            let chain = ctx.parser().evaluation_chain(&frame.block_io);
-                            if exec_external_command(ctx.parser(), &frame.job, process, &chain)
+                            let scope = ctx.parser().evaluation_scope(&frame.block_io);
+                            if exec_external_command(ctx.parser(), &frame.job, process, &scope)
                                 .is_err()
                             {
                                 process.mark_aborted_before_launch();
@@ -818,8 +817,8 @@ impl ExecutionContext {
             }
             let parser = ctx.parser();
             let is_repainting = parser.is_repainting();
-            let chain = parser.evaluation_chain(&frame.block_io);
-            internal_exec(parser.vars(), is_repainting, &frame.job, chain);
+            let scope = parser.evaluation_scope(&frame.block_io);
+            internal_exec(parser.vars(), is_repainting, &frame.job, scope);
             let status = if frame.job.flags().negate { 0 } else { 1 };
             ctx.parser().set_last_statuses(Statuses::just(status));
         }
@@ -859,7 +858,7 @@ impl ExecutionContext {
     }
 
     /// Record the block descriptors the execution writes through on the task that owns them.
-    fn set_block_io(&mut self, ctx: &mut OperationContext<'_>, block_io: IoChain) {
+    fn set_block_io(&mut self, ctx: &mut OperationContext<'_>, block_io: DescriptorScope) {
         self.block_io = block_io;
         let job_group = self.job_group.clone();
         ctx.parser()
@@ -954,7 +953,7 @@ impl ExecutionContext {
                     None => {
                         let context = self.block_io.clone();
                         PipelineResultDestination::Enclosing(
-                            ctx.parser().evaluation_chain(&context),
+                            ctx.parser().evaluation_scope(&context),
                         )
                     }
                 };
@@ -1217,7 +1216,7 @@ impl ExecutionContext {
                 io_before,
                 statuses,
             } => {
-                let io = self.not_found_io();
+                let io = self.not_found_io(ctx.parser());
                 let previous = std::mem::replace(&mut self.block_io, io);
                 *io_before = Some(previous);
                 let block_io = self.block_io.clone();
@@ -2690,8 +2689,8 @@ impl ExecutionContext {
         trace_if_enabled_with_args(ctx.parser(), L!("function"), &arguments);
         let mut outs = OutputStream::Null;
         let mut errs = OutputStream::String(StringOutputStream::new());
-        let io_chain = IoChain::new();
-        let mut streams = IoStreams::new(&mut outs, &mut errs, &io_chain);
+        let descriptors = DescriptorScope::new();
+        let mut streams = IoStreams::new(&mut outs, &mut errs, &descriptors);
         let mut shim_arguments: Vec<&wstr> = arguments
             .iter()
             .map(|s| truncate_at_nul(s.as_ref()))
@@ -3634,18 +3633,19 @@ impl ExecutionContext {
         frame.levels.clear();
     }
 
-    /// Return the io chain the command-not-found handler runs over: its output goes to stderr.
-    fn not_found_io(&self) -> IoChain {
+    /// Return the descriptor scope the command-not-found handler runs over: its output goes to
+    /// stderr.
+    fn not_found_io(&self, parser: &Parser) -> DescriptorScope {
         // Redirect to stderr
-        let mut io = IoChain::new();
         let mut list = RedirectionSpecList::new();
         list.push(RedirectionSpec::new(
             STDOUT_FILENO,
             RedirectionMode::Fd,
             L!("2").to_owned(),
         ));
-        io.append_from_specs(&list, L!(""));
-        io
+        let base = parser.evaluation_scope(&DescriptorScope::new());
+        let (layer, _) = base.redirection_layer(&list, L!(""));
+        DescriptorScope::new().push(layer)
     }
 
     /// Push the evaluation of the source an autoload names, or finish an autoload that cannot run.
@@ -3897,7 +3897,7 @@ impl ExecutionContext {
             eprintln!(
                 "DBG launch job evaluation={:?} table={:?}",
                 job_block_io,
-                ctx.parser().descriptor_table().to_io_chain(),
+                ctx.parser().descriptor_table().to_descriptor_scope(),
             );
         }
         let job_frame = JobFrame {
@@ -4040,7 +4040,7 @@ fn finish_profile_item(parser: &mut Parser, profile_item: ProfileItemFinish) {
 fn finish_job_frame_record(
     parser: &mut Parser,
     frame: &mut JobFrame,
-    block_io: Option<&IoChain>,
+    block_io: Option<&DescriptorScope>,
 ) -> Option<RawSignal> {
     if let Some(mut profile_item) = frame.profile_item.take() {
         profile_item.command = frame.job.command().to_owned();
@@ -4225,11 +4225,11 @@ fn apply_stage_handoff(
     let Some(stdin) = parser.take_stage_handoff(job, stage_index) else {
         return;
     };
-    stage.chain.0.retain(|io| io.fd() != libc::STDIN_FILENO);
-    stage
-        .chain
-        .0
-        .push(Arc::new(IoPipe::new(libc::STDIN_FILENO, true, stdin)));
+    stage.chain = stage.chain.push_binding(FdBinding::new(
+        libc::STDIN_FILENO,
+        Some(FdReferent::descriptor(Arc::new(stdin))),
+        BindingOrigin::JobPipe,
+    ));
 }
 
 /// Read one `read` record from the descriptor without blocking.
@@ -4312,11 +4312,11 @@ fn step_read_operation(parser: &mut Parser, read: &mut TaskReadOperation) -> Ope
             .abort(parser, crate::builtins::read::record_status(status));
         return OperationStep::Done(Some(result.builtin_status_code()));
     }
-    let policy = crate::exec::current_stage_output_policy(parser, &read.io_chain);
-    let mut output = TaskBuiltinOutput::new(&read.io_chain, policy);
+    let policy = crate::exec::current_stage_output_policy(parser, &read.descriptors);
+    let mut output = TaskBuiltinOutput::new(&read.descriptors, policy);
     let step = {
         let (out_stream, err_stream) = output.streams();
-        let mut streams = IoStreams::new(out_stream, err_stream, &read.io_chain);
+        let mut streams = IoStreams::new(out_stream, err_stream, &read.descriptors);
         read.session.accept_record(
             parser,
             &mut streams,
@@ -4359,11 +4359,11 @@ fn step_terminal_read_operation(
     if let Some(job) = background_job {
         return OperationStep::Blocked(WaitReason::terminal_read(job.internal_job_id));
     }
-    let policy = crate::exec::current_stage_output_policy(parser, &terminal.io_chain);
-    let mut output = TaskBuiltinOutput::new(&terminal.io_chain, policy);
+    let policy = crate::exec::current_stage_output_policy(parser, &terminal.descriptors);
+    let mut output = TaskBuiltinOutput::new(&terminal.descriptors, policy);
     let status = {
         let (out_stream, err_stream) = output.streams();
-        let mut streams = IoStreams::new(out_stream, err_stream, &terminal.io_chain);
+        let mut streams = IoStreams::new(out_stream, err_stream, &terminal.descriptors);
         crate::builtins::read::run_session(parser, &mut streams, &mut terminal.session)
     };
     let status = status.builtin_status_code();
@@ -4464,19 +4464,22 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
         scope.read_limit = READ_BYTE_LIMIT.load(Ordering::Relaxed);
         ctx.parser().set_scope(scope);
         let split = ctx.parser().vars().get_unless_empty(L!("IFS")).is_some();
-        let Ok(capture) = IoBufferfill::create_opts(scope.read_limit, STDOUT_FILENO) else {
+        let Ok(capture_pipe) = CapturePipe::create(scope.read_limit) else {
             ctx.parser().set_scope(scoped_data_before);
             return SourceStart::Break(STATUS_CMD_ERROR);
         };
         let block_io_before = self.execution_ctx.block_io.clone();
-        // The substitution replaces its standard output with the capture and inherits the rest of
-        // the enclosing evaluation's descriptors.
-        let mut io_chain = block_io_before.clone();
-        io_chain.push(capture.clone());
+        // The substitution replaces its standard output with the capture pipe and inherits the rest
+        // of the enclosing evaluation's descriptors.
+        let descriptors = block_io_before.push_binding(FdBinding::new(
+            STDOUT_FILENO,
+            Some(FdReferent::capture_pipe(Arc::clone(&capture_pipe))),
+            BindingOrigin::Redirection,
+        ));
         if std::env::var_os("FISH_TASK_DEBUG").is_some() {
-            eprintln!("DBG subst begin before={block_io_before:?} capture={io_chain:?}");
+            eprintln!("DBG subst begin before={block_io_before:?} capture={descriptors:?}");
         }
-        self.execution_ctx.set_block_io(ctx, io_chain);
+        self.execution_ctx.set_block_io(ctx, descriptors);
 
         // The source is parsed where the native path parses it: before its evaluation starts.
         let mut parse_errors = ParseErrorList::new();
@@ -4493,12 +4496,12 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
             }
             ctx.parser()
                 .set_last_statuses(Statuses::just(STATUS_ILLEGAL_CMD));
-            _ = IoBufferfill::finish(capture);
+            _ = CapturePipe::finish(capture_pipe);
             return SourceStart::Break(STATUS_ILLEGAL_CMD);
         };
         SourceStart::Deferred {
             awaiting: Box::new(AwaitingSource {
-                capture: SubstitutionCapture::new(capture),
+                capture: SubstitutionCapture::new(capture_pipe),
                 block_io_before,
                 scoped_data_before,
                 split,
@@ -4520,7 +4523,7 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
         reason: EndExecutionReason,
     ) -> SourceFinish {
         let AwaitingSource {
-            capture,
+            capture: capture_slot,
             block_io_before,
             scoped_data_before,
             split,
@@ -4535,12 +4538,12 @@ impl CommandSubstitutionHost for FrameSubstitutionHost<'_> {
         ctx.parser().set_scope(scoped_data_before);
         let status = ctx.parser().last_status();
         let break_expand = reason == EndExecutionReason::Error;
-        let Some(capture) = capture.take() else {
-            // Another copy of this evaluation state finished the capture, so this expansion
+        let Some(capture_pipe) = capture_slot.take() else {
+            // Another copy of this evaluation state finished the capture pipe, so this expansion
             // contributes no words.
             return SourceFinish::Words(Vec::new());
         };
-        match finish_subshell_capture(capture, split, break_expand, status) {
+        match finish_subshell_capture(capture_pipe, split, break_expand, status) {
             Err(status) => SourceFinish::Break(status),
             Ok(evaluation) => {
                 if evaluation.break_expand {
@@ -4859,8 +4862,8 @@ impl ExecutionContext {
                 );
                 let mut outs = OutputStream::Fd(FdOutputStream::new(STDOUT_FILENO));
                 let mut errs = OutputStream::Fd(FdOutputStream::new(STDERR_FILENO));
-                let chain = ctx.parser().evaluation_chain(&self.block_io);
-                let mut streams = IoStreams::new(&mut outs, &mut errs, &chain);
+                let scope = ctx.parser().evaluation_scope(&self.block_io);
+                let mut streams = IoStreams::new(&mut outs, &mut errs, &scope);
                 handle_env_return(set_result, get_program_name(), variable_name, &mut streams);
                 if set_result != EnvStackSetResult::Ok {
                     return AssignmentExpansionStep::Completed(EndExecutionReason::Error);
@@ -5018,8 +5021,8 @@ impl Parser {
                 .find(|process| process.task_id.get() == Some(&task_id))
                 .expect("the builtin stage records its process");
             let (context, _) = self.current_task_evaluation_context();
-            let io_chain = self.evaluation_chain(&context);
-            let (status, transfers) = exec_builtin_process_for_task(self, &job, process, &io_chain);
+            let scope = self.evaluation_scope(&context);
+            let (status, transfers) = exec_builtin_process_for_task(self, &job, process, &scope);
             let status = if status.is_empty() {
                 None
             } else {

@@ -1,7 +1,8 @@
 use super::string;
 use crate::{
     builtins::BuiltinResultExt as _,
-    io::{IoChain, IoStreams, OutputStream, StringOutputStream},
+    descriptor::DescriptorScope,
+    io::{IoStreams, OutputStream, StringOutputStream},
     prelude::*,
     tests::prelude::*,
 };
@@ -24,8 +25,8 @@ pub fn string_test(mut args: Vec<&wstr>) -> (WString, libc::c_int) {
     let parser = &mut TestParser::new();
     let mut outs = OutputStream::String(StringOutputStream::new());
     let mut errs = OutputStream::Null;
-    let io_chain = IoChain::new();
-    let mut streams = IoStreams::new(&mut outs, &mut errs, &io_chain);
+    let descriptors = DescriptorScope::new();
+    let mut streams = IoStreams::new(&mut outs, &mut errs, &descriptors);
     streams.stdin_is_directly_redirected = false; // read from argv instead of stdin
 
     let rc = string(parser, &mut streams, args.as_mut_slice());

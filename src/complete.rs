@@ -2804,8 +2804,8 @@ mod tests {
     use crate::{
         abbrs::{self, Abbreviation, with_abbrs_mut},
         complete::{Completion, ReplacementScope, WantsSuffix},
+        descriptor::DescriptorScope,
         env::{EnvMode, EnvSetMode, Environment as _},
-        io::IoChain,
         operation_context::{
             EXPANSION_LIMIT_BACKGROUND, EXPANSION_LIMIT_DEFAULT, OperationContext, no_cancel,
         },
@@ -3108,7 +3108,7 @@ mod tests {
 
         // Add a function and test completing it in various ways.
         ctx.parser()
-            .eval(L!("function scuttlebutt; end"), &IoChain::new());
+            .eval(L!("function scuttlebutt; end"), &DescriptorScope::new());
 
         // Complete a function name.
         completions = do_complete(ctx, L!("echo (scuttlebut"), plain);
@@ -3213,7 +3213,7 @@ mod tests {
         // Test abbreviations.
         ctx.parser().eval(
             L!("function testabbrsonetwothreefour; end"),
-            &IoChain::new(),
+            &DescriptorScope::new(),
         );
         with_abbrs_mut(|abbrset| {
             abbrset.add(Abbreviation::new(

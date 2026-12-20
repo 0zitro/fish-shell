@@ -39,8 +39,8 @@ pub fn breakpoint(
     }
 
     let bpb = parser.push_block(Block::breakpoint_block());
-    let io_chain = &streams.io_chain;
-    reader_read(parser, STDIN_FILENO, io_chain)?;
+    let descriptors = streams.descriptors;
+    reader_read(parser, STDIN_FILENO, descriptors)?;
     parser.pop_block(bpb);
     BuiltinResult::from_dynamic(parser.last_status())
 }

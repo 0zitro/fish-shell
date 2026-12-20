@@ -931,8 +931,9 @@ pub fn main() {
 
 fn throwing_main() -> i32 {
     // TODO: Duplicated with fish_key_reader
+    use crate::descriptor::DescriptorScope;
     use crate::fds::BorrowedFdFile;
-    use crate::io::{FdOutputStream, IoChain, OutputStream::Fd};
+    use crate::io::{FdOutputStream, OutputStream::Fd};
     use libc::{STDERR_FILENO, STDOUT_FILENO};
 
     topic_monitor::init();
@@ -940,8 +941,8 @@ fn throwing_main() -> i32 {
 
     let mut out = Fd(FdOutputStream::new(STDOUT_FILENO));
     let mut err = Fd(FdOutputStream::new(STDERR_FILENO));
-    let io_chain = IoChain::new();
-    let mut streams = IoStreams::new(&mut out, &mut err, &io_chain);
+    let descriptors = DescriptorScope::new();
+    let mut streams = IoStreams::new(&mut out, &mut err, &descriptors);
     streams.stdin_file = Some(BorrowedFdFile::stdin());
     // Safety: single-threaded.
     unsafe {
