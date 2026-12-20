@@ -9,7 +9,7 @@
 
 use crate::fds::wopen_cloexec;
 use crate::flog::{flogf, should_flog};
-use crate::io::CapturePipe;
+use crate::io::{CapturePipe, IoBuffer};
 use crate::path::path_apply_working_directory;
 use crate::prelude::*;
 use crate::redirection::{Dup2List, RedirectionMode, RedirectionSpecList};
@@ -37,6 +37,16 @@ impl FdResource {
         match self {
             FdResource::Descriptor(descriptor) => descriptor.as_raw_fd(),
             FdResource::CapturePipe(capture_pipe) => capture_pipe.write_fd(),
+        }
+    }
+
+    /// Return the sink this resource writes through.
+    pub(crate) fn output_sink(&self) -> OutputSink {
+        match self {
+            FdResource::Descriptor(descriptor) => OutputSink::Descriptor(descriptor.as_raw_fd()),
+            FdResource::CapturePipe(capture_pipe) => {
+                OutputSink::Buffer(capture_pipe.buffer().clone())
+            }
         }
     }
 }
@@ -89,6 +99,25 @@ impl FdReferent {
             FdReferent::Resource(resource) => resource.raw_fd(),
         }
     }
+
+    /// Return the sink this referent writes through.
+    pub(crate) fn output_sink(&self) -> OutputSink {
+        match self {
+            FdReferent::Shell(fd) => OutputSink::Descriptor(*fd),
+            FdReferent::Resource(resource) => resource.output_sink(),
+        }
+    }
+}
+
+/// Where produced bytes or elements go, projected from a descriptor referent.
+#[derive(Clone)]
+pub(crate) enum OutputSink {
+    /// A descriptor.
+    Descriptor(RawFd),
+    /// The command's output buffer.
+    Buffer(IoBuffer),
+    /// The bytes or elements are dropped.
+    Discard,
 }
 
 /// How a binding came to be.
@@ -327,6 +356,20 @@ impl DescriptorScope {
         match self.binding(fd) {
             Some(binding) => binding.referent.clone(),
             None => Some(FdReferent::shell(fd)),
+        }
+    }
+
+    /// Return where `fd` writes in this scope.
+    ///
+    /// A closed binding and an unbound descriptor discard; an explicit `Shell(fd)` writes to the
+    /// shell's descriptor.
+    pub(crate) fn output_sink(&self, fd: RawFd) -> OutputSink {
+        match self.binding(fd) {
+            Some(binding) => match &binding.referent {
+                Some(referent) => referent.output_sink(),
+                None => OutputSink::Discard,
+            },
+            None => OutputSink::Discard,
         }
     }
 
@@ -729,9 +772,11 @@ const OPEN_MASK: Mode = Mode::from_bits_truncate(0o666);
 
 #[cfg(test)]
 mod tests {
-    use super::{BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent};
+    use super::{BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, OutputSink};
     use crate::fds::make_autoclose_pipes;
+    use crate::io::CapturePipe;
     use crate::redirection::{RedirectionMode, RedirectionSpec};
+    use crate::tests::prelude::*;
     use fish_widestring::L;
     use std::os::fd::{AsRawFd as _, OwnedFd};
     use std::sync::Arc;
@@ -759,6 +804,30 @@ mod tests {
         assert!(base.binding(3).is_some());
         assert!(top.referent(4).is_none());
         assert_eq!(top.referent(5).map(|referent| referent.raw_fd()), Some(5));
+    }
+
+    #[test]
+    fn output_sink_projects_bindings() {
+        test_init();
+        let pipes = make_autoclose_pipes().expect("a pipe");
+        let write_fd = pipes.write.as_raw_fd();
+        let capture_pipe = CapturePipe::create(1024).expect("a capture pipe");
+        let scope = DescriptorScope::new().push(BindingLayer::from_bindings(vec![
+            FdBinding::new(1, Some(descriptor(pipes.write)), BindingOrigin::Redirection),
+            FdBinding::new(
+                3,
+                Some(FdReferent::capture_pipe(capture_pipe)),
+                BindingOrigin::Redirection,
+            ),
+            FdBinding::new(4, Some(FdReferent::shell(4)), BindingOrigin::Alias(4)),
+            FdBinding::closed(5, BindingOrigin::Redirection),
+        ]));
+
+        assert!(matches!(scope.output_sink(1), OutputSink::Descriptor(fd) if fd == write_fd));
+        assert!(matches!(scope.output_sink(3), OutputSink::Buffer(_)));
+        assert!(matches!(scope.output_sink(4), OutputSink::Descriptor(4)));
+        assert!(matches!(scope.output_sink(5), OutputSink::Discard));
+        assert!(matches!(scope.output_sink(6), OutputSink::Discard));
     }
 
     #[test]

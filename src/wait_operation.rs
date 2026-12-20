@@ -7,12 +7,8 @@
 //! status the event writes under `--emit`.
 
 use crate::builtins::{STATUS_CMD_ERROR, STATUS_CMD_OK};
-use crate::byte_transfer::{
-    ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
-};
-use crate::descriptor::DescriptorScope;
-use crate::exec::CaptureDestination;
-use crate::exec::captured_destinations;
+use crate::byte_transfer::{ByteTransfer, TransferFailure, TransferStep, TransferWait};
+use crate::descriptor::{DescriptorScope, OutputSink};
 use crate::io::{BufferedOutputStream, OutputStream};
 use crate::parser::Parser;
 use crate::prelude::*;
@@ -20,7 +16,7 @@ use crate::proc::{Job, SuspensionHandle, SuspensionRecord};
 use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::wait_handle::{TaskJobCompletion, WaitHandleRef};
 use fish_widestring::wcs2bytes;
-use libc::{SIGPIPE, c_int};
+use libc::{SIGPIPE, STDOUT_FILENO, c_int};
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -224,17 +220,16 @@ pub(crate) enum WaitEmit {
 impl WaitEmit {
     /// Return the destination the stage's standard output has.
     pub(crate) fn new(descriptors: &DescriptorScope) -> WaitEmit {
-        let [_, destination, _] = captured_destinations(descriptors);
-        match destination {
-            CaptureDestination::Descriptor(fd) => WaitEmit::Descriptor {
+        match descriptors.output_sink(STDOUT_FILENO) {
+            OutputSink::Descriptor(fd) => WaitEmit::Descriptor {
                 fd,
                 pending: Vec::new(),
                 transfer: None,
             },
-            CaptureDestination::Buffer(buffer) => {
+            OutputSink::Buffer(buffer) => {
                 WaitEmit::Stream(OutputStream::Buffered(BufferedOutputStream::new(buffer)))
             }
-            CaptureDestination::Discard => WaitEmit::Discard,
+            OutputSink::Discard => WaitEmit::Discard,
         }
     }
 }
@@ -284,7 +279,7 @@ impl WaitEmit {
         };
         if transfer.is_none() && !pending.is_empty() {
             let bytes = Arc::new(std::mem::take(pending));
-            *transfer = Some(ByteTransfer::memory(bytes, TransferSink::Descriptor(*fd)));
+            *transfer = Some(ByteTransfer::memory(bytes, OutputSink::Descriptor(*fd)));
         }
         let Some(current) = transfer else {
             return Ok(());

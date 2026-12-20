@@ -494,8 +494,8 @@ fn suspend_command_pipeline(
     // its bytes are inferred elements, exactly as in a command substitution.
     let suspension = Arc::new(SuspensionRecord::new(SuspensionForm::Command));
     suspension.record_descriptor(STDIN_FILENO, SuspensionDirection::In, stdin_pipe.write);
-    suspension.record_capture_pipe(STDOUT_FILENO, SuspensionDirection::Out, stdout_capture_pipe);
-    suspension.record_capture_pipe(STDERR_FILENO, SuspensionDirection::Out, stderr_capture_pipe);
+    suspension.record_capture(STDOUT_FILENO, SuspensionDirection::Out, stdout_capture_pipe);
+    suspension.record_capture(STDERR_FILENO, SuspensionDirection::Out, stderr_capture_pipe);
 
     for binding in bindings {
         match &binding.backend {

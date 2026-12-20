@@ -7,9 +7,9 @@ use crate::builtins::{
     ErrorCode, STATUS_CMD_ERROR, STATUS_CMD_UNKNOWN, STATUS_NOT_EXECUTABLE, STATUS_READ_TOO_MUCH,
     builtin_run,
 };
-use crate::byte_transfer::{ByteTransfer, TransferSink};
+use crate::byte_transfer::ByteTransfer;
 use crate::descriptor::{
-    BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource,
+    BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource, OutputSink,
 };
 use crate::env::{EnvMode, EnvSetMode, EnvStack, Environment as _, READ_BYTE_LIMIT};
 #[cfg(have_posix_spawn)]
@@ -26,7 +26,6 @@ use crate::fork_exec::{
     },
 };
 use crate::function::FunctionProperties;
-use crate::io::IoBuffer;
 use crate::io::{
     BufferedOutputStream, CapturePipe, DeferredOutputStream, DirectOutputStream, IoStreams,
     OutputStream, SeparatedBuffer, SeparationType,
@@ -831,33 +830,6 @@ fn descriptor_is_redirected(descriptors: &DescriptorScope, fd: RawFd) -> bool {
     }
 }
 
-/// The destination of one captured builtin stream.
-#[derive(Clone)]
-pub(crate) enum CaptureDestination {
-    Descriptor(RawFd),
-    Buffer(IoBuffer),
-    Discard,
-}
-
-/// Resolve the destinations the scope gives descriptors 0 through 2.
-pub(crate) fn captured_destinations(descriptors: &DescriptorScope) -> [CaptureDestination; 3] {
-    let destination = |fd: RawFd| match descriptors.referent(fd) {
-        None => CaptureDestination::Discard,
-        Some(FdReferent::Shell(fd)) => CaptureDestination::Descriptor(fd),
-        Some(FdReferent::Resource(FdResource::Descriptor(descriptor))) => {
-            CaptureDestination::Descriptor(descriptor.as_raw_fd())
-        }
-        Some(FdReferent::Resource(FdResource::CapturePipe(capture_pipe))) => {
-            CaptureDestination::Buffer(capture_pipe.buffer().clone())
-        }
-    };
-    [
-        destination(STDIN_FILENO),
-        destination(STDOUT_FILENO),
-        destination(STDERR_FILENO),
-    ]
-}
-
 /// How a builtin stage writes one of its descriptors.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WritePolicy {
@@ -925,7 +897,8 @@ pub(crate) fn stage_output_policy(
     process: &Process,
     descriptors: &DescriptorScope,
 ) -> StageOutputPolicy {
-    let [_, out, err] = captured_destinations(descriptors);
+    let out = descriptors.output_sink(STDOUT_FILENO);
+    let err = descriptors.output_sink(STDERR_FILENO);
     StageOutputPolicy {
         out: write_policy(job, process, descriptors, &out),
         err: write_policy(job, process, descriptors, &err),
@@ -937,9 +910,9 @@ fn write_policy(
     job: &Job,
     process: &Process,
     descriptors: &DescriptorScope,
-    destination: &CaptureDestination,
+    destination: &OutputSink,
 ) -> WritePolicy {
-    let CaptureDestination::Descriptor(fd) = destination else {
+    let OutputSink::Descriptor(fd) = destination else {
         return WritePolicy::Deferred;
     };
     match descriptor_kind(*fd) {
@@ -1009,8 +982,8 @@ pub(crate) fn current_stage_output_policy(
 pub(crate) struct TaskBuiltinOutput {
     out: OutputStream,
     err: OutputStream,
-    out_destination: CaptureDestination,
-    err_destination: CaptureDestination,
+    out_destination: OutputSink,
+    err_destination: OutputSink,
 }
 
 impl TaskBuiltinOutput {
@@ -1020,13 +993,13 @@ impl TaskBuiltinOutput {
         descriptors: &DescriptorScope,
         policy: StageOutputPolicy,
     ) -> TaskBuiltinOutput {
-        fn output_stream(destination: &CaptureDestination, policy: WritePolicy) -> OutputStream {
+        fn output_stream(destination: &OutputSink, policy: WritePolicy) -> OutputStream {
             match destination {
-                CaptureDestination::Discard => OutputStream::Null,
-                CaptureDestination::Buffer(buffer) => {
+                OutputSink::Discard => OutputStream::Null,
+                OutputSink::Buffer(buffer) => {
                     OutputStream::Buffered(BufferedOutputStream::new(buffer.clone()))
                 }
-                CaptureDestination::Descriptor(fd) => match policy {
+                OutputSink::Descriptor(fd) => match policy {
                     WritePolicy::Direct => OutputStream::Direct(DirectOutputStream::new(
                         *fd,
                         descriptor_kind(*fd) == DescriptorKind::Pipe,
@@ -1036,7 +1009,8 @@ impl TaskBuiltinOutput {
             }
         }
 
-        let [_, out_destination, err_destination] = captured_destinations(descriptors);
+        let out_destination = descriptors.output_sink(STDOUT_FILENO);
+        let err_destination = descriptors.output_sink(STDERR_FILENO);
         TaskBuiltinOutput {
             out: output_stream(&out_destination, policy.out),
             err: output_stream(&err_destination, policy.err),
@@ -1057,7 +1031,7 @@ impl TaskBuiltinOutput {
             (self.out_destination, self.out),
             (self.err_destination, self.err),
         ] {
-            let (CaptureDestination::Descriptor(fd), OutputStream::Deferred(deferred)) =
+            let (OutputSink::Descriptor(fd), OutputStream::Deferred(deferred)) =
                 (&destination, stream)
             else {
                 continue;
@@ -1066,7 +1040,7 @@ impl TaskBuiltinOutput {
             if !bytes.is_empty() {
                 transfers.push(ByteTransfer::memory(
                     Arc::new(bytes),
-                    TransferSink::Descriptor(*fd),
+                    OutputSink::Descriptor(*fd),
                 ));
             }
         }
@@ -1104,7 +1078,7 @@ pub(crate) fn delivered_value_transfers(
         return Vec::new();
     }
     match destination {
-        PipelineResultDestination::Pipe(pipe) => {
+        PipelineResultDestination::Pipe(resource) => {
             let mut bytes = Vec::new();
             for value in values {
                 bytes.extend_from_slice(&wcs2bytes(value.as_utfstr()));
@@ -1112,7 +1086,7 @@ pub(crate) fn delivered_value_transfers(
             }
             vec![ByteTransfer::memory(
                 Arc::new(bytes),
-                TransferSink::Descriptor(pipe.as_raw_fd()),
+                resource.output_sink(),
             )]
         }
         PipelineResultDestination::Enclosing(enclosing_scope) => {
@@ -1179,17 +1153,6 @@ pub(crate) struct TerminalReadOperation {
     pub(crate) descriptors: DescriptorScope,
 }
 
-/// Where the continued task's recorded output goes.
-#[derive(Clone)]
-pub(crate) enum ResumeDestination {
-    /// A descriptor of the resuming command.
-    Descriptor(RawFd),
-    /// The command's output buffer.
-    Buffer(IoBuffer),
-    /// The command discards the bytes.
-    Discard,
-}
-
 /// One recorded descriptor the resuming command moves bytes across.
 pub(crate) struct ResumeEndpoint {
     /// The shell's end of the recorded descriptor, while either side is open.
@@ -1226,7 +1189,7 @@ pub(crate) struct ResumeOperation {
     /// The recorded descriptors and their destinations.
     pub(crate) endpoints: Vec<ResumeEndpoint>,
     /// The capture pipes and where their elements go.
-    pub(crate) capture_pipes: Vec<(ResumeDestination, Arc<CapturePipe>)>,
+    pub(crate) capture_pipes: Vec<(OutputSink, Arc<CapturePipe>)>,
     /// The bytes a recorded capture pipe puts into a descriptor destination.
     pub(crate) transfers: Vec<ByteTransfer>,
     /// The command's standard input when a recorded input takes it.
@@ -1338,7 +1301,7 @@ pub(crate) fn launch_stage(
         .over(&output_job_scope)
         .over(&stage_overlay);
     let pipeline_result_destination = match &output_pipe {
-        Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
+        Some(pipe) => PipelineResultDestination::Pipe(FdResource::Descriptor(Arc::clone(pipe))),
         None => PipelineResultDestination::Enclosing(enclosing),
     };
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {

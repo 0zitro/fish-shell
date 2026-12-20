@@ -14,7 +14,7 @@ use crate::{
     byte_transfer::{ByteTransfer, TransferFailure, TransferStep},
     common::{get_program_name, valid_var_name},
     complete::CompletionReceiver,
-    descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent},
+    descriptor::{BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource},
     env::{
         EnvMode, EnvStackSetResult, EnvVar, Environment as _, READ_BYTE_LIMIT, Statuses,
         handle_env_return,
@@ -967,7 +967,9 @@ impl ExecutionContext {
                 // The stage restored its enclosing descriptors when its builtin returned, so the
                 // execution context's overlay is the enclosing output the result belongs to.
                 let pipeline_result_destination = match &frame.stage.output_pipe {
-                    Some(pipe) => PipelineResultDestination::Pipe(Arc::clone(pipe)),
+                    Some(pipe) => {
+                        PipelineResultDestination::Pipe(FdResource::Descriptor(Arc::clone(pipe)))
+                    }
                     None => {
                         let context = self.overlay.clone();
                         PipelineResultDestination::Enclosing(

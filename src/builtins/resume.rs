@@ -1,14 +1,9 @@
 //! Implementation of the `resume` builtin.
 
 use super::prelude::*;
-use crate::byte_transfer::{
-    ByteTransfer, TransferFailure, TransferSink, TransferStep, TransferWait,
-};
-use crate::descriptor::{BindingOrigin, DescriptorScope, FdReferent, FdResource};
-use crate::exec::{
-    CaptureDestination, ResumeDestination, ResumeEndpoint, ResumeOperation, StageOperation,
-    StdinFeed, captured_destinations,
-};
+use crate::byte_transfer::{ByteTransfer, TransferFailure, TransferStep, TransferWait};
+use crate::descriptor::{BindingOrigin, DescriptorScope, FdReferent, FdResource, OutputSink};
+use crate::exec::{ResumeEndpoint, ResumeOperation, StageOperation, StdinFeed};
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
 use crate::fds::make_fd_nonblocking;
 use crate::io::CapturePipe;
@@ -16,8 +11,8 @@ use crate::parse_constants::{ParseErrorList, ParseTreeFlags};
 use crate::parse_execution::OperationStep;
 use crate::parse_tree::parse_source;
 use crate::proc::{
-    ConcreteAssignment, InternalJobId, RecordedChannel, SuspensionDirection, SuspensionForm,
-    SuspensionHandle, SuspensionRecord, SuspensionResolution,
+    ConcreteAssignment, InternalJobId, SuspensionDirection, SuspensionForm, SuspensionHandle,
+    SuspensionRecord, SuspensionResolution,
 };
 use crate::task::{DescriptorWait, TaskId, TaskLifecycle, WaitCondition, WaitReason};
 use crate::task_frame::{EvalFrame, EvalKind, Frame};
@@ -568,7 +563,7 @@ struct RecordedEntry {
     /// The shell's end of the recorded descriptor.
     shell_end: Arc<OwnedFd>,
     /// Where the recorded output goes.
-    destination: ResumeDestination,
+    destination: OutputSink,
     /// The resuming command's descriptor the recorded input comes from, when it is not the
     /// command's standard input.
     source: Option<RawFd>,
@@ -598,7 +593,6 @@ fn descriptor_operation(
     if std::env::var_os("FISH_TASK_DEBUG").is_some() {
         eprintln!("DBG descriptor operation: recorded={}", descriptors.len());
     }
-    let destinations = captured_destinations(streams.descriptors);
     let stdin_source = streams
         .stdin_file
         .as_ref()
@@ -607,18 +601,18 @@ fn descriptor_operation(
     let mut capture_pipes = Vec::new();
     for (fd, (direction, channel)) in descriptors {
         let destination = match direction {
-            SuspensionDirection::Out => resume_destination(streams, &destinations, fd),
-            SuspensionDirection::In => ResumeDestination::Discard,
+            SuspensionDirection::Out => resume_destination(streams, fd),
+            SuspensionDirection::In => OutputSink::Discard,
             // A duplex endpoint takes the command's standard input and writes to its standard
             // output; the recorded descriptor carries both directions of the suspended stream.
-            SuspensionDirection::InOut => stream_destination(&destinations, false),
+            SuspensionDirection::InOut => streams.descriptors.output_sink(STDOUT_FILENO),
         };
         let shell_end = match channel {
-            RecordedChannel::CapturePipe(capture_pipe) => {
+            FdResource::CapturePipe(capture_pipe) => {
                 capture_pipes.push((destination, capture_pipe));
                 continue;
             }
-            RecordedChannel::Descriptor(shell_end) => shell_end,
+            FdResource::Descriptor(shell_end) => shell_end,
         };
         // The command's standard input feeds the recorded standard input and every duplex
         // endpoint; a recorded input above 2 is fed from the command's same descriptor.
@@ -657,7 +651,7 @@ fn descriptor_operation(
     let handoff_position = handoff.as_ref().and_then(|handoff| {
         let mut feeds_edge = entries.iter().enumerate().filter(|(_, entry)| {
             entry.direction != SuspensionDirection::In
-                && matches!(&entry.destination, ResumeDestination::Descriptor(edge) if *edge == handoff.edge)
+                && matches!(&entry.destination, OutputSink::Descriptor(edge) if *edge == handoff.edge)
         });
         let first = feeds_edge.next();
         if feeds_edge.next().is_some() {
@@ -694,12 +688,12 @@ fn descriptor_operation(
             // A fed input takes the chunk the command's standard input produces.
             (true, true) => None,
             (true, false) => entry.source.map(|source| {
-                ByteTransfer::descriptor(source, TransferSink::Descriptor(shell_end_fd))
+                ByteTransfer::descriptor(source, OutputSink::Descriptor(shell_end_fd))
             }),
         };
         let output = entry
             .output_open
-            .then(|| ByteTransfer::descriptor(shell_end_fd, transfer_sink(&entry.destination)));
+            .then(|| ByteTransfer::descriptor(shell_end_fd, entry.destination));
         // An input the command has no source for is closed, so the suspended evaluation reads end
         // of file.
         let shell_end = (entry.input_open || entry.output_open).then_some(entry.shell_end);
@@ -735,40 +729,14 @@ fn descriptor_operation(
     }
 }
 
-/// Return the machine sink the recorded output of an endpoint goes to.
-fn transfer_sink(destination: &ResumeDestination) -> TransferSink {
-    match destination {
-        ResumeDestination::Descriptor(fd) => TransferSink::Descriptor(*fd),
-        ResumeDestination::Buffer(buffer) => TransferSink::Buffer(buffer.clone()),
-        ResumeDestination::Discard => TransferSink::Discard,
-    }
-}
-
-/// Return where the resuming command sends its standard output or standard error.
-fn stream_destination(destinations: &[CaptureDestination; 3], stderr: bool) -> ResumeDestination {
-    let destination = &destinations[if stderr { STDERR_FILENO } else { STDOUT_FILENO } as usize];
-    match destination {
-        CaptureDestination::Descriptor(fd) => ResumeDestination::Descriptor(*fd),
-        CaptureDestination::Buffer(buffer) => ResumeDestination::Buffer(buffer.clone()),
-        CaptureDestination::Discard => ResumeDestination::Discard,
-    }
-}
-
 /// Return where the resuming command sends the recorded output of `fd`.
-fn resume_destination(
-    streams: &IoStreams,
-    destinations: &[CaptureDestination; 3],
-    fd: RawFd,
-) -> ResumeDestination {
+fn resume_destination(streams: &IoStreams, fd: RawFd) -> OutputSink {
     match fd {
         // A stream suspension records the producer's standard input as descriptor 0 and the
         // command writes that stream to its standard output.
-        STDIN_FILENO | STDOUT_FILENO => stream_destination(destinations, false),
-        STDERR_FILENO => stream_destination(destinations, true),
-        _ => match streams.descriptors.resolve_fd(fd) {
-            Some(fd) => ResumeDestination::Descriptor(fd),
-            None => ResumeDestination::Discard,
-        },
+        STDIN_FILENO | STDOUT_FILENO => streams.descriptors.output_sink(STDOUT_FILENO),
+        STDERR_FILENO => streams.descriptors.output_sink(STDERR_FILENO),
+        _ => streams.descriptors.output_sink(fd),
     }
 }
 
@@ -810,24 +778,24 @@ pub(crate) fn step_resume_operation(
             }
             progressed = true;
             match destination {
-                ResumeDestination::Buffer(buffer) => {
+                OutputSink::Buffer(buffer) => {
                     for element in elements {
                         if !buffer.append(&element.contents, element.separation) {
                             break;
                         }
                     }
                 }
-                ResumeDestination::Descriptor(fd) => {
+                OutputSink::Descriptor(fd) => {
                     let mut bytes = Vec::new();
                     for element in elements {
                         bytes.extend_from_slice(&element.contents);
                     }
                     operation.transfers.push(ByteTransfer::memory(
                         Arc::new(bytes),
-                        TransferSink::Descriptor(*fd),
+                        OutputSink::Descriptor(*fd),
                     ));
                 }
-                ResumeDestination::Discard => (),
+                OutputSink::Discard => (),
             }
         }
         operation
@@ -1118,7 +1086,7 @@ impl StdinFeed {
                 };
                 endpoint.input = Some(ByteTransfer::memory(
                     chunk.clone(),
-                    TransferSink::Descriptor(shell_end.as_raw_fd()),
+                    OutputSink::Descriptor(shell_end.as_raw_fd()),
                 ));
                 progressed = true;
             }

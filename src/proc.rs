@@ -686,24 +686,12 @@ pub enum SuspensionResolution {
 /// The recorded descriptors, the availability of a descriptor-only suspension and the job link are
 /// one payload, so a copy of an evaluation state that shares a nested suspension observes the state
 /// its other copies leave it in.
-/// The shell's end of one recorded channel of a suspension.
-///
-/// The channel keeps the kind of destination it records: a pipe carries bytes, while a capture pipe
-/// keeps the elements the shell wrote with their separation.
-#[derive(Clone)]
-pub enum RecordedChannel {
-    /// The shell's end of a pipe.
-    Descriptor(Arc<OwnedFd>),
-    /// The elements the shell wrote, with the separation it stated for each.
-    CapturePipe(Arc<CapturePipe>),
-}
-
 struct SuspensionPayload {
     /// The form the suspension records.
     form: SuspensionForm,
     /// The shell's end of the channel and the side the suspended command uses, for each suspended
     /// descriptor.
-    descriptors: Mutex<BTreeMap<RawFd, (SuspensionDirection, RecordedChannel)>>,
+    descriptors: Mutex<BTreeMap<RawFd, (SuspensionDirection, FdResource)>>,
     /// Whether a consuming operation has taken a descriptor-only suspension.
     availability: Mutex<SuspensionAvailability>,
     /// The job entry the suspension names.
@@ -767,12 +755,12 @@ impl SuspensionRecord {
             .expect("the suspension descriptor lock is not poisoned")
             .insert(
                 descriptor_fd,
-                (direction, RecordedChannel::Descriptor(Arc::new(shell_end))),
+                (direction, FdResource::Descriptor(Arc::new(shell_end))),
             );
     }
 
-    /// Record the capture pipe for `descriptor_fd`.
-    pub fn record_capture_pipe(
+    /// Record the capture resource for `descriptor_fd`.
+    pub fn record_capture(
         &self,
         descriptor_fd: RawFd,
         direction: SuspensionDirection,
@@ -784,15 +772,16 @@ impl SuspensionRecord {
             .expect("the suspension descriptor lock is not poisoned")
             .insert(
                 descriptor_fd,
-                (direction, RecordedChannel::CapturePipe(capture_pipe)),
+                (direction, FdResource::CapturePipe(capture_pipe)),
             );
     }
 
-    /// Take the recorded channel for `descriptor_fd` and the side the suspended command uses.
-    pub fn take_descriptor(
+    /// Take the recorded resource for `descriptor_fd` and the side the suspended command uses.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn take_descriptor(
         &self,
         descriptor_fd: RawFd,
-    ) -> Option<(SuspensionDirection, RecordedChannel)> {
+    ) -> Option<(SuspensionDirection, FdResource)> {
         self.payload
             .descriptors
             .lock()
@@ -800,8 +789,10 @@ impl SuspensionRecord {
             .remove(&descriptor_fd)
     }
 
-    /// Take every recorded channel of this suspension.
-    pub fn take_all_descriptors(&self) -> BTreeMap<RawFd, (SuspensionDirection, RecordedChannel)> {
+    /// Take every recorded resource of this suspension.
+    pub(crate) fn take_all_descriptors(
+        &self,
+    ) -> BTreeMap<RawFd, (SuspensionDirection, FdResource)> {
         std::mem::take(
             &mut *self
                 .payload

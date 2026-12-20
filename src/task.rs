@@ -7,7 +7,7 @@
 //! in the same slot.
 
 use crate::ast;
-use crate::descriptor::DescriptorScope;
+use crate::descriptor::{DescriptorScope, FdResource};
 use crate::env::EnvStack;
 use crate::event::EventHandler;
 use crate::exec::StageOperation;
@@ -154,7 +154,7 @@ impl TaskDescriptors {
 #[derive(Clone)]
 pub(crate) enum PipelineResultDestination {
     /// The pipe whose reader is the stage after the command.
-    Pipe(Arc<OwnedFd>),
+    Pipe(FdResource),
     /// The descriptors of the enclosing evaluation.
     Enclosing(DescriptorScope),
 }

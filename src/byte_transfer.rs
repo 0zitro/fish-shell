@@ -7,8 +7,9 @@
 //! accepts atomically, so a sink that cannot take a whole chunk is resumed from the remainder the
 //! machine retains. The remainder exists only where the kernel cannot splice the pair.
 
+use crate::descriptor::OutputSink;
 use crate::fd_ready_set::{Readiness, poll_fd_ready_or_hangup};
-use crate::io::{IoBuffer, SeparationType};
+use crate::io::SeparationType;
 use nix::unistd::{read, write};
 use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::Arc;
@@ -28,17 +29,6 @@ pub(crate) enum TransferSource {
     },
     /// A descriptor, which the transfer reads when it is ready.
     Descriptor(RawFd),
-}
-
-/// The bytes a transfer produces.
-#[derive(Clone)]
-pub(crate) enum TransferSink {
-    /// A descriptor.
-    Descriptor(RawFd),
-    /// The command's output buffer.
-    Buffer(IoBuffer),
-    /// The bytes are dropped.
-    Discard,
 }
 
 /// The readiness that continues a transfer.
@@ -74,7 +64,7 @@ pub(crate) enum TransferStep {
 #[derive(Clone)]
 pub(crate) struct ByteTransfer {
     source: TransferSource,
-    sink: TransferSink,
+    sink: OutputSink,
     /// The bytes read from a descriptor that the sink has not taken.
     carry: Vec<u8>,
     /// Whether the kernel cannot splice the pair, so the descriptor movement reads and writes.
@@ -83,7 +73,7 @@ pub(crate) struct ByteTransfer {
 
 impl ByteTransfer {
     /// A transfer of produced bytes to `sink`.
-    pub(crate) fn memory(bytes: Arc<Vec<u8>>, sink: TransferSink) -> ByteTransfer {
+    pub(crate) fn memory(bytes: Arc<Vec<u8>>, sink: OutputSink) -> ByteTransfer {
         ByteTransfer {
             source: TransferSource::Memory { bytes, offset: 0 },
             sink,
@@ -93,7 +83,7 @@ impl ByteTransfer {
     }
 
     /// A transfer of the bytes `source` produces to `sink`.
-    pub(crate) fn descriptor(source: RawFd, sink: TransferSink) -> ByteTransfer {
+    pub(crate) fn descriptor(source: RawFd, sink: OutputSink) -> ByteTransfer {
         ByteTransfer {
             source: TransferSource::Descriptor(source),
             sink,
@@ -132,7 +122,7 @@ impl ByteTransfer {
             fallback,
         } = self;
         match (source, &*sink) {
-            (TransferSource::Memory { bytes, offset }, TransferSink::Descriptor(fd)) => {
+            (TransferSource::Memory { bytes, offset }, OutputSink::Descriptor(fd)) => {
                 if *offset == bytes.len() {
                     return Some(TransferStep::Complete);
                 }
@@ -151,7 +141,7 @@ impl ByteTransfer {
                     Err(error) => Some(failed(error)),
                 }
             }
-            (TransferSource::Memory { bytes, offset }, TransferSink::Buffer(buffer)) => {
+            (TransferSource::Memory { bytes, offset }, OutputSink::Buffer(buffer)) => {
                 if *offset == bytes.len() {
                     return Some(TransferStep::Complete);
                 }
@@ -161,14 +151,14 @@ impl ByteTransfer {
                 *offset = bytes.len();
                 None
             }
-            (TransferSource::Memory { bytes, offset }, TransferSink::Discard) => {
+            (TransferSource::Memory { bytes, offset }, OutputSink::Discard) => {
                 if *offset == bytes.len() {
                     return Some(TransferStep::Complete);
                 }
                 *offset = bytes.len();
                 None
             }
-            (TransferSource::Descriptor(source_fd), TransferSink::Descriptor(sink_fd)) => {
+            (TransferSource::Descriptor(source_fd), OutputSink::Descriptor(sink_fd)) => {
                 let (source_fd, sink_fd) = (*source_fd, *sink_fd);
                 if *fallback {
                     read_into_carry(source_fd, carry)
@@ -176,12 +166,12 @@ impl ByteTransfer {
                     splice_step(source_fd, sink_fd, fallback, carry)
                 }
             }
-            (TransferSource::Descriptor(source_fd), TransferSink::Buffer(buffer)) => {
+            (TransferSource::Descriptor(source_fd), OutputSink::Buffer(buffer)) => {
                 read_step(*source_fd, |bytes| {
                     buffer.append(bytes, SeparationType::Inferred)
                 })
             }
-            (TransferSource::Descriptor(source_fd), TransferSink::Discard) => {
+            (TransferSource::Descriptor(source_fd), OutputSink::Discard) => {
                 read_step(*source_fd, |_| true)
             }
         }
@@ -189,7 +179,7 @@ impl ByteTransfer {
 
     /// Give the sink the remainder it did not take.
     fn write_carry(&mut self) -> Option<TransferStep> {
-        let TransferSink::Descriptor(fd) = self.sink else {
+        let OutputSink::Descriptor(fd) = self.sink else {
             unreachable!("only a descriptor transfer retains a remainder");
         };
         if !poll_fd_ready_or_hangup(fd, Readiness::Writable) {
@@ -553,7 +543,7 @@ mod tests {
                     let moved = move_all(
                         ByteTransfer::memory(
                             Arc::new(data.clone()),
-                            TransferSink::Descriptor(write.as_raw_fd()),
+                            OutputSink::Descriptor(write.as_raw_fd()),
                         ),
                         &read,
                         capacity,
@@ -571,7 +561,7 @@ mod tests {
                     let moved = move_all(
                         ByteTransfer::descriptor(
                             source_read.as_raw_fd(),
-                            TransferSink::Descriptor(write.as_raw_fd()),
+                            OutputSink::Descriptor(write.as_raw_fd()),
                         ),
                         &read,
                         capacity,
@@ -603,7 +593,7 @@ mod tests {
             let moved = move_all(
                 ByteTransfer::memory(
                     Arc::new(long[..cut].to_vec()),
-                    TransferSink::Descriptor(write.as_raw_fd()),
+                    OutputSink::Descriptor(write.as_raw_fd()),
                 ),
                 &read,
                 TRANSFER_CHUNK,
@@ -626,7 +616,7 @@ mod tests {
         drop(read);
         let mut transfer = ByteTransfer::memory(
             Arc::new(bytes(2 * TRANSFER_CHUNK)),
-            TransferSink::Descriptor(write.as_raw_fd()),
+            OutputSink::Descriptor(write.as_raw_fd()),
         );
         assert_eq!(
             transfer.step(),
@@ -644,7 +634,7 @@ mod tests {
         let expected = data.len();
         let (read, write) = pipe_with(None);
         let mut feed = SourceFeed::new(data, write);
-        let mut transfer = ByteTransfer::descriptor(read.as_raw_fd(), TransferSink::Discard);
+        let mut transfer = ByteTransfer::descriptor(read.as_raw_fd(), OutputSink::Discard);
         let mut completed = false;
         for _ in 0..1000 {
             match transfer.step() {
@@ -666,7 +656,7 @@ mod tests {
 
     #[test]
     fn test_memory_transfer_discards_every_byte() {
-        let mut discard = ByteTransfer::memory(Arc::new(bytes(10_000)), TransferSink::Discard);
+        let mut discard = ByteTransfer::memory(Arc::new(bytes(10_000)), OutputSink::Discard);
         assert_eq!(discard.step(), TransferStep::Complete);
         assert!(!discard.has_pending_bytes());
         assert_eq!(
