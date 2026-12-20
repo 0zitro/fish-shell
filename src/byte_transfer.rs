@@ -674,10 +674,8 @@ mod tests {
         let capture = CapturePipe::create(1024).expect("a capture pipe");
         let buffer = capture.buffer().clone();
         let data = bytes(512);
-        let mut transfer = ByteTransfer::memory(
-            Arc::new(data.clone()),
-            OutputSink::Buffer(buffer.clone()),
-        );
+        let mut transfer =
+            ByteTransfer::memory(Arc::new(data.clone()), OutputSink::Buffer(buffer.clone()));
         assert_eq!(transfer.step(), TransferStep::Complete);
         assert!(!transfer.has_pending_bytes());
         let delivered: Vec<u8> = buffer
@@ -723,8 +721,7 @@ mod tests {
         test_init();
         let capture = CapturePipe::create(1).expect("a capture pipe");
         let buffer = capture.buffer().clone();
-        let mut transfer =
-            ByteTransfer::memory(Arc::new(bytes(4)), OutputSink::Buffer(buffer));
+        let mut transfer = ByteTransfer::memory(Arc::new(bytes(4)), OutputSink::Buffer(buffer));
         assert_eq!(
             transfer.step(),
             TransferStep::Failed(TransferFailure::Refused)

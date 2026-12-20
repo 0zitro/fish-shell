@@ -131,6 +131,8 @@ pub(crate) enum BindingOrigin {
     Redirection,
     /// An fd redirection, recording the source descriptor number it named.
     Alias(RawFd),
+    /// A recorded descriptor adopted by a constructed task.
+    Handoff,
     /// A descriptor the resuming command lent to a continuation.
     Lend,
     /// A descriptor that shadows a capture pipe for a background execution.
@@ -773,8 +775,7 @@ const OPEN_MASK: Mode = Mode::from_bits_truncate(0o666);
 #[cfg(test)]
 mod tests {
     use super::{
-        BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource,
-        OutputSink,
+        BindingLayer, BindingOrigin, DescriptorScope, FdBinding, FdReferent, FdResource, OutputSink,
     };
     use crate::fds::make_autoclose_pipes;
     use crate::io::{CapturePipe, SeparationType};
@@ -871,6 +872,59 @@ mod tests {
             assert!(root.binding(fd).is_some(), "root binds standard fd {fd}");
         }
         assert!(root.binding(3).is_none());
+    }
+
+    // A handoff binding is an explicit inherited descriptor, not an automatic one. Capture
+    // stripping may shadow a capture pipe, but it must leave the adopted endpoint in place;
+    // the endpoint is the task's own descriptor, not an output buffer of the launching evaluation.
+    #[test]
+    fn handoff_binding_is_explicit_and_assigned() {
+        test_init();
+        let (resource, resource_fd) = descriptor_resource();
+        assert!(!BindingOrigin::Handoff.is_automatic());
+        let scope = DescriptorScope::new()
+            .push_binding(FdBinding::new(3, Some(resource), BindingOrigin::Handoff))
+            .push_binding(FdBinding::new(
+                5,
+                Some(FdReferent::capture_pipe(
+                    CapturePipe::create(1024).expect("a capture pipe"),
+                )),
+                BindingOrigin::Redirection,
+            ));
+        assert_eq!(
+            scope.binding(3).expect("the handoff is bound").origin,
+            BindingOrigin::Handoff
+        );
+        let assignment = scope.assignment();
+        assert!(
+            assignment
+                .dup2s()
+                .get_actions()
+                .iter()
+                .any(|action| action.src == resource_fd && action.target == 3),
+            "the handoff is realized as a descriptor assignment"
+        );
+        let stripped = scope.strip_capture_pipes();
+        assert_eq!(
+            stripped
+                .binding(3)
+                .expect("the handoff survives capture stripping")
+                .origin,
+            BindingOrigin::Handoff
+        );
+        assert_eq!(
+            stripped
+                .binding(3)
+                .expect("the handoff remains")
+                .referent
+                .as_ref()
+                .map(FdReferent::raw_fd),
+            Some(resource_fd)
+        );
+        assert_eq!(
+            stripped.binding(5).expect("the capture is stripped").origin,
+            BindingOrigin::Strip
+        );
     }
 
     #[test]
@@ -979,11 +1033,7 @@ mod tests {
         let (alias_before_file, ok) = root.redirection_layer(
             &vec![
                 RedirectionSpec::new(3, RedirectionMode::Fd, L!("1").to_owned()),
-                RedirectionSpec::new(
-                    1,
-                    RedirectionMode::Overwrite,
-                    L!("/dev/null").to_owned(),
-                ),
+                RedirectionSpec::new(1, RedirectionMode::Overwrite, L!("/dev/null").to_owned()),
             ],
             L!(""),
         );
@@ -997,10 +1047,7 @@ mod tests {
             "3>&1 records the shell output before 1>file changes it"
         );
         assert_eq!(
-            alias_before_file
-                .binding(3)
-                .expect("fd 3 binding")
-                .origin,
+            alias_before_file.binding(3).expect("fd 3 binding").origin,
             BindingOrigin::Alias(1)
         );
         assert!(matches!(
@@ -1013,11 +1060,7 @@ mod tests {
         let (alias_before_file_reverse, ok) = root.redirection_layer(
             &vec![
                 RedirectionSpec::new(1, RedirectionMode::Fd, L!("3").to_owned()),
-                RedirectionSpec::new(
-                    3,
-                    RedirectionMode::Overwrite,
-                    L!("/dev/null").to_owned(),
-                ),
+                RedirectionSpec::new(3, RedirectionMode::Overwrite, L!("/dev/null").to_owned()),
             ],
             L!(""),
         );
@@ -1040,11 +1083,7 @@ mod tests {
 
         let (file_before_alias, ok) = root.redirection_layer(
             &vec![
-                RedirectionSpec::new(
-                    1,
-                    RedirectionMode::Overwrite,
-                    L!("/dev/null").to_owned(),
-                ),
+                RedirectionSpec::new(1, RedirectionMode::Overwrite, L!("/dev/null").to_owned()),
                 RedirectionSpec::new(3, RedirectionMode::Fd, L!("1").to_owned()),
             ],
             L!(""),
@@ -1068,10 +1107,7 @@ mod tests {
             _ => panic!("1>file 3>&1 records a file resource for both descriptors"),
         }
         assert_eq!(
-            file_before_alias
-                .binding(3)
-                .expect("fd 3 binding")
-                .origin,
+            file_before_alias.binding(3).expect("fd 3 binding").origin,
             BindingOrigin::Alias(1)
         );
 
@@ -1436,13 +1472,19 @@ mod tests {
         let stripped_again = stripped.strip_capture_pipes();
         assert_eq!(raw_referent(&stripped_again, 1), Some(1));
         assert_eq!(
-            stripped_again.binding(1).expect("fd 1 stays stripped").origin,
+            stripped_again
+                .binding(1)
+                .expect("fd 1 stays stripped")
+                .origin,
             BindingOrigin::Strip
         );
         assert_eq!(raw_referent(&stripped_again, 5), Some(5));
         assert_eq!(raw_referent(&stripped_again, 6), Some(16));
         assert_eq!(
-            stripped_again.binding(6).expect("fd 6 stays unchanged").origin,
+            stripped_again
+                .binding(6)
+                .expect("fd 6 stays unchanged")
+                .origin,
             BindingOrigin::Redirection
         );
     }
@@ -1471,15 +1513,13 @@ mod tests {
             FdBinding::new(1, Some(b1), BindingOrigin::Redirection),
             FdBinding::new(3, Some(b3), BindingOrigin::Redirection),
         ]));
-        let scope_c =
-            scope_b.push_binding(FdBinding::new(5, Some(c5), BindingOrigin::Redirection));
+        let scope_c = scope_b.push_binding(FdBinding::new(5, Some(c5), BindingOrigin::Redirection));
         let scope_d = scope_c.with_standard([
             FdReferent::shell(STDIN_FILENO),
             capture_referent,
             FdReferent::shell(STDERR_FILENO),
         ]);
-        let scope_e =
-            scope_d.push_binding(FdBinding::new(4, Some(e4), BindingOrigin::Redirection));
+        let scope_e = scope_d.push_binding(FdBinding::new(4, Some(e4), BindingOrigin::Redirection));
 
         assert_eq!(raw_referent(&scope_b, 1), Some(b1_fd));
         assert_eq!(raw_referent(&scope_b, 3), Some(b3_fd));

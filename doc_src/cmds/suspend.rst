@@ -49,6 +49,15 @@ Every stage that uses a bound descriptor number sees that one descriptor.
 A recorded ``inout`` endpoint is connected by :doc:`resume <resume>` to the resuming command's standard input and standard output: standard input is copied to the recorded endpoint, and the endpoint's output is relayed to standard output.
 When the resuming command's standard input is also the source of descriptor 0, both the descriptor 0 record and every ``inout`` record receive the same bytes.
 End of input half-closes a socket endpoint; a pseudo-terminal receives the end-of-file character because it has no half-close, and its output side stays open.
+
+``--fd FD[:in|out|inout]=recorded:HANDLE[:SOURCE_FD]`` adopts a descriptor recorded by an earlier command-form suspension.
+``HANDLE`` names that suspension and ``SOURCE_FD`` selects the descriptor recorded into it, defaulting to the target ``FD``.
+The selected entry must be a recorded endpoint, not a captured output, and the source must be a command-form suspension; a stream suspension's producer job and a task suspension's retained evaluation are not descriptor sources.
+``SOURCE_FD`` is a descriptor number in the source evaluation, so a recorded standard descriptor of the source is selectable, while the target ``FD`` keeps the rule above 2.
+The recorded shell end is moved into the new task as an inherited descriptor and no peer is recorded for it.
+The source record keeps its other descriptors, its handle and its job link.
+The target direction is the dual of the recorded direction: an omitted direction is derived from that entry and an explicit direction must match it.
+
 The handle is written to the standard output of ``suspend``; a redirection on the ``suspend`` command applies to the handle, not to the started pipeline.
 
 A source stage that the shell evaluates itself, such as a builtin or a function, is not launched as a background job.
@@ -70,3 +79,8 @@ Example
     > resume $h 5>| command sort
     one
     two
+
+    > set -l pair (suspend --fd 3=socketpair 'sh -c "echo hello >&3"')
+    > set -l reader (suspend --fd 3=recorded:$pair 'sh -c "cat <&3"')
+    > resume $reader
+    hello

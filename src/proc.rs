@@ -661,6 +661,17 @@ pub enum SuspensionDirection {
     InOut,
 }
 
+impl SuspensionDirection {
+    /// Return the side of the channel opposite this one.
+    pub(crate) fn dual(self) -> Self {
+        match self {
+            SuspensionDirection::In => SuspensionDirection::Out,
+            SuspensionDirection::Out => SuspensionDirection::In,
+            SuspensionDirection::InOut => SuspensionDirection::InOut,
+        }
+    }
+}
+
 /// Whether a consuming operation may still take a suspension.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SuspensionAvailability {
@@ -776,8 +787,21 @@ impl SuspensionRecord {
             );
     }
 
+    /// Return a snapshot of the recorded resource for `descriptor_fd`, leaving the entry in the
+    /// record.
+    pub(crate) fn recorded_entry(
+        &self,
+        descriptor_fd: RawFd,
+    ) -> Option<(SuspensionDirection, FdResource)> {
+        self.payload
+            .descriptors
+            .lock()
+            .expect("the suspension descriptor lock is not poisoned")
+            .get(&descriptor_fd)
+            .cloned()
+    }
+
     /// Take the recorded resource for `descriptor_fd` and the side the suspended command uses.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_descriptor(
         &self,
         descriptor_fd: RawFd,
@@ -2408,6 +2432,27 @@ mod tests {
         assert_eq!(SuspensionHandle::parse(L!("^1x")), None);
     }
 
+    // The suspended command's side is the side the record names. A consumer uses the opposite
+    // side, and a duplex channel is its own dual.
+    #[test]
+    fn suspension_direction_dual_is_an_involution() {
+        for direction in [
+            SuspensionDirection::In,
+            SuspensionDirection::Out,
+            SuspensionDirection::InOut,
+        ] {
+            assert_eq!(direction.dual().dual(), direction);
+        }
+        assert_eq!(SuspensionDirection::In.dual(), SuspensionDirection::Out);
+        assert_eq!(SuspensionDirection::Out.dual(), SuspensionDirection::In);
+        assert_eq!(
+            SuspensionDirection::InOut.dual(),
+            SuspensionDirection::InOut
+        );
+    }
+
+    // The record owns the shell ends; a snapshot for validation must not take one, and a later take
+    // must still find the same entries.
     #[test]
     fn suspension_record_stores_resources() {
         test_init();
@@ -2420,10 +2465,17 @@ mod tests {
         record.record_capture(1, SuspensionDirection::Out, Arc::clone(&capture));
         record.record_capture(5, SuspensionDirection::Out, capture);
 
+        let snapshot = record
+            .recorded_entry(0)
+            .expect("the descriptor is recorded");
+        assert_eq!(snapshot.0, SuspensionDirection::In);
+        assert!(matches!(snapshot.1, FdResource::Descriptor(_)));
+        assert!(record.recorded_entry(2).is_none());
+
         let taken = record.take_all_descriptors();
         match taken.get(&0).expect("the descriptor is recorded") {
             (SuspensionDirection::In, FdResource::Descriptor(descriptor)) => {
-                assert_eq!(descriptor.as_raw_fd(), write_fd)
+                assert_eq!(descriptor.as_raw_fd(), write_fd);
             }
             _ => panic!("a recorded descriptor is an owned descriptor resource"),
         }
