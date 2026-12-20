@@ -495,15 +495,17 @@ mod tests {
     fn test_autoload() {
         test_init();
         use crate::fds::wopen_cloexec;
-        use fish_widestring::wcs2zstring;
         use nix::fcntl::OFlag;
 
-        macro_rules! run {
-            ( $fmt:expr $(, $arg:expr )* $(,)? ) => {
-                let cmd = wcs2zstring(&sprintf!($fmt $(, $arg)*));
-                let status = unsafe { libc::system(cmd.as_ptr()) };
-                assert_eq!(status, 0);
-            };
+        fn create_file(path: &wstr) {
+            use nix::sys::stat::Mode;
+
+            let _ = wopen_cloexec(
+                path,
+                OFlag::O_RDWR | OFlag::O_CREAT,
+                Mode::from_bits_truncate(0o666),
+            )
+            .unwrap();
         }
 
         fn touch_file(path: &wstr) {
@@ -534,8 +536,8 @@ mod tests {
         );
         assert!(autoload.get_autoloaded_commands().is_empty());
 
-        run!("touch %s/file1.fish", p1);
-        run!("touch %s/file2.fish", p2);
+        create_file(&sprintf!("%s/file1.fish", p1));
+        create_file(&sprintf!("%s/file2.fish", p2));
         autoload.invalidate_cache();
 
         assert!(!autoload.autoload_in_progress(L!("file1")));
