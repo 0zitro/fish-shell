@@ -3,3 +3,4 @@
 !/PKGBUILD
 !/.SRCINFO
 !/fish.install
+!/0001-fix-bad-cmake-form.patch

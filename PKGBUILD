@@ -54,14 +54,24 @@ conflicts=(
 )
 source=(
   "git+https://github.com/0zitro/fish-shell.git"
+  "0001-fix-bad-cmake-form.patch"
 )
 install='fish.install'
 backup=(etc/fish/config.fish)
-b2sums=('SKIP')
+b2sums=(
+  'SKIP'
+  '966e01b760572b4f3e4d15ae4c3413a6dffe16a2c39f87209a8e60288c87c5b3528c04898bc7dac6b7ace2637d6f268cca5b4a0751395461198eed35389944f4'
+)
 
 pkgver() {
   cd "$_gitname"
   build_tools/git_version_gen.sh | sed -r 's/^([0-9]+(\.[0-9]+)*)-([0-9]+)-/\1.r\3./';
+}
+
+prepare() {
+  cd "$srcdir/$_gitname";
+  patch -Np1 -i ../../0001-fix-bad-cmake-form.patch;
+  git update-index --skip-worktree cmake/Install.cmake;
 }
 
 build() {
